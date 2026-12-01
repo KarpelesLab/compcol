@@ -129,6 +129,9 @@ pub struct Decoder {
     /// Output produced by the members completed since the last reset, so
     /// the limit covers a solid group as a whole.
     produced_before: u64,
+    /// Largest PPMd model a block header may ask for, in bytes (see
+    /// [`Decoder::with_max_ppmd_memory`]). Configuration: survives `reset`.
+    max_ppmd_memory: usize,
 }
 
 enum State {
@@ -159,7 +162,43 @@ impl Decoder {
             ctx: None,
             output_limit: u64::MAX,
             produced_before: 0,
+            max_ppmd_memory: crate::ppmd::MAX_MEMORY,
         }
+    }
+
+    /// Cap the PPMd model a stream may make the decoder allocate.
+    ///
+    /// A PPMd block header names the size of its model arena (1..=256 MiB,
+    /// one byte of the stream) and the decoder allocates and zero-fills it
+    /// whole, whatever the size of the data behind it. With a cap, a header
+    /// asking for more than `max_memory` bytes fails with
+    /// [`Error::Unsupported`] before anything is allocated — the same
+    /// contract as [`ppmd::DecoderConfig::with_max_memory`](crate::ppmd::DecoderConfig::with_max_memory).
+    /// The default is [`ppmd::MAX_MEMORY`](crate::ppmd::MAX_MEMORY)
+    /// (256 MiB), which accepts every header.
+    ///
+    /// A stream can only be decoded with the model size it was encoded
+    /// for, so the cap decides which streams are accepted, not how well
+    /// they decode: `rar a -m5` text archives typically ask for a few dozen
+    /// MiB. Streams without PPMd blocks are unaffected. At most one model
+    /// is alive at a time (a block that starts a new one frees the old one
+    /// first), so this is also the peak.
+    ///
+    /// ```
+    /// use compcol::rar3::Decoder;
+    /// use compcol::{Decoder as _, Error};
+    ///
+    /// // A PPMd block header asking for a 256 MiB model.
+    /// let mut dec = Decoder::with_unpack_size(1).with_max_ppmd_memory(16 << 20);
+    /// let mut out = [0u8; 1];
+    /// let res = dec
+    ///     .decode(&[0xA5, 0xFF, 0, 0, 0, 0], &mut out)
+    ///     .and_then(|_| dec.finish(&mut out));
+    /// assert_eq!(res.err(), Some(Error::Unsupported));
+    /// ```
+    pub fn with_max_ppmd_memory(mut self, max_memory: usize) -> Self {
+        self.max_ppmd_memory = max_memory;
+        self
     }
 
     /// Construct a decoder that will produce at most `n` uncompressed bytes.
@@ -305,6 +344,7 @@ impl RawDecoder for Decoder {
                 let limit = self.output_limit.saturating_sub(self.produced_before);
                 let e8 = self.e8_enabled.then_some(self.e8_translate_e9);
                 let ctx = self.ctx.get_or_insert_with(|| Box::new(RunCtx::new()));
+                ctx.max_ppmd_memory = self.max_ppmd_memory;
                 ctx.begin_member(input, self.unpack_size, limit, e8);
                 self.state = State::Decoding;
             }
@@ -326,9 +366,9 @@ impl RawDecoder for Decoder {
         // A reset starts a fresh stream: any solid history is gone.
         self.ctx = None;
         self.produced_before = 0;
-        // unpack_size, solid, the filter flags and the output limit are
-        // configuration; preserved across reset to match the LZX/Quantum
-        // conventions.
+        // unpack_size, solid, the filter flags, the output limit and the
+        // PPMd memory cap are configuration; preserved across reset to
+        // match the LZX/Quantum conventions.
     }
 
     /// With a limit set, a stream that decodes to more than
@@ -475,6 +515,8 @@ struct RunCtx {
     /// outlives its block or its member: the coder reads this member's
     /// payload only.
     ppmd_coder: Option<RangeDecState>,
+    /// Largest PPMd model a block header may ask for, in bytes.
+    max_ppmd_memory: usize,
     /// Decoding mode of the current block (LZ+Huffman or PPMd).
     block: BlockKind,
     /// Whether valid LZ code tables are in effect, i.e. whether the next
@@ -541,6 +583,7 @@ impl RunCtx {
             pending_filters: VecDeque::new(),
             ppmd: None,
             ppmd_coder: None,
+            max_ppmd_memory: crate::ppmd::MAX_MEMORY,
             block: BlockKind::Lz,
             tables_read: false,
         }
@@ -905,6 +948,14 @@ fn parse_block_header(ctx: &mut RunCtx) -> Result<(), Error> {
             } else {
                 (2u8, None)
             };
+            // The header alone decides how much gets allocated: refuse a
+            // model over the caller's cap before allocating it.
+            if mem_size as u64 > ctx.max_ppmd_memory as u64 {
+                return Err(Error::Unsupported);
+            }
+            // Free the model this one replaces first, so two arenas (up to
+            // 256 MiB each) are never alive at once.
+            ctx.ppmd = None;
             let mut model = Ppmd7::new(mem_size)?;
             model.init(max_order);
             if let Some(e) = init_esc {
@@ -1775,6 +1826,7 @@ mod tests {
             pending_filters: VecDeque::new(),
             ppmd: None,
             ppmd_coder: None,
+            max_ppmd_memory: crate::ppmd::MAX_MEMORY,
             block: BlockKind::Lz,
             tables_read: false,
         }

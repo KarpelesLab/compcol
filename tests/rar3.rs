@@ -390,6 +390,32 @@ fn ppmd_block_decodes() {
     decode_and_check_crc(PPMD_NOTES, 20001, 0x0E1A_EC07);
 }
 
+/// The fixture's block header asks for a 25 MiB model (memory byte 0x18).
+/// A cap of exactly that accepts it; one byte less refuses the stream with
+/// `Unsupported` before the model is allocated, and the cap survives a
+/// reset.
+#[test]
+fn ppmd_memory_cap_refuses_larger_models() {
+    assert_eq!(PPMD_NOTES[1], 0x18);
+    let need = 25usize << 20;
+
+    let mut dec = Decoder::with_unpack_size(20001).with_max_ppmd_memory(need);
+    dec.decode(PPMD_NOTES, &mut []).unwrap();
+    let mut out = Vec::new();
+    drain(&mut dec, &mut out);
+    assert_eq!(crc32(&out), 0x0E1A_EC07);
+
+    let mut dec = Decoder::with_unpack_size(20001).with_max_ppmd_memory(need - 1);
+    for _ in 0..2 {
+        let mut buf = [0u8; 4096];
+        let res = dec
+            .decode(PPMD_NOTES, &mut [])
+            .and_then(|_| dec.finish(&mut buf));
+        assert_eq!(res.err(), Some(Error::Unsupported));
+        dec.reset();
+    }
+}
+
 /// A truncated PPMd payload must fail, not fabricate output. Once the range
 /// coder reads past the end of the compressed block, `read_byte` supplies
 /// zeroes and every further symbol is invented; without an overrun check the

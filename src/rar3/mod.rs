@@ -64,7 +64,9 @@
 //! decoder holds about 4.3 MiB of output at most, whatever the unpacked
 //! size and whether the blocks are LZ or PPMd — plus the compressed input,
 //! the 4 MiB dictionary and, for PPMd blocks, the model the block header
-//! sizes.
+//! sizes: 1 to 256 MiB, chosen by one byte of the stream and allocated as
+//! soon as that byte is read. Cap it with
+//! [`Decoder::with_max_ppmd_memory`] when the input is untrusted.
 //!
 //! When the input is untrusted, set an output limit —
 //! [`set_output_limit`](crate::Decoder::set_output_limit), or wrap the
