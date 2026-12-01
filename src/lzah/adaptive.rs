@@ -226,9 +226,7 @@ impl Tree {
 
         // 3. Rebuild parent links and the reverse leaf index from the new
         //    son table.
-        for k in 0..SYMBOLS {
-            self.leaf_index[k] = 0;
-        }
+        self.leaf_index[..SYMBOLS].fill(0);
         for slot in 0..NODES {
             let son = self.son[slot] as usize;
             if son >= NODES {

@@ -170,10 +170,7 @@ pub(crate) fn build_codes(
         .ok_or(Error::InvalidBlock)?;
     len_code.build(len_lengths);
     dist_code.build(dist_lengths);
-    if !len_code.is_valid(len_lengths.len()) || !dist_code.is_valid(dist_lengths.len()) {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(len_code.is_valid(len_lengths.len()) && dist_code.is_valid(dist_lengths.len()))
 }
 
 impl<'a, I: Input, O: Output, C: Checksum> Inflate<'a, I, O, C> {

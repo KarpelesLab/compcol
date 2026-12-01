@@ -347,33 +347,57 @@ macro_rules! bcj_filter {
 
 bcj_filter!(
     /// x86 BCJ filter (the classic E8/E9 CALL/JUMP converter).
-    BcjX86, X86, X86Encoder, X86Decoder
+    BcjX86,
+    X86,
+    X86Encoder,
+    X86Decoder
 );
 bcj_filter!(
     /// 32-bit ARM BL converter.
-    BcjArm, Arm, ArmEncoder, ArmDecoder
+    BcjArm,
+    Arm,
+    ArmEncoder,
+    ArmDecoder
 );
 bcj_filter!(
     /// ARM Thumb BL/BLX converter.
-    BcjArmThumb, ArmThumb, ArmThumbEncoder, ArmThumbDecoder
+    BcjArmThumb,
+    ArmThumb,
+    ArmThumbEncoder,
+    ArmThumbDecoder
 );
 bcj_filter!(
     /// ARM64 (AArch64) BL/ADRP converter.
-    BcjArm64, Arm64, Arm64Encoder, Arm64Decoder
+    BcjArm64,
+    Arm64,
+    Arm64Encoder,
+    Arm64Decoder
 );
 bcj_filter!(
     /// PowerPC (big-endian) bl converter.
-    BcjPpc, Ppc, PpcEncoder, PpcDecoder
+    BcjPpc,
+    Ppc,
+    PpcEncoder,
+    PpcDecoder
 );
 bcj_filter!(
     /// SPARC CALL converter.
-    BcjSparc, Sparc, SparcEncoder, SparcDecoder
+    BcjSparc,
+    Sparc,
+    SparcEncoder,
+    SparcDecoder
 );
 bcj_filter!(
     /// IA-64 (Itanium) bundle converter.
-    BcjIa64, Ia64, Ia64Encoder, Ia64Decoder
+    BcjIa64,
+    Ia64,
+    Ia64Encoder,
+    Ia64Decoder
 );
 bcj_filter!(
     /// RISC-V converter (JAL / AUIPC+inst pairs).
-    BcjRiscV, RiscV, RiscVEncoder, RiscVDecoder
+    BcjRiscV,
+    RiscV,
+    RiscVEncoder,
+    RiscVDecoder
 );
