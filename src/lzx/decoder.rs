@@ -972,7 +972,18 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
                 }
             }
             HuffPhase::EmittingMatch { length, distance } => {
-                if distance == 0 || (distance as usize) > ctx.window.len() {
+                // A match may only reach bytes this stream has produced.
+                // Further back the window still holds its initial zeros,
+                // which a damaged stream would otherwise copy out as data
+                // (CAB has no per-file checksum to catch that); libmspack
+                // and libarchive refuse it too. The count never shrinks, so
+                // the check also holds when a match resumes after a frame
+                // boundary.
+                let history = ctx.output_so_far + ctx.frame_buf.len() as u64;
+                if distance == 0
+                    || (distance as usize) > ctx.window.len()
+                    || distance as u64 > history
+                {
                     return Err(Error::InvalidDistance);
                 }
                 let mut copied = 0u16;

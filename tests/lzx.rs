@@ -1114,3 +1114,43 @@ mod factory {
         assert_eq!(decoded, input);
     }
 }
+
+// ─── Matches into history the stream has not produced ────────────────────
+
+/// The single CFDATA block of libarchive's
+/// `test_read_format_cab_lzx_literal_control.cab` (a 2-byte file in a
+/// 15-bit-window LZX folder): two literal zero bytes.
+const CAB_LZX_LITERAL_CONTROL: [u8; 48] = [
+    0x00, 0x10, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x07, 0x22, 0xff, 0xff,
+    0xff, 0xff, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x11, 0xff, 0x3f, 0xff, 0xff,
+    0x80, 0xbc, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x88, 0x00, 0xff, 0x83, 0xff, 0xff, 0x80, 0xfc,
+];
+
+fn cab_lzx_stream(block: &[u8]) -> Vec<u8> {
+    let mut input = vec![15u8, 2, 0, 0, 0]; // window_bits, LE u32 length
+    input.extend_from_slice(block);
+    input
+}
+
+#[test]
+fn literal_only_block_decodes() {
+    let input = cab_lzx_stream(&CAB_LZX_LITERAL_CONTROL);
+    assert_eq!(decode_chunked(&input, 4096, 4096), [0u8, 0]);
+}
+
+/// libarchive's `test_read_format_cab_lzx_invalid_history.cab`: the same
+/// block with its first symbol turned into a match, at a point where the
+/// stream has produced nothing to copy from. The window's initial zeros
+/// are not history; this must fail rather than decode to `00 00`.
+#[test]
+fn match_before_start_of_stream_is_rejected() {
+    let mut block = CAB_LZX_LITERAL_CONTROL;
+    block[46] = 0xc0;
+    let input = cab_lzx_stream(&block);
+    let mut dec = Decoder::new();
+    let mut out = [0u8; 16];
+    let res = dec
+        .decode(&input, &mut out)
+        .and_then(|_| dec.finish(&mut out));
+    assert_eq!(res.err(), Some(Error::InvalidDistance));
+}
