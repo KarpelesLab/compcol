@@ -283,32 +283,87 @@ impl RawEncoder for Encoder {
 
 // ─── decoder ─────────────────────────────────────────────────────────────
 
+/// Most compressed bytes taken from the caller in one go when decoding runs
+/// short of input.
+const FEED_CHUNK: usize = 64 << 10;
+
+/// The consumed prefix of the input buffer is dropped once it is at least
+/// this long and at least half the buffer, so the copying stays linear.
+const INPUT_COMPACT_MIN: usize = 4096;
+
+/// The method-specific decoder.
+#[derive(Debug)]
+enum Engine {
+    Static(static_huff::StaticDecoder),
+    Lh1(lzhuf::StreamDecoder),
+    Lh2(dynamic_huff::StreamDecoder),
+}
+
+impl Engine {
+    fn decode(&mut self, input: &[u8], out: &mut [u8], input_done: bool) -> Result<usize, Error> {
+        match self {
+            Engine::Static(d) => d.decode(input, out, input_done),
+            Engine::Lh1(d) => d.decode(input, out, input_done),
+            Engine::Lh2(d) => d.decode(input, out, input_done),
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        match self {
+            Engine::Static(d) => d.is_done(),
+            Engine::Lh1(d) => d.is_done(),
+            Engine::Lh2(d) => d.is_done(),
+        }
+    }
+
+    fn bits_mut(&mut self) -> &mut bits::BitState {
+        match self {
+            Engine::Static(d) => d.bits_mut(),
+            Engine::Lh1(d) => d.bits_mut(),
+            Engine::Lh2(d) => d.bits_mut(),
+        }
+    }
+}
+
 /// Streaming LHA decoder.
 ///
-/// Buffers all input (a single bit-stream with no in-band end other than
-/// running out of bits), and starts decoding once `finish()` signals the
-/// stream is complete. The block-structured methods (`lh4`..`lh7`) then
-/// decode *incrementally* into the caller's output buffers, so a crafted
+/// Decodes incrementally at both ends: `decode` takes the compressed input
+/// as it arrives — only what the next codes need, 64 KiB at a time at most,
+/// so `consumed` can be less than the input offered — drops it once
+/// decoded, and writes straight into the caller's output buffer. The
+/// decoder holds the method's dictionary and at most a couple of hundred
+/// KiB of compressed data, whatever the size of the member, and a crafted
 /// high-ratio stream never materialises more than one buffer of output
 /// (wrap it in a [`LimitedDecoder`](crate::limit::LimitedDecoder) to cap
-/// the total). `lh1`/`lh2` decode in one pass, bounded by the declared
-/// [`DecoderConfig::with_len`] size, then drain across calls.
+/// the total).
+///
+/// Decoding never backs out of a code, so each step waits until the most
+/// it could read is buffered (2 KiB before a block header of
+/// `lh4`..`lh7`); the last stretch of a stream is decoded once `finish()`
+/// has declared the input complete. A stream without an out-of-band
+/// length ([`DecoderConfig::with_len`]) also ends only at `finish()`.
+///
+/// A `decode` call with an **empty** output buffer has no room for a
+/// result: it decodes nothing and queues all of its input. Feeding a whole
+/// stream that way and draining it with `finish()` therefore still works,
+/// and reports a bad stream from `finish()` — at the cost of holding the
+/// whole stream in memory.
 #[derive(Debug)]
 pub struct Decoder {
     method: Method,
     /// Uncompressed size supplied out of band, if known (see
     /// [`DecoderConfig`]).
     expected_len: Option<usize>,
+    /// Compressed input that has arrived and is not consumed yet.
     input: Vec<u8>,
-    /// Incremental `lh4`..`lh7` decoder, created by `raw_finish`.
-    stat: Option<static_huff::StaticDecoder>,
-    /// Sticky error from the incremental decoder.
+    /// Created when decoding starts.
+    engine: Option<Engine>,
+    /// Sticky error.
     failed: Option<Error>,
-    /// `lh1`/`lh2` decoded output, produced at `raw_finish`.
-    output: Vec<u8>,
-    out_cursor: usize,
     /// Input is complete (`raw_finish` was called).
-    decoded: bool,
+    finishing: bool,
+    /// The stream is fully decoded and emitted.
+    done: bool,
 }
 
 impl Decoder {
@@ -317,87 +372,114 @@ impl Decoder {
             method,
             expected_len: config.expected_len,
             input: Vec::new(),
-            stat: None,
+            engine: None,
             failed: None,
-            output: Vec::new(),
-            out_cursor: 0,
-            decoded: false,
+            finishing: false,
+            done: false,
         }
     }
 
-    /// Mark the input complete and set up decoding. Idempotent.
-    fn start(&mut self) -> Result<(), Error> {
-        if self.decoded {
-            return Ok(());
-        }
-        // Empty stream (no input at all): zero-length output.
-        if !self.input.is_empty() {
-            if self.method.is_static() {
+    /// Compressed bytes currently held inside the decoder (testing aid:
+    /// shows the input is not accumulated while the caller drains).
+    #[doc(hidden)]
+    pub fn buffered_input(&self) -> usize {
+        self.input.len()
+    }
+
+    /// `lh1` (LZHUF) and `lh2` are continuous, size-terminated code streams
+    /// with no in-band end marker — the uncompressed length must be
+    /// supplied out of band via `DecoderConfig::with_len`. Without it we
+    /// cannot know where the data ends (the trailing bits are padding), so
+    /// such a decoder only queues its input and `finish()` refuses it
+    /// rather than emit garbage.
+    fn needs_len(&self) -> bool {
+        !self.method.is_static() && self.expected_len.is_none()
+    }
+
+    /// Create the method's decoder on first use.
+    fn ensure_engine(&mut self) -> Result<(), Error> {
+        if self.engine.is_none() {
+            self.engine = Some(match (self.method, self.expected_len) {
                 // lh4/5/6/7 are block-structured: each block declares its
                 // code count, so the decoder self-terminates when the
                 // bitstream ends at a block boundary. `expected_len`, when
                 // supplied, just stops it earlier (and avoids touching
                 // trailing padding).
-                let params = Params::for_method(self.method.name());
-                self.stat = Some(static_huff::StaticDecoder::new(params, self.expected_len));
-            } else {
-                // lh1 (LZHUF) and lh2 are continuous, size-terminated code
-                // streams with no in-band end marker — the uncompressed
-                // length must be supplied out of band via
-                // `DecoderConfig::with_len`. Without it we cannot know where
-                // the data ends (the trailing bits are padding), so we refuse
-                // rather than emit garbage.
-                let payload = &self.input[..];
-                self.output = match self.expected_len {
-                    Some(n) => match self.method {
-                        Method::Lh2 => dynamic_huff::decode_payload(payload, n)?,
-                        _ => lzhuf::decode_payload(payload, n)?,
-                    },
-                    None => return Err(Error::Unsupported),
-                };
-            }
+                (m, expected) if m.is_static() => Engine::Static(static_huff::StaticDecoder::new(
+                    Params::for_method(m.name()),
+                    expected,
+                )),
+                (Method::Lh2, Some(n)) => Engine::Lh2(dynamic_huff::StreamDecoder::new(n)),
+                (_, Some(n)) => Engine::Lh1(lzhuf::StreamDecoder::new(n)),
+                (_, None) => return Err(Error::Unsupported),
+            });
         }
-        self.decoded = true;
         Ok(())
     }
 
-    /// Emit decoded bytes into `output` (only after [`start`](Self::start)).
-    fn emit(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        if let Some(e) = self.failed {
-            return Err(e);
+    /// Drop the input the decoder has moved past, once that is worth the
+    /// copy.
+    fn compact_input(&mut self) {
+        let Some(engine) = self.engine.as_mut() else {
+            return;
+        };
+        let bits = engine.bits_mut();
+        let n = bits.discardable();
+        if n >= INPUT_COMPACT_MIN && n >= self.input.len() / 2 {
+            self.input.drain(..n);
+            bits.rebase(n);
         }
-        if let Some(stat) = self.stat.as_mut() {
-            let written = match stat.decode(&self.input, output) {
-                Ok(n) => n,
-                Err(e) => {
-                    self.failed = Some(e);
-                    return Err(e);
-                }
+    }
+
+    /// Decode into `output`, taking bytes from `input` when decoding runs
+    /// short of them. Returns the bytes taken and written.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize), Error> {
+        let finishing = self.finishing;
+        let mut consumed = 0usize;
+        let mut written = 0usize;
+        if finishing && self.engine.is_none() && self.input.is_empty() {
+            // Empty stream (no input at all): zero-length output.
+            self.done = true;
+        }
+        while !self.done {
+            self.ensure_engine()?;
+            let Some(engine) = self.engine.as_mut() else {
+                return Err(Error::Corrupt);
             };
-            return Ok(RawProgress {
-                consumed: 0,
-                written,
-                done: stat.is_done(),
-            });
+            let n = engine.decode(&self.input, &mut output[written..], finishing)?;
+            written += n;
+            if engine.is_done() {
+                self.done = true;
+                // Whatever follows the stream is not ours.
+                self.input = Vec::new();
+                break;
+            }
+            if written == output.len() || consumed == input.len() {
+                // No room left — or the decoder wants input the caller has
+                // not got (after `finish()`, it has room and is not done:
+                // the caller's buffer is empty).
+                break;
+            }
+            let take = (input.len() - consumed).min(FEED_CHUNK);
+            self.compact_input();
+            self.input
+                .extend_from_slice(&input[consumed..consumed + take]);
+            consumed += take;
         }
-        let remaining = self.output.len() - self.out_cursor;
-        let take = remaining.min(output.len());
-        output[..take].copy_from_slice(&self.output[self.out_cursor..self.out_cursor + take]);
-        self.out_cursor += take;
-        Ok(RawProgress {
-            consumed: 0,
-            written: take,
-            done: self.out_cursor >= self.output.len(),
-        })
+        Ok((consumed, written))
     }
 }
 
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
-        if !self.decoded {
-            // Still accumulating the compressed stream. We can't know the
-            // stream has ended until `raw_finish`, so buffer and report
-            // input consumed with no output yet.
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        // Input after `finish` is unexpected; we ignore it, consuming
+        // nothing, and keep emitting.
+        let input = if self.finishing { &[][..] } else { input };
+        if !self.finishing && !self.done && (output.is_empty() || self.needs_len()) {
+            // Nowhere to put a result (or no way to produce one): queue.
             self.input.extend_from_slice(input);
             return Ok(RawProgress {
                 consumed: input.len(),
@@ -405,22 +487,42 @@ impl RawDecoder for Decoder {
                 done: false,
             });
         }
-        // Input already complete: keep emitting. (Input after `finish` is
-        // unexpected; we ignore it, consuming nothing.)
-        self.emit(output)
+        match self.step(input, output) {
+            Ok((consumed, written)) => Ok(RawProgress {
+                consumed,
+                written,
+                done: self.done,
+            }),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(e)
+            }
+        }
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        self.start()?;
-        self.emit(output)
+        if let Some(e) = self.failed {
+            return Err(e);
+        }
+        self.finishing = true;
+        match self.step(&[], output) {
+            Ok((_, written)) => Ok(RawProgress {
+                consumed: 0,
+                written,
+                done: self.done,
+            }),
+            Err(e) => {
+                self.failed = Some(e);
+                Err(e)
+            }
+        }
     }
 
     fn raw_reset(&mut self) {
         self.input.clear();
-        self.stat = None;
+        self.engine = None;
         self.failed = None;
-        self.output.clear();
-        self.out_cursor = 0;
-        self.decoded = false;
+        self.finishing = false;
+        self.done = false;
     }
 }

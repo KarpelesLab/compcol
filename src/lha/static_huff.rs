@@ -389,7 +389,16 @@ fn read_offset_code(br: &mut BitReader<'_>, table: &HuffTable) -> Result<usize, 
 
 // ─── decoder ─────────────────────────────────────────────────────────────
 
-/// Resumable `lh4`/`lh5`/`lh6`/`lh7` decoder over a fully buffered payload.
+/// Most input a block header reads: a 16-bit code count, the temp table,
+/// up to 510 C-table lengths of at most 16 + 9 bits (1.6 KiB) and the
+/// position table.
+const HEADER_MARGIN: usize = 2048;
+
+/// Most input one code reads: a C code, a position code and its extra
+/// bits, 16 bits each.
+const SYMBOL_MARGIN: usize = 16;
+
+/// Resumable `lh4`/`lh5`/`lh6`/`lh7` decoder.
 ///
 /// The input must be complete before decoding starts (the stream has no
 /// end marker other than running out of bits at a block boundary), but the
@@ -455,17 +464,39 @@ impl StaticDecoder {
         self.done
     }
 
-    /// Decode the next bytes of `payload` (the same complete buffer on every
-    /// call) into `out`. Returns the byte count written; fewer than
-    /// `out.len()` only once [`is_done`](Self::is_done).
-    pub(crate) fn decode(&mut self, payload: &[u8], out: &mut [u8]) -> Result<usize, Error> {
+    /// Decode the next bytes of `payload` into `out`. `payload` is the input
+    /// buffered so far — the same buffer on every call, grown at its end,
+    /// or shortened at its start after [`bits_mut`](Self::bits_mut) was
+    /// told — and `input_done` says that no more will follow.
+    ///
+    /// Returns the byte count written. It is less than `out.len()` only
+    /// once [`is_done`](Self::is_done), or (without `input_done`) when the
+    /// next step could read past the buffered input: decoding never backs
+    /// out of a step, so it waits until the most the step can read is
+    /// there.
+    pub(crate) fn decode(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        input_done: bool,
+    ) -> Result<usize, Error> {
         let mut br = BitReader::resume(payload, self.bits);
-        let r = self.run(&mut br, out);
+        let r = self.run(&mut br, out, input_done);
         self.bits = br.save();
         r
     }
 
-    fn run(&mut self, br: &mut BitReader<'_>, out: &mut [u8]) -> Result<usize, Error> {
+    /// The saved read position, for dropping consumed input.
+    pub(crate) fn bits_mut(&mut self) -> &mut BitState {
+        &mut self.bits
+    }
+
+    fn run(
+        &mut self,
+        br: &mut BitReader<'_>,
+        out: &mut [u8],
+        input_done: bool,
+    ) -> Result<usize, Error> {
         let ring_size = self.params.ring_size;
         let mask = ring_size - 1;
         let mut w = 0usize;
@@ -501,6 +532,9 @@ impl StaticDecoder {
 
             if self.block_left == 0 {
                 // Start a new block.
+                if !input_done && br.available_bytes() < HEADER_MARGIN {
+                    return Ok(w);
+                }
                 let block_codes = br.get_bits(16) as usize;
                 if br.overran() {
                     // Ran out of input at a block boundary. With a declared
@@ -526,6 +560,9 @@ impl StaticDecoder {
                 self.block_left = block_codes;
             }
 
+            if !input_done && br.available_bytes() < SYMBOL_MARGIN {
+                return Ok(w);
+            }
             let (c_table, p_table) = self.tables.as_ref().ok_or(Error::Corrupt)?;
             let code = c_table.decode(br)? as usize;
             if br.overran() {
@@ -577,7 +614,7 @@ pub fn decode_payload(
     let mut dec = StaticDecoder::new(params, expected);
     let mut buf = vec![0u8; 64 * 1024];
     while !dec.is_done() {
-        let n = dec.decode(payload, &mut buf)?;
+        let n = dec.decode(payload, &mut buf, true)?;
         out.extend_from_slice(&buf[..n]);
     }
     Ok(out)

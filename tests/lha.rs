@@ -410,9 +410,11 @@ fn static_decoder_streams_output_instead_of_materialising_it() {
 
     let mut dec = compcol::limit::LimitedDecoder::new(Lh5::decoder(), 1 << 20);
     let mut buf = vec![0u8; 64 * 1024];
+    // The decoder writes into `buf` as soon as it has input.
     let (p, _) = dec.decode(&payload, &mut buf).unwrap();
     assert_eq!(p.consumed, payload.len());
-    let mut total = 0usize;
+    assert!(buf[..p.written].iter().all(|&b| b == b' '));
+    let mut total = p.written;
     let err = loop {
         match dec.finish(&mut buf) {
             Ok((p, status)) => {
@@ -504,11 +506,26 @@ fn lh2_truncated_and_garbage_input_fail_cleanly() {
     for cut in [0, 1, 7, payload.len() / 2, payload.len() - 1] {
         let mut dec = Lh2::decoder_with(DecoderConfig::with_len(data.len()));
         let mut buf = vec![0u8; 4096];
-        dec.decode(&payload[..cut], &mut buf).unwrap();
-        match dec.finish(&mut buf) {
+        // What decodes before the cut comes out first, then the error.
+        let (p, _) = dec.decode(&payload[..cut], &mut buf).unwrap();
+        let mut produced = p.written;
+        let err = loop {
+            match dec.finish(&mut buf) {
+                Ok((p, status)) => {
+                    produced += p.written;
+                    if matches!(status, Status::StreamEnd) {
+                        break None;
+                    }
+                    assert!(p.written > 0, "finish made no progress");
+                }
+                Err(e) => break Some(e),
+            }
+        };
+        assert!(produced < data.len());
+        match err {
             // An empty stream is the zero-length payload.
-            Ok((p, _)) => assert!(cut == 0 && p.written == 0),
-            Err(e) => assert_eq!(e, Error::UnexpectedEnd, "cut at {cut}"),
+            None => assert!(cut == 0 && produced == 0),
+            Some(e) => assert_eq!(e, Error::UnexpectedEnd, "cut at {cut}"),
         }
     }
     for seed in 0..64 {
@@ -731,4 +748,147 @@ fn write_lh2_fixture() {
     let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/lha/lh2.lzh");
     std::fs::create_dir_all(std::path::Path::new(path).parent().unwrap()).unwrap();
     std::fs::write(path, build_lzh0(b"-lh2-", b"lh2.txt", &text, &packed)).unwrap();
+}
+
+// ─── streaming the compressed input ──────────────────────────────────────
+
+/// Decode `payload` offered `in_chunk` bytes at a time through an
+/// `out_chunk`-byte buffer. Returns the output and the most compressed
+/// bytes the decoder held between calls.
+fn decode_tracking_input(
+    mut dec: compcol::lha::Decoder,
+    payload: &[u8],
+    in_chunk: usize,
+    out_chunk: usize,
+) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; out_chunk];
+    let mut peak = 0;
+    let mut off = 0;
+    let mut ended = false;
+    while off < payload.len() && !ended {
+        let end = off.saturating_add(in_chunk).min(payload.len());
+        let (p, status) = dec.decode(&payload[off..end], &mut buf).unwrap();
+        off += p.consumed;
+        out.extend_from_slice(&buf[..p.written]);
+        peak = peak.max(dec.buffered_input());
+        ended = matches!(status, Status::StreamEnd);
+        assert!(
+            ended || p.consumed + p.written > 0,
+            "decode made no progress"
+        );
+    }
+    loop {
+        let (p, status) = dec.finish(&mut buf).unwrap();
+        out.extend_from_slice(&buf[..p.written]);
+        if matches!(status, Status::StreamEnd) {
+            return (out, peak);
+        }
+        assert!(p.written > 0, "finish made no progress");
+    }
+}
+
+/// Every method decodes its input as it arrives instead of collecting it:
+/// however a ~1 MiB payload is offered — whole, or in pieces down to one
+/// byte — and whatever the output buffer, the output is the same and the
+/// decoder never holds more than a couple of hundred KiB of it.
+#[test]
+fn compressed_input_is_not_accumulated() {
+    fn check<A: Algorithm<Decoder = compcol::lha::Decoder, DecoderConfig = DecoderConfig>>(
+        data: &[u8],
+        with_len: bool,
+    ) where
+        A::Encoder: Encoder,
+    {
+        let payload = encode_chunked(A::encoder(), data, 1 << 16, 1 << 16);
+        assert!(payload.len() > 900 << 10, "{}: {}", A::NAME, payload.len());
+        let shapes = [
+            (usize::MAX, 1 << 16),
+            (1 << 16, 4096),
+            (4099, 1 << 16),
+            (61, 977),
+            (1, 1 << 12),
+        ];
+        for (in_chunk, out_chunk) in shapes {
+            let config = if with_len {
+                DecoderConfig::with_len(data.len())
+            } else {
+                DecoderConfig::default()
+            };
+            let (out, peak) =
+                decode_tracking_input(A::decoder_with(config), &payload, in_chunk, out_chunk);
+            assert!(out == data, "{} ({in_chunk}/{out_chunk})", A::NAME);
+            assert!(
+                peak <= 200 << 10,
+                "{}: {peak} compressed bytes held ({in_chunk}/{out_chunk})",
+                A::NAME
+            );
+        }
+    }
+    // Incompressible, so the payload is as long as the data.
+    let data = noise(1 << 20, 0xC0FFEE);
+    check::<Lh1>(&data, true);
+    check::<Lh2>(&data, true);
+    for with_len in [true, false] {
+        check::<Lh4>(&data, with_len);
+        check::<Lh5>(&data, with_len);
+        check::<Lh6>(&data, with_len);
+        check::<Lh7>(&data, with_len);
+    }
+}
+
+/// Streaming and one-shot decodes agree on compressible data too (matches
+/// across input and output chunk boundaries), for every method.
+#[test]
+fn chunked_decode_matches_one_shot() {
+    fn check<A: Algorithm<Decoder = compcol::lha::Decoder, DecoderConfig = DecoderConfig>>(
+        data: &[u8],
+    ) where
+        A::Encoder: Encoder,
+    {
+        let payload = encode_chunked(A::encoder(), data, 1 << 16, 1 << 16);
+        for (in_chunk, out_chunk) in [(usize::MAX, 1 << 16), (1, 1), (7, 3), (300, 5000)] {
+            let dec = A::decoder_with(DecoderConfig::with_len(data.len()));
+            let (out, _) = decode_tracking_input(dec, &payload, in_chunk, out_chunk);
+            assert!(out == data, "{} ({in_chunk}/{out_chunk})", A::NAME);
+        }
+    }
+    for data in sample_inputs() {
+        check::<Lh1>(&data);
+        check::<Lh2>(&data);
+        check::<Lh4>(&data);
+        check::<Lh5>(&data);
+        check::<Lh6>(&data);
+        check::<Lh7>(&data);
+    }
+    let data = lh2_stress_input();
+    check::<Lh2>(&data);
+    check::<Lh7>(&data);
+}
+
+/// A `decode` call with an empty output buffer only queues its input, and
+/// a bad stream is then reported by `finish`.
+#[test]
+fn empty_output_decode_only_queues() {
+    let data = b"queue everything, then drain with finish ".repeat(400);
+    let payload = encode_chunked(Lh5::encoder(), &data, 1 << 16, 1 << 16);
+    let mut dec = Lh5::decoder();
+    let (p, status) = dec.decode(&payload, &mut []).unwrap();
+    assert_eq!(p.consumed, payload.len());
+    assert!(matches!(status, Status::InputEmpty));
+    assert_eq!(dec.buffered_input(), payload.len());
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let (p, status) = dec.finish(&mut buf).unwrap();
+        out.extend_from_slice(&buf[..p.written]);
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+    }
+    assert!(out == data);
+
+    let mut dec = Lh5::decoder();
+    dec.decode(&[0, 0], &mut []).unwrap(); // a block of zero codes
+    assert_eq!(dec.finish(&mut buf).unwrap_err(), Error::Corrupt);
 }

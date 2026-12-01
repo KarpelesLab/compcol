@@ -19,7 +19,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
-use crate::lha::bits::{BitReader, BitWriter};
+use crate::lha::bits::{BitReader, BitState, BitWriter};
 
 // ─── LZSS parameters ─────────────────────────────────────────────────────
 
@@ -216,52 +216,159 @@ impl Tree {
 
 // ─── decoder ─────────────────────────────────────────────────────────────
 
+/// Most input one code reads: a character code is a path through the
+/// 627-node tree (the decoder gives up on a longer one), a position is 14
+/// bits.
+const SYMBOL_MARGIN: usize = 128;
+
 /// Decode an lh1 payload (length header already stripped) of declared
 /// length `expected`.
 pub fn decode_payload(payload: &[u8], expected: usize) -> Result<Vec<u8>, Error> {
     let mut out: Vec<u8> = Vec::with_capacity(expected.min(1 << 20));
-    if expected == 0 {
-        return Ok(out);
+    let mut dec = StreamDecoder::new(expected);
+    let mut buf = vec![0u8; 64 * 1024];
+    while !dec.is_done() {
+        let n = dec.decode(payload, &mut buf, true)?;
+        out.extend_from_slice(&buf[..n]);
+    }
+    Ok(out)
+}
+
+/// Resumable `lh1` decoder: takes its input as it arrives and writes into
+/// the caller's buffers. Same contract as
+/// [`StaticDecoder`](super::static_huff::StaticDecoder).
+pub(crate) struct StreamDecoder {
+    expected: usize,
+    /// Bytes produced so far.
+    produced: usize,
+    tree: Tree,
+    d_code: Vec<u8>,
+    d_len: Vec<u8>,
+    ring: Vec<u8>,
+    r: usize,
+    /// Saved bit-reader position into the payload.
+    bits: BitState,
+    /// Bytes of the current match not yet emitted, and their ring source.
+    copy_left: usize,
+    copy_src: usize,
+    done: bool,
+}
+
+impl core::fmt::Debug for StreamDecoder {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("StreamDecoder")
+            .field("expected", &self.expected)
+            .field("produced", &self.produced)
+            .field("done", &self.done)
+            .finish_non_exhaustive()
+    }
+}
+
+impl StreamDecoder {
+    pub(crate) fn new(expected: usize) -> Self {
+        let (_p_len, _p_code, d_code, d_len) = build_pos_tables();
+        Self {
+            expected,
+            produced: 0,
+            tree: Tree::new(),
+            d_code,
+            d_len,
+            ring: vec![b' '; N],
+            r: N - F,
+            bits: BitState::default(),
+            copy_left: 0,
+            copy_src: 0,
+            done: expected == 0,
+        }
     }
 
-    let (_p_len, _p_code, d_code, d_len) = build_pos_tables();
-    let mut tree = Tree::new();
-    let mut ring = vec![b' '; N];
-    let mut r = N - F;
-    let mut br = BitReader::new(payload);
+    /// True once the declared length has been decoded and emitted.
+    pub(crate) fn is_done(&self) -> bool {
+        self.done
+    }
 
-    while out.len() < expected {
-        let c = decode_char(&mut tree, &mut br)?;
-        if br.overran() {
-            return Err(Error::UnexpectedEnd);
-        }
-        if c < 256 {
-            out.push(c as u8);
-            ring[r] = c as u8;
-            r = (r + 1) & (N - 1);
-        } else {
-            let pos = decode_position(&mut br, &d_code, &d_len)?;
+    /// The saved read position, for dropping consumed input.
+    pub(crate) fn bits_mut(&mut self) -> &mut BitState {
+        &mut self.bits
+    }
+
+    /// Decode the next bytes into `out`; see
+    /// [`StaticDecoder::decode`](super::static_huff::StaticDecoder::decode).
+    pub(crate) fn decode(
+        &mut self,
+        payload: &[u8],
+        out: &mut [u8],
+        input_done: bool,
+    ) -> Result<usize, Error> {
+        let mut br = BitReader::resume(payload, self.bits);
+        let r = self.run(&mut br, out, input_done);
+        self.bits = br.save();
+        r
+    }
+
+    fn run(
+        &mut self,
+        br: &mut BitReader<'_>,
+        out: &mut [u8],
+        input_done: bool,
+    ) -> Result<usize, Error> {
+        let mut w = 0usize;
+        loop {
+            if self.copy_left > 0 {
+                // Byte by byte: each written byte may feed a later read
+                // when the match overlaps itself.
+                let n = self.copy_left.min(out.len() - w);
+                for slot in &mut out[w..w + n] {
+                    let b = self.ring[self.copy_src];
+                    *slot = b;
+                    self.ring[self.r] = b;
+                    self.r = (self.r + 1) & (N - 1);
+                    self.copy_src = (self.copy_src + 1) & (N - 1);
+                }
+                w += n;
+                self.produced += n;
+                self.copy_left -= n;
+                if self.copy_left > 0 {
+                    return Ok(w);
+                }
+            }
+            if self.produced >= self.expected {
+                self.done = true;
+                return Ok(w);
+            }
+            if w == out.len() {
+                return Ok(w);
+            }
+            if !input_done && br.available_bytes() < SYMBOL_MARGIN {
+                return Ok(w);
+            }
+
+            let c = decode_char(&mut self.tree, br)?;
             if br.overran() {
                 return Err(Error::UnexpectedEnd);
             }
-            let len = c - 255 + THRESHOLD; // c - 256 + MIN_MATCH
-            if len > F {
-                return Err(Error::Corrupt);
-            }
-            // Source index = (r - pos - 1) in the ring.
-            let src0 = (r + N - pos - 1) & (N - 1);
-            for k in 0..len {
-                if out.len() >= expected {
-                    break;
+            if c < 256 {
+                out[w] = c as u8;
+                w += 1;
+                self.produced += 1;
+                self.ring[self.r] = c as u8;
+                self.r = (self.r + 1) & (N - 1);
+            } else {
+                let pos = decode_position(br, &self.d_code, &self.d_len)?;
+                if br.overran() {
+                    return Err(Error::UnexpectedEnd);
                 }
-                let b = ring[(src0 + k) & (N - 1)];
-                out.push(b);
-                ring[r] = b;
-                r = (r + 1) & (N - 1);
+                let len = c - 255 + THRESHOLD; // c - 256 + MIN_MATCH
+                if len > F {
+                    return Err(Error::Corrupt);
+                }
+                // Source index = (r - pos - 1) in the ring. A match running
+                // past the declared size is cut short there.
+                self.copy_src = (self.r + N - pos - 1) & (N - 1);
+                self.copy_left = len.min(self.expected - self.produced);
             }
         }
     }
-    Ok(out)
 }
 
 fn decode_char(tree: &mut Tree, br: &mut BitReader<'_>) -> Result<usize, Error> {

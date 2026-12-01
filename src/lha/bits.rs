@@ -20,7 +20,24 @@ pub struct BitState {
     consumed_bits: u64,
 }
 
-/// MSB-first bit reader over a fully-buffered input slice.
+impl BitState {
+    /// Leading input bytes the reader no longer needs. A few fully read
+    /// bytes are kept so the bit counts stay consistent across
+    /// [`rebase`](Self::rebase).
+    pub fn discardable(&self) -> usize {
+        self.byte_pos.saturating_sub(4)
+    }
+
+    /// The owner dropped the first `n` bytes of the input
+    /// (`n <= discardable()`).
+    pub fn rebase(&mut self, n: usize) {
+        debug_assert!(n <= self.discardable());
+        self.byte_pos -= n;
+        self.consumed_bits -= 8 * n as u64;
+    }
+}
+
+/// MSB-first bit reader over the input buffered so far.
 pub struct BitReader<'a> {
     data: &'a [u8],
     /// Next byte index to pull from `data`.
@@ -36,6 +53,8 @@ pub struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    /// A reader at the start of `data`.
+    #[cfg(test)]
     pub fn new(data: &'a [u8]) -> Self {
         Self {
             data,
@@ -69,6 +88,12 @@ impl<'a> BitReader<'a> {
             nbits: self.nbits,
             consumed_bits: self.consumed_bits,
         }
+    }
+
+    /// Whole input bytes not consumed yet: reading up to that many cannot
+    /// run into the zero padding.
+    pub fn available_bytes(&self) -> usize {
+        self.data.len() - self.byte_pos + (self.nbits / 8) as usize
     }
 
     /// True once more bits have been *consumed* than the input actually
