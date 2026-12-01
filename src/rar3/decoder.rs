@@ -1786,31 +1786,11 @@ fn read_filter_declaration_ppmd(
     gate: &mut PpmdGate,
 ) -> Result<bool, Error> {
     let (seq, model) = (&mut pb.seq, &mut pb.model);
-    if !ppmd_fill(seq, 3, model, rc, gate)? {
+    let Some(head) = collect_declaration_ppmd(seq, |seq, n| ppmd_fill(seq, n, model, rc, gate))?
+    else {
         return Ok(false);
-    }
+    };
     let flags = seq[2] as u32;
-    let mut head = 3usize;
-    let mut decl_len = (flags & 0x07) + 1;
-    if decl_len == 7 {
-        head = 4;
-        if !ppmd_fill(seq, head, model, rc, gate)? {
-            return Ok(false);
-        }
-        decl_len = seq[3] as u32 + 7;
-    } else if decl_len == 8 {
-        head = 5;
-        if !ppmd_fill(seq, head, model, rc, gate)? {
-            return Ok(false);
-        }
-        decl_len = (seq[3] as u32) << 8 | seq[4] as u32;
-    }
-    if decl_len == 0 {
-        return Err(Error::Corrupt);
-    }
-    if !ppmd_fill(seq, head + decl_len as usize, model, rc, gate)? {
-        return Ok(false);
-    }
     let mut db = BitReader::new();
     db.feed_slice(&seq[head..]);
     seq.clear();
@@ -1819,6 +1799,44 @@ fn read_filter_declaration_ppmd(
         other => other,
     })?;
     Ok(true)
+}
+
+/// Collect the symbols of a PPMd-carried filter declaration in `seq`,
+/// which already holds the escape byte and the code: `seq[2]` is the flags
+/// byte and the payload starts at the returned offset. `fill(seq, n)`
+/// decodes symbols until `seq` holds `n`, or returns `Ok(false)` when it
+/// cannot yet; this then returns `Ok(None)` and is called again with the
+/// same `seq` once more input has arrived.
+fn collect_declaration_ppmd(
+    seq: &mut Vec<u8>,
+    mut fill: impl FnMut(&mut Vec<u8>, usize) -> Result<bool, Error>,
+) -> Result<Option<usize>, Error> {
+    if !fill(seq, 3)? {
+        return Ok(None);
+    }
+    let flags = seq[2] as u32;
+    let mut head = 3usize;
+    let mut decl_len = (flags & 0x07) + 1;
+    if decl_len == 7 {
+        head = 4;
+        if !fill(seq, head)? {
+            return Ok(None);
+        }
+        decl_len = seq[3] as u32 + 7;
+    } else if decl_len == 8 {
+        head = 5;
+        if !fill(seq, head)? {
+            return Ok(None);
+        }
+        decl_len = (seq[3] as u32) << 8 | seq[4] as u32;
+    }
+    if decl_len == 0 {
+        return Err(Error::Corrupt);
+    }
+    if !fill(seq, head + decl_len as usize)? {
+        return Ok(None);
+    }
+    Ok(Some(head))
 }
 
 // ─── In-band filter declarations (main symbol 257) ──────────────────────
@@ -2660,6 +2678,100 @@ mod tests {
                 "budget {budget}: never stopped inside an escape sequence"
             );
         }
+    }
+
+    /// A filter declaration carried in a PPMd block is collected symbol by
+    /// symbol, and the input can run out after any of them. However the
+    /// symbols are doled out — one per attempt, a few, or all at once — the
+    /// same declaration comes out, for each of the three length encodings,
+    /// and it schedules the same filter.
+    #[test]
+    fn ppmd_filter_declaration_resumes_at_every_symbol() {
+        // Slot reset, window at +0 of 4 bytes, r0 = 1 channel, the Delta
+        // program — as in `reset_cancels_all_pending_without_applying`.
+        let mut w = BitWriter::new();
+        w.push_vm_number(0);
+        w.push_vm_number(0);
+        w.push_vm_number(4);
+        w.push(0x01, 7);
+        w.push_vm_number(1);
+        w.push_vm_number(DELTA_PROG.len() as u32);
+        for &b in &DELTA_PROG {
+            w.push(b as u32, 8);
+        }
+        let flags = 0xB0u8;
+        // The same payload under each length encoding: 3 bits (a 5-byte
+        // stand-in: the real payload is longer than 6), one byte, two bytes.
+        let short = [0x11u8, 0x22, 0x33, 0x44, 0x55];
+        let cases: [(std::vec::Vec<u8>, &[u8], usize); 3] = [
+            (vec![flags | 4], &short, 3),
+            (vec![flags | 6, (w.bytes.len() - 7) as u8], &w.bytes, 4),
+            (
+                vec![flags | 7, (w.bytes.len() >> 8) as u8, w.bytes.len() as u8],
+                &w.bytes,
+                5,
+            ),
+        ];
+        for (header, payload, want_head) in cases {
+            let mut symbols = vec![0xC8u8, 3]; // escape byte, code 3
+            symbols.extend_from_slice(&header);
+            symbols.extend_from_slice(payload);
+            for step in [1usize, 2, 7, usize::MAX] {
+                // The escape byte and the code are in `seq` by the time the
+                // declaration reader runs.
+                let mut seq = symbols[..2].to_vec();
+                let mut attempts = 0;
+                let head = loop {
+                    attempts += 1;
+                    // Each attempt may decode `step` symbols before the
+                    // input runs short.
+                    let mut budget = step;
+                    let got = collect_declaration_ppmd(&mut seq, |seq, n| {
+                        while seq.len() < n {
+                            if budget == 0 {
+                                return Ok(false);
+                            }
+                            budget -= 1;
+                            seq.push(symbols[seq.len()]);
+                        }
+                        Ok(true)
+                    })
+                    .unwrap();
+                    if let Some(head) = got {
+                        break head;
+                    }
+                    assert!(attempts <= symbols.len(), "no progress");
+                };
+                assert_eq!(head, want_head, "step {step}");
+                assert_eq!(seq, symbols, "step {step}");
+                assert_eq!(&seq[head..], payload, "step {step}");
+                if step == 1 {
+                    assert_eq!(attempts, symbols.len() - 2);
+                }
+                if payload.len() == w.bytes.len() {
+                    let mut ctx = test_ctx();
+                    ctx.out = vec![0; 2];
+                    let mut db = BitReader::new();
+                    db.feed_slice(&seq[head..]);
+                    parse_declaration_payload(&mut ctx, seq[2] as u32, &mut db).unwrap();
+                    assert_eq!(ctx.pending_filters.len(), 1);
+                    let f = ctx.pending_filters[0];
+                    assert_eq!((f.start, f.length, f.channels), (2, 4, 1));
+                    assert_eq!(f.program, StdProgram::Delta);
+                }
+            }
+        }
+
+        // A two-byte length of zero is malformed, whenever it is noticed.
+        let symbols = [0xC8u8, 3, flags | 7, 0, 0];
+        let mut seq = symbols[..2].to_vec();
+        let err = collect_declaration_ppmd(&mut seq, |seq, n| {
+            while seq.len() < n {
+                seq.push(symbols[seq.len()]);
+            }
+            Ok(true)
+        });
+        assert_eq!(err, Err(Error::Corrupt));
     }
 
     /// Damaged and truncated PPMd members (a flipped bit in the first, or
