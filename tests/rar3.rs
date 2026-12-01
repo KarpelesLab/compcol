@@ -935,9 +935,14 @@ fn decode_chunked(
         let mut off = 0;
         while off < chunk.len() {
             match dec.decode(&chunk[off..], &mut buf) {
-                Ok((p, _)) => {
+                Ok((p, status)) => {
                     off += p.consumed;
                     out.extend_from_slice(&buf[..p.written]);
+                    if matches!(status, Status::StreamEnd) {
+                        // The member ended before its payload did; what
+                        // follows is not the decoder's to consume.
+                        return (out, None, peak);
+                    }
                     assert!(p.consumed + p.written > 0, "decode made no progress");
                 }
                 Err(e) => return (out, Some(e), peak),
@@ -1369,6 +1374,113 @@ fn filter_start_beyond_dictionary_is_corrupt() {
     let syn = build_lz_stream(&ops);
     let (_, err, _) = decode_chunked(Decoder::new(), &syn.stream, usize::MAX, 4096);
     assert_eq!(err, Some(Error::Corrupt));
+}
+
+// ─── Streaming the compressed input ──────────────────────────────────────
+
+/// Decode `input` offered `in_chunk` bytes at a time (all of it at once for
+/// `usize::MAX`) through a 64 KiB output buffer. Returns the output and the
+/// most compressed bytes the decoder held between calls.
+fn decode_tracking_input(mut dec: Decoder, input: &[u8], in_chunk: usize) -> (Vec<u8>, usize) {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut peak = 0;
+    let mut off = 0;
+    let mut ended = false;
+    while off < input.len() && !ended {
+        let end = off.saturating_add(in_chunk).min(input.len());
+        let (p, status) = dec.decode(&input[off..end], &mut buf).unwrap();
+        off += p.consumed;
+        out.extend_from_slice(&buf[..p.written]);
+        peak = peak.max(dec.buffered_input());
+        ended = matches!(status, Status::StreamEnd);
+        assert!(
+            ended || p.consumed + p.written > 0,
+            "decode made no progress"
+        );
+    }
+    loop {
+        let (p, status) = dec.finish(&mut buf).unwrap();
+        out.extend_from_slice(&buf[..p.written]);
+        if matches!(status, Status::StreamEnd) {
+            return (out, peak);
+        }
+        assert!(p.written > 0, "finish made no progress");
+    }
+}
+
+/// The compressed input is decoded as it arrives, not collected first: a
+/// 2.25 MiB member drained through `decode` never has more than a few
+/// hundred KiB of it inside the decoder — whether the caller offers it in
+/// small pieces or all at once (the decoder then takes it a piece at a
+/// time, as it needs it).
+#[test]
+fn compressed_input_is_not_accumulated() {
+    // Three bits per literal: 6 MiB of output from 2.25 MiB of input.
+    let ops: Vec<Op> = (0..6usize << 20)
+        .map(|i| Op::Lit(SYN_LITERALS[(i ^ (i >> 7) ^ (i >> 13)) & 3]))
+        .collect();
+    let syn = build_lz_stream(&ops);
+    assert!(syn.stream.len() > 2 << 20);
+    for in_chunk in [usize::MAX, 1 << 20, 4096, 61] {
+        let dec = Decoder::with_unpack_size(syn.raw.len() as u64);
+        let (out, peak) = decode_tracking_input(dec, &syn.stream, in_chunk);
+        assert!(out == syn.raw, "output differs (input by {in_chunk})");
+        assert!(
+            peak <= 300 << 10,
+            "{peak} compressed bytes held (input by {in_chunk})"
+        );
+    }
+}
+
+/// A `decode` call with an empty output buffer only queues its input, so
+/// the "queue everything, then drain with `finish`" convention still
+/// works, and still reports a bad stream from `finish`.
+#[test]
+fn empty_output_decode_only_queues() {
+    let mut dec = Decoder::with_unpack_size(20001);
+    let (p, status) = dec.decode(PPMD_NOTES, &mut []).unwrap();
+    assert_eq!(p.consumed, PPMD_NOTES.len());
+    assert!(matches!(status, Status::InputEmpty));
+    assert_eq!(dec.buffered_input(), PPMD_NOTES.len());
+    let mut out = Vec::new();
+    drain(&mut dec, &mut out);
+    assert_eq!(crc32(&out), 0x0E1A_EC07);
+
+    // Damaged from the first byte: still accepted by `decode`.
+    let mut bad = PPMD_NOTES.to_vec();
+    bad[0] = 0x80; // a PPMd continuation block with no model to continue
+    let mut dec = Decoder::with_unpack_size(20001);
+    dec.decode(&bad, &mut []).unwrap();
+    assert_eq!(dec.finish(&mut [0u8; 64]).unwrap_err(), Error::Corrupt);
+}
+
+/// Once the member has produced its declared size, `decode` reports the
+/// end of the stream and stops taking input (it may already have taken
+/// some of what follows the member: it reads ahead by up to a chunk).
+#[test]
+fn decode_reports_stream_end_and_stops_taking_input() {
+    let syn = build_lz_stream(&run_ops(40, 3));
+    let mut input = syn.stream.clone();
+    input.resize(input.len() + (1 << 20), 0xAB);
+    let mut dec = Decoder::with_unpack_size(syn.raw.len() as u64);
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut off = 0;
+    loop {
+        let (p, status) = dec.decode(&input[off..], &mut buf).unwrap();
+        off += p.consumed;
+        out.extend_from_slice(&buf[..p.written]);
+        if matches!(status, Status::StreamEnd) {
+            break;
+        }
+        assert!(p.consumed + p.written > 0);
+    }
+    assert!(out == syn.raw);
+    assert!(off < input.len());
+    let (p, status) = dec.finish(&mut buf).unwrap();
+    assert_eq!(p.written, 0);
+    assert!(matches!(status, Status::StreamEnd));
 }
 
 // ─── Streaming through PPMd blocks ───────────────────────────────────────

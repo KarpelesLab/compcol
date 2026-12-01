@@ -31,15 +31,6 @@ impl BitReader {
         Self::default()
     }
 
-    /// A reader positioned at the start of `bytes`, taking ownership of them
-    /// (no copy).
-    pub fn from_vec(bytes: alloc::vec::Vec<u8>) -> Self {
-        Self {
-            buf: bytes,
-            ..Self::default()
-        }
-    }
-
     /// Lend the underlying byte buffer out, leaving the reader empty. The
     /// PPMd path reads the same bytes through the range decoder; the caller
     /// hands them back with [`restore_buf`](Self::restore_buf) and then
@@ -56,6 +47,28 @@ impl BitReader {
     /// Append raw bytes to the input buffer.
     pub fn feed_slice(&mut self, bytes: &[u8]) {
         self.buf.extend_from_slice(bytes);
+    }
+
+    /// Whole bytes still unread: buffered in the accumulator or waiting in
+    /// the input buffer. A read of up to `8 * available_bytes()` bits
+    /// cannot run out.
+    #[inline]
+    pub fn available_bytes(&self) -> usize {
+        self.buf.len() - self.byte_pos + (self.nbits / 8) as usize
+    }
+
+    /// Bytes held in the input buffer, read or not.
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// Drop the first `n` bytes of the input buffer, which must all have
+    /// been consumed (`n <= consumed_bytes()`); later positions shift down
+    /// by `n`.
+    pub fn discard_consumed(&mut self, n: usize) {
+        debug_assert!(n <= self.consumed_bytes());
+        self.buf.drain(..n);
+        self.byte_pos -= n;
     }
 
     /// Refill the accumulator with up to 7 input bytes (56 bits) so the next

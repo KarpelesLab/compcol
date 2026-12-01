@@ -14,14 +14,27 @@
 //!
 //! ## Streaming and memory
 //!
-//! The compressed stream is still buffered in full by `decode`, and
-//! decoding starts on the first `finish` call: a PPMd block's range coder
-//! reads ahead of the symbols it has decoded, and neither path retries a
-//! symbol cut short by a chunk boundary. From there the output is produced
-//! incrementally, as the caller drains it: `finish` returns as soon as it
-//! has bytes to hand out, and decoding resumes at the next symbol on the
-//! next call — in LZ and PPMd blocks alike (a PPMd block's range coder is
-//! saved between calls; an escape sequence counts as one symbol).
+//! The decoder works incrementally at both ends. `decode` decodes the
+//! member as its compressed bytes arrive and drops them once decoded: it
+//! takes input only when the next symbol needs it — 128 KiB at a time at
+//! most, however much the caller offers, so `consumed` can be less than
+//! the input given — and holds a few hundred KiB of compressed data at
+//! most. Decoding never backs out of a symbol; instead each step waits
+//! until the most it could read is buffered (16 bytes for an LZ symbol,
+//! about 16 KiB for a PPMd symbol, whose range coder reads ahead, the
+//! whole of a filter declaration), so the last stretch of a member is
+//! decoded once `finish` has declared the input complete.
+//!
+//! A `decode` call with an **empty** output buffer has no room for a
+//! result: it decodes nothing and queues all of its input. Feeding a whole
+//! member that way and draining it with `finish` therefore still works,
+//! and reports a bad stream from `finish` — but it holds the whole member
+//! in memory.
+//!
+//! The output is produced as the caller drains it: a call returns as soon
+//! as it has bytes to hand out, and decoding resumes at the next symbol on
+//! the next call — in LZ and PPMd blocks alike (a PPMd block's range coder
+//! is saved between calls).
 //!
 //! Decoded bytes are released one dictionary behind the decoding position
 //! — the lag the reference decoder has between unpacking into its 4 MiB
@@ -31,6 +44,10 @@
 //! plus one filter window (about 4.3 MiB), whatever the unpacked size.
 //! Members smaller than the dictionary are released when they end, so an
 //! error in such a member is reported before any of its output.
+//!
+//! Once the member has produced its declared size, `decode` reports the
+//! end of the stream and takes no more input. (A solid member also reads
+//! its end-of-member marker first, which may need `finish`.)
 //!
 //! Set an output limit ([`set_output_limit`](crate::Decoder::set_output_limit),
 //! or wrap the decoder in a [`LimitedDecoder`](crate::limit::LimitedDecoder))
@@ -120,9 +137,12 @@ pub struct Decoder {
     solid: bool,
     /// The decode context: window, code tables, offset history, filter
     /// programs, PPMd model, and the current member's input and undelivered
-    /// output. Created on the first `finish`; dropped once a stream has
+    /// output. Created when a member begins; dropped once a stream has
     /// drained unless `solid`.
     ctx: Option<Box<RunCtx>>,
+    /// `finish` has been called for the current member: its input is
+    /// complete.
+    finishing: bool,
     /// Advisory output limit (see `raw_set_output_limit`); `u64::MAX` when
     /// unset. Configuration: survives `reset`.
     output_limit: u64,
@@ -135,10 +155,10 @@ pub struct Decoder {
 }
 
 enum State {
-    /// Buffering input until [`finish`] is called.
-    Buffering { input: Vec<u8> },
-    /// `finish` has been called: the member is being decoded and its output
-    /// drained, a piece per call.
+    /// No input seen yet for the current member.
+    Idle,
+    /// The member is being decoded and its output drained, a piece per
+    /// call.
     Decoding,
     /// Stream is fully decoded and output drained.
     Done,
@@ -153,13 +173,14 @@ impl Decoder {
     /// uncompressed length in-band.
     pub fn new() -> Self {
         Self {
-            state: State::Buffering { input: Vec::new() },
+            state: State::Idle,
             unpack_size: u64::MAX,
             e8_enabled: false,
             e8_translate_e9: false,
             poisoned: false,
             solid: false,
             ctx: None,
+            finishing: false,
             output_limit: u64::MAX,
             produced_before: 0,
             max_ppmd_memory: crate::ppmd::MAX_MEMORY,
@@ -245,7 +266,8 @@ impl Decoder {
             return Err(Error::Unsupported);
         }
         self.unpack_size = unpack_size;
-        self.state = State::Buffering { input: Vec::new() };
+        self.state = State::Idle;
+        self.finishing = false;
         Ok(())
     }
 
@@ -260,40 +282,95 @@ impl Decoder {
         self.ctx.as_deref().map_or(0, |ctx| ctx.out.len())
     }
 
+    /// Compressed bytes currently held inside the decoder (testing aid:
+    /// shows the input is not accumulated while the caller drains).
+    #[doc(hidden)]
+    pub fn buffered_input(&self) -> usize {
+        self.ctx.as_deref().map_or(0, |ctx| ctx.bits.buffered_len())
+    }
+
     fn poison<T>(&mut self, e: Error) -> Result<T, Error> {
         self.poisoned = true;
         Err(e)
     }
 
+    /// Begin the current member on its first `decode` or `finish`.
+    fn start_member(&mut self) {
+        if !matches!(self.state, State::Idle) {
+            return;
+        }
+        if self.unpack_size == 0 {
+            self.state = State::Done;
+            return;
+        }
+        let limit = self.output_limit.saturating_sub(self.produced_before);
+        let e8 = self.e8_enabled.then_some(self.e8_translate_e9);
+        let ctx = self.ctx.get_or_insert_with(|| Box::new(RunCtx::new()));
+        ctx.max_ppmd_memory = self.max_ppmd_memory;
+        ctx.begin_member(self.unpack_size, limit, e8);
+        self.state = State::Decoding;
+    }
+
     /// Hand out decoded bytes, decoding more of the member when none are
-    /// waiting. Returns the bytes written to `output`; moves to `Done` once
-    /// the member is finished and fully drained.
+    /// waiting and taking bytes from `input` when decoding needs them.
+    /// Returns the bytes taken from `input` and written to `output`; moves
+    /// to `Done` once the member is finished and fully drained.
     ///
     /// Decoding only ever runs with nothing waiting and nothing yet copied
     /// to `output` in this call: if it were to fail after bytes had been
     /// copied out, the error would swallow them, and how many would depend
     /// on the size of `output`.
-    fn advance(&mut self, output: &mut [u8]) -> Result<usize, Error> {
-        if !matches!(self.state, State::Decoding) {
-            return Ok(0);
-        }
+    ///
+    /// Input is taken only when the next symbol cannot be decoded from what
+    /// is buffered, and then [`FEED_CHUNK`] bytes at most, so the decoder
+    /// holds a bounded amount of compressed data however much the caller
+    /// offers. The one exception is a `decode` call with an empty
+    /// `output`: it has no room for a result, so it decodes nothing and
+    /// queues all of `input` — which keeps the "queue everything, then
+    /// drain with `finish`" calling convention working, errors surfacing
+    /// from `finish` included.
+    fn step(&mut self, input: &[u8], output: &mut [u8]) -> Result<(usize, usize), Error> {
         let solid = self.solid;
-        let ctx = self.ctx.as_deref_mut().ok_or(Error::Corrupt)?;
-        if !ctx.has_ready() && !ctx.member_finished() {
-            ctx.pump(solid)?;
-        }
-        let written = ctx.drain_into(output);
-        if !ctx.has_ready() && ctx.member_finished() {
-            self.produced_before = self.produced_before.saturating_add(ctx.produced());
-            if solid {
-                ctx.end_member();
-            } else {
-                // A one-shot stream has no further use for the 4 MiB window.
-                self.ctx = None;
+        let mut consumed = 0usize;
+        let mut written = 0usize;
+        while matches!(self.state, State::Decoding) {
+            let ctx = self.ctx.as_deref_mut().ok_or(Error::Corrupt)?;
+            if output.is_empty() && !ctx.input_done {
+                ctx.feed(input);
+                return Ok((input.len(), 0));
             }
-            self.state = State::Done;
+            if ctx.has_ready() {
+                written = ctx.drain_into(output);
+            }
+            if ctx.has_ready() {
+                break;
+            }
+            if ctx.member_finished() {
+                self.produced_before = self.produced_before.saturating_add(ctx.produced());
+                if solid {
+                    ctx.end_member();
+                } else {
+                    // A one-shot stream has no further use for the 4 MiB
+                    // window.
+                    self.ctx = None;
+                }
+                self.state = State::Done;
+                break;
+            }
+            if written > 0 {
+                break;
+            }
+            if ctx.pump(solid)? {
+                // The next symbol needs input that is not buffered yet.
+                if consumed == input.len() {
+                    break;
+                }
+                let n = (input.len() - consumed).min(FEED_CHUNK);
+                ctx.feed(&input[consumed..consumed + n]);
+                consumed += n;
+            }
         }
-        Ok(written)
+        Ok((consumed, written))
     }
 }
 
@@ -308,26 +385,20 @@ impl RawDecoder for Decoder {
         if self.poisoned {
             return Err(Error::Corrupt);
         }
-        let mut consumed = 0usize;
-        let mut written = 0usize;
-        // RAR3 needs the entire compressed stream before it can decode (see
-        // the module docs), so input is buffered until `finish`. Once
-        // decoding has started, `decode` drains output just like `finish`.
-        match &mut self.state {
-            State::Buffering { input: buf } => {
-                buf.extend_from_slice(input);
-                consumed = input.len();
-            }
-            State::Decoding => match self.advance(output) {
-                Ok(n) => written = n,
-                Err(e) => return self.poison(e),
-            },
-            State::Done => {}
-        }
+        self.start_member();
+        // Once `finish` has declared the input complete, `decode` only
+        // drains.
+        let input = if self.finishing { &[][..] } else { input };
+        let (consumed, written) = match self.step(input, output) {
+            Ok(p) => p,
+            Err(e) => return self.poison(e),
+        };
         Ok(RawProgress {
             consumed,
             written,
-            done: false,
+            // Whatever follows a finished member (padding, the next archive
+            // header) is not ours to consume.
+            done: matches!(self.state, State::Done),
         })
     }
 
@@ -335,22 +406,13 @@ impl RawDecoder for Decoder {
         if self.poisoned {
             return Err(Error::Corrupt);
         }
-        // First call: start decoding the buffered member.
-        if let State::Buffering { input } = &mut self.state {
-            let input = core::mem::take(input);
-            if self.unpack_size == 0 {
-                self.state = State::Done;
-            } else {
-                let limit = self.output_limit.saturating_sub(self.produced_before);
-                let e8 = self.e8_enabled.then_some(self.e8_translate_e9);
-                let ctx = self.ctx.get_or_insert_with(|| Box::new(RunCtx::new()));
-                ctx.max_ppmd_memory = self.max_ppmd_memory;
-                ctx.begin_member(input, self.unpack_size, limit, e8);
-                self.state = State::Decoding;
-            }
+        self.start_member();
+        self.finishing = true;
+        if let Some(ctx) = self.ctx.as_deref_mut() {
+            ctx.input_done = true;
         }
-        let written = match self.advance(output) {
-            Ok(n) => n,
+        let (_, written) = match self.step(&[], output) {
+            Ok(p) => p,
             Err(e) => return self.poison(e),
         };
         Ok(RawProgress {
@@ -361,7 +423,8 @@ impl RawDecoder for Decoder {
     }
 
     fn raw_reset(&mut self) {
-        self.state = State::Buffering { input: Vec::new() };
+        self.state = State::Idle;
+        self.finishing = false;
         self.poisoned = false;
         // A reset starts a fresh stream: any solid history is gone.
         self.ctx = None;
@@ -412,8 +475,42 @@ const HELD_AFTER_RELEASE_MAX: u64 = DICT_DEFAULT_SIZE as u64 + FILTER_MAX_BLOCK 
 /// corrupt once it crosses this.
 const FILTER_WORK_FACTOR: u64 = 4;
 
+/// Most compressed bytes taken from the caller in one go when decoding runs
+/// short of input.
+const FEED_CHUNK: usize = 128 << 10;
+
+/// Input compaction threshold: the consumed prefix of the input buffer is
+/// dropped once it is at least this long and at least half the buffer, so
+/// the copying stays linear in the input.
+const INPUT_COMPACT_MIN: usize = 4096;
+
+// Decoding never backs out of a symbol. While more input may still arrive,
+// each decoding step therefore waits until the most it could read is
+// buffered; once `finish` has declared the input complete the steps run
+// unconditionally and a stream that stops short is handled as before.
+
+/// Most input an LZ block header reads: 20 precode lengths of up to 8 bits
+/// and up to 404 code lengths of at most 15 + 7 bits come to about 1.2 KiB;
+/// a PPMd block header is 3 bytes.
+const HEADER_MARGIN: usize = 2048;
+
+/// Most input one LZ symbol reads, the bits of an end-of-block marker
+/// included: 15 + 5 length bits, 15 + 18 offset bits and a 15-bit low
+/// offset code, under 9 bytes. A filter declaration is longer and waits for
+/// its own length (see [`expand`]).
+const LZ_SYMBOL_MARGIN: usize = 16;
+
+/// Most input one PPMd symbol reads: the first decision plus one per
+/// escape — each escape moves to a context with strictly more symbols, of
+/// which there are at most 256 — and the range coder gives up after 64
+/// normalisation bytes per decision (4 while it is healthy).
+const PPMD_SYMBOL_MARGIN: usize = 258 * 64;
+
 /// How a run of symbol decoding ended.
 enum Segment {
+    /// The next symbol needs more input than is buffered, and more may
+    /// still arrive.
+    NeedInput,
     /// Decoded output is waiting for the caller; decoding resumes at the
     /// next symbol once it has been drained.
     Paused,
@@ -444,12 +541,26 @@ enum Phase {
     Header,
     /// Symbols of the current block (LZ or PPMd) are next.
     Symbols,
+    /// A block header is next, in the tail of a member whose declared size
+    /// has been produced: its tables are for the *next* member of the solid
+    /// group, and this member ends once they are read.
+    TailHeader,
     /// The member is complete; only draining remains.
     Finished,
 }
 
 struct RunCtx {
+    /// The member's compressed input: what has arrived and is not consumed
+    /// yet (the consumed prefix is dropped as decoding moves on).
     bits: BitReader,
+    /// No more input will arrive for this member (`finish` was called).
+    input_done: bool,
+    /// Main symbol 257 has been read and its filter declaration has not.
+    decl_pending: bool,
+    /// Test hook, see [`PpmdGate`]: model symbols a `run_ppmd` call may
+    /// decode before it reports the input as short.
+    #[cfg(test)]
+    ppmd_symbol_budget: Option<u32>,
     lengths: Vec<u8>,
     main: Option<Box<Huffman>>,
     offset: Option<Box<Huffman>>,
@@ -534,6 +645,10 @@ struct PpmdBlock {
     /// a control code rather than a literal). Persists across blocks and
     /// members; updated by headers carrying an explicit escape byte.
     escape: u8,
+    /// The symbols of the escape sequence being decoded, the escape byte
+    /// first: a sequence the buffered input ended in the middle of resumes
+    /// from here once more arrives. Empty between sequences.
+    seq: Vec<u8>,
 }
 
 /// A declared filter program plus its per-slot remembered block length.
@@ -547,6 +662,10 @@ impl RunCtx {
     fn new() -> Self {
         RunCtx {
             bits: BitReader::new(),
+            input_done: false,
+            decl_pending: false,
+            #[cfg(test)]
+            ppmd_symbol_budget: None,
             // The length table survives across blocks (and solid members):
             // a successive block can signal "keep table" with a single
             // header bit and delta-code against what was most recently
@@ -591,11 +710,16 @@ impl RunCtx {
 
     /// Set up for one member's compressed payload against the (possibly
     /// carried-over) context.
-    fn begin_member(&mut self, input: Vec<u8>, unpack_size: u64, out_limit: u64, e8: Option<bool>) {
+    fn begin_member(&mut self, unpack_size: u64, out_limit: u64, e8: Option<bool>) {
         // Each member's payload is its own byte-aligned stream (the
         // container resets the bit input at every member boundary), so the
         // reader is rebuilt even when the rest of the context carries over.
-        self.bits = BitReader::from_vec(input);
+        self.bits = BitReader::new();
+        self.input_done = false;
+        self.decl_pending = false;
+        if let Some(pb) = self.ppmd.as_deref_mut() {
+            pb.seq.clear();
+        }
         self.out.clear();
         // Avoid grow-and-copy reallocations up to what the decoder holds in
         // steady state; a smaller member reserves just its declared size
@@ -627,6 +751,36 @@ impl RunCtx {
         } else {
             Phase::Header
         };
+    }
+
+    /// Queue compressed bytes of the current member.
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.member_finished() {
+            // Whatever follows the member's last symbol is not decoded.
+            return;
+        }
+        self.compact_input();
+        self.bits.feed_slice(bytes);
+    }
+
+    /// Drop the input decoding has moved past, once that is worth the copy.
+    fn compact_input(&mut self) {
+        // Inside a PPMd block the range coder reads the input, ahead of
+        // where the bit reader stopped after the block header.
+        let pos = match &self.ppmd_coder {
+            Some(coder) => coder.pos().min(self.bits.buffered_len()),
+            None => self.bits.consumed_bytes(),
+        };
+        if pos < INPUT_COMPACT_MIN || pos < self.bits.buffered_len() / 2 {
+            return;
+        }
+        if let Some(coder) = &mut self.ppmd_coder {
+            // Nothing reads the bit reader until the block ends, and it is
+            // repositioned then.
+            self.bits.seek_byte(pos);
+            coder.rebase(pos);
+        }
+        self.bits.discard_consumed(pos);
     }
 
     /// Drop the finished member's buffers; the shared history stays.
@@ -673,24 +827,42 @@ impl RunCtx {
         }
     }
 
-    /// Decode until final bytes are waiting for the caller or the member is
-    /// finished. Only called with nothing waiting, so the delivered prefix
-    /// can be dropped first.
+    /// Decode until final bytes are waiting for the caller, the member is
+    /// finished, or the next step needs input that has not arrived — the
+    /// only case that returns `true`. Only called with nothing waiting, so
+    /// the delivered prefix can be dropped first.
     ///
     /// LZ and PPMd blocks alike stop at the release pass that made bytes
     /// final, which is what keeps `out` bounded (see
     /// [`HELD_AFTER_RELEASE_MAX`]).
-    fn pump(&mut self, solid: bool) -> Result<(), Error> {
+    fn pump(&mut self, solid: bool) -> Result<bool, Error> {
         self.compact();
         loop {
             if self.has_ready() {
-                return Ok(());
+                return Ok(false);
             }
             match self.phase {
-                Phase::Finished => return Ok(()),
-                Phase::Header => {
+                Phase::Finished => return Ok(false),
+                Phase::Header | Phase::TailHeader => {
+                    if !self.input_done && self.bits.available_bytes() < HEADER_MARGIN {
+                        return Ok(true);
+                    }
                     parse_block_header(self)?;
-                    self.phase = Phase::Symbols;
+                    if matches!(self.phase, Phase::Header) {
+                        self.phase = Phase::Symbols;
+                    } else {
+                        if matches!(self.block, BlockKind::Ppm) {
+                            // A PPMd block starting exactly at the member
+                            // boundary would prime its range coder from
+                            // this member's tail bytes and keep pulling
+                            // from the next member's payload — cross-member
+                            // coder state we don't support (rar 6.24 starts
+                            // such blocks with a header in the next member
+                            // instead).
+                            return Err(Error::Unsupported);
+                        }
+                        self.finish_member(solid)?;
+                    }
                 }
                 Phase::Symbols => {
                     let seg = match self.block {
@@ -698,24 +870,11 @@ impl RunCtx {
                         BlockKind::Ppm => run_ppmd(self, solid)?,
                     };
                     match seg {
-                        Segment::Paused => return Ok(()),
+                        Segment::Paused => return Ok(false),
+                        Segment::NeedInput => return Ok(true),
                         Segment::MemberEnd => self.finish_member(solid)?,
                         Segment::NewTable => self.phase = Phase::Header,
-                        Segment::NewTableThenEnd => {
-                            parse_block_header(self)?;
-                            if matches!(self.block, BlockKind::Ppm) {
-                                // A PPMd block starting exactly at the
-                                // member boundary would prime its range
-                                // coder from this member's tail bytes and
-                                // keep pulling from the next member's
-                                // payload — cross-member coder state we
-                                // don't support (rar 6.24 starts such
-                                // blocks with a header in the next member
-                                // instead).
-                                return Err(Error::Unsupported);
-                            }
-                            self.finish_member(solid)?;
-                        }
+                        Segment::NewTableThenEnd => self.phase = Phase::TailHeader,
                     }
                 }
             }
@@ -961,7 +1120,11 @@ fn parse_block_header(ctx: &mut RunCtx) -> Result<(), Error> {
             if let Some(e) = init_esc {
                 model.set_init_esc(e as u32);
             }
-            ctx.ppmd = Some(Box::new(PpmdBlock { model, escape }));
+            ctx.ppmd = Some(Box::new(PpmdBlock {
+                model,
+                escape,
+                seq: Vec::new(),
+            }));
         } else {
             let ppmd = ctx.ppmd.as_deref_mut().ok_or(Error::Corrupt)?;
             if flags & 0x40 != 0 {
@@ -1113,8 +1276,34 @@ fn parse_block_header(ctx: &mut RunCtx) -> Result<(), Error> {
 
 fn expand(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
     loop {
+        if ctx.decl_pending {
+            // A filter declaration (after main symbol 257): a flags byte,
+            // up to two length bytes, then the payload they announce. Wait
+            // for all of it — up to 64 KiB — before reading any.
+            if !ctx.input_done {
+                let avail = ctx.bits.available_bytes();
+                if avail < 4 {
+                    return Ok(Segment::NeedInput);
+                }
+                let head = ctx.bits.peek(24)?;
+                let payload = match head >> 16 & 0x07 {
+                    6 => (head >> 8 & 0xFF) + 7,
+                    7 => head & 0xFFFF,
+                    n => n + 1,
+                };
+                if avail < payload as usize + 4 {
+                    return Ok(Segment::NeedInput);
+                }
+            }
+            read_filter_declaration(ctx)?;
+            ctx.decl_pending = false;
+            continue;
+        }
         if ctx.done() {
             if solid {
+                if !ctx.input_done && ctx.bits.available_bytes() < LZ_SYMBOL_MARGIN {
+                    return Ok(Segment::NeedInput);
+                }
                 return read_member_end_lz(ctx);
             }
             return Ok(Segment::MemberEnd);
@@ -1127,6 +1316,10 @@ fn expand(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
                 // offset history are exactly where the next call resumes.
                 return Ok(Segment::Paused);
             }
+        }
+
+        if !ctx.input_done && ctx.bits.available_bytes() < LZ_SYMBOL_MARGIN {
+            return Ok(Segment::NeedInput);
         }
 
         // Decode the next main-tree symbol.
@@ -1178,7 +1371,8 @@ fn expand(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
                 // Filter declaration: a standard-program instance gets
                 // scheduled over a window of upcoming output; anything we
                 // can't run natively fails the stream (inside the parser).
-                read_filter_declaration(ctx)?;
+                // Read at the top of the loop, once it has all arrived.
+                ctx.decl_pending = true;
             }
             258 => {
                 // Repeat last (offset, length).
@@ -1339,16 +1533,20 @@ fn read_member_end_lz(ctx: &mut RunCtx) -> Result<Segment, Error> {
 /// interleave seamlessly.
 ///
 /// Like [`expand`], this returns [`Segment::Paused`] as soon as a release
-/// pass has made bytes final. The model lives in the context; the range
-/// coder borrows the input, so it is rebuilt on every call — primed from
-/// the payload on the block's first call, restored from
-/// `RunCtx::ppmd_coder` after a pause. On any other return the block is
-/// over and the bit reader is repositioned to the byte where the
-/// range-coded data ended.
+/// pass has made bytes final, and [`Segment::NeedInput`] when the next
+/// symbol could read past the buffered input. The model lives in the
+/// context; the range coder borrows the input, so it is rebuilt on every
+/// call — primed from the payload on the block's first call, restored from
+/// `RunCtx::ppmd_coder` after either of those returns. On any other return
+/// the block is over and the bit reader is repositioned to the byte where
+/// the range-coded data ended.
 fn run_ppmd(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
     let saved = ctx.ppmd_coder.take();
     if saved.is_none() {
         ctx.bits.byte_align();
+        if !ctx.input_done && ctx.bits.available_bytes() < PPMD_SYMBOL_MARGIN {
+            return Ok(Segment::NeedInput);
+        }
     }
     let payload_start = ctx.bits.consumed_bytes();
     // The range decoder reads the same bytes the bit reader owns: borrow
@@ -1376,7 +1574,7 @@ fn run_ppmd(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
     };
     ctx.bits.restore_buf(input);
     let (seg, coder, end_pos) = result?;
-    if matches!(seg, Segment::Paused) {
+    if matches!(seg, Segment::Paused | Segment::NeedInput) {
         // The bit reader stays where the block's header left it; nothing
         // reads it until the block ends.
         ctx.ppmd_coder = Some(coder);
@@ -1386,10 +1584,48 @@ fn run_ppmd(ctx: &mut RunCtx, solid: bool) -> Result<Segment, Error> {
     Ok(seg)
 }
 
+/// Decides whether the next PPMd symbol may be decoded from the input
+/// buffered so far.
+struct PpmdGate {
+    /// No more input will arrive: decode whatever is there.
+    input_done: bool,
+    /// Test hook: report the input as short once this many more symbols
+    /// have been decoded, to stop a run at any chosen symbol.
+    #[cfg(test)]
+    budget: Option<u32>,
+}
+
+impl PpmdGate {
+    fn new(ctx: &RunCtx) -> Self {
+        PpmdGate {
+            input_done: ctx.input_done,
+            #[cfg(test)]
+            budget: ctx.ppmd_symbol_budget,
+        }
+    }
+
+    /// The next symbol could read past the buffered input.
+    #[inline]
+    fn short(&mut self, rc: &RangeDec) -> bool {
+        #[cfg(test)]
+        if let Some(left) = &mut self.budget {
+            if *left == 0 {
+                return true;
+            }
+            *left -= 1;
+        }
+        !self.input_done && rc.available() < PPMD_SYMBOL_MARGIN
+    }
+}
+
 /// Decode one PPMd symbol, failing closed on range-coder errors and on
 /// payload overrun (a truncated payload makes the coder read fabricated
-/// zero bytes).
-fn ppmd_symbol(m: &mut Ppmd7, rc: &mut RangeDec) -> Result<u8, Error> {
+/// zero bytes). `Ok(None)` — with nothing decoded — when the symbol could
+/// read past the buffered input and more may still arrive.
+fn ppmd_symbol(m: &mut Ppmd7, rc: &mut RangeDec, gate: &mut PpmdGate) -> Result<Option<u8>, Error> {
+    if gate.short(rc) {
+        return Ok(None);
+    }
     let s = m.decode_symbol(rc)?;
     if rc.err() {
         return Err(Error::Corrupt);
@@ -1397,98 +1633,140 @@ fn ppmd_symbol(m: &mut Ppmd7, rc: &mut RangeDec) -> Result<u8, Error> {
     if rc.overran() {
         return Err(Error::UnexpectedEnd);
     }
-    Ok(s)
+    Ok(Some(s))
+}
+
+/// Decode symbols into `seq` until it holds `n`. `Ok(false)` when the
+/// buffered input ran out first; `seq` keeps what was decoded.
+fn ppmd_fill(
+    seq: &mut Vec<u8>,
+    n: usize,
+    m: &mut Ppmd7,
+    rc: &mut RangeDec,
+    gate: &mut PpmdGate,
+) -> Result<bool, Error> {
+    while seq.len() < n {
+        match ppmd_symbol(m, rc, gate)? {
+            Some(b) => seq.push(b),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
 }
 
 /// The symbol loop of a PPMd block. Every return leaves `rc` between two
-/// symbols of the escape layer — a literal or one whole escape sequence,
-/// its match or filter declaration included — so the caller can save it.
+/// model symbols, so the caller can save it; a return in the middle of an
+/// escape sequence ([`Segment::NeedInput`] only) leaves the symbols decoded
+/// so far in `pb.seq`, and the next call picks the sequence up there.
 fn run_ppmd_inner(
     ctx: &mut RunCtx,
     rc: &mut RangeDec,
     pb: &mut PpmdBlock,
     solid: bool,
 ) -> Result<Segment, Error> {
+    let mut gate = PpmdGate::new(ctx);
     loop {
-        if ctx.done() {
-            if !solid {
+        // No output is produced inside an escape sequence, so `at_end` is
+        // the same when a sequence resumes as when it started.
+        let at_end = ctx.done();
+        if pb.seq.is_empty() {
+            if at_end && !solid {
                 return Ok(Segment::MemberEnd);
             }
-            // The encoder coded this member's end marker through the model;
-            // decode it the same way or the shared statistics desync from
-            // the encoder's for every later member. If the payload is
-            // exhausted right here instead, the member boundary splits a
-            // still-running range coder across payloads — cross-member
-            // coder state we don't support (rar 6.24 ends PPMd members
-            // with an explicit marker).
-            let s = ppmd_symbol(&mut pb.model, rc).map_err(|e| match e {
-                Error::UnexpectedEnd => Error::Unsupported,
-                other => other,
-            })?;
-            if s != pb.escape {
-                return Err(Error::Corrupt);
+            if !at_end && ctx.produced() >= ctx.next_release_at {
+                // Same release points as the LZ path, so filters run (and
+                // the pending queue drains) at the same stream positions.
+                ctx.release(false)?;
+                if ctx.has_ready() {
+                    // Let the caller drain before decoding further. The
+                    // coder sits between two symbols; the caller saves it,
+                    // and the model and escape byte stay in the context.
+                    return Ok(Segment::Paused);
+                }
             }
-            let code = ppmd_symbol(&mut pb.model, rc)?;
+            let s = match ppmd_symbol(&mut pb.model, rc, &mut gate) {
+                Ok(Some(s)) => s,
+                Ok(None) => return Ok(Segment::NeedInput),
+                // At the end of a solid member the encoder coded an end
+                // marker through the model (see below). If the payload is
+                // exhausted right here instead, the member boundary splits
+                // a still-running range coder across payloads —
+                // cross-member coder state we don't support (rar 6.24 ends
+                // PPMd members with an explicit marker).
+                Err(Error::UnexpectedEnd) if at_end => return Err(Error::Unsupported),
+                Err(e) => return Err(e),
+            };
+            if s != pb.escape {
+                if at_end {
+                    return Err(Error::Corrupt);
+                }
+                ctx.emit_literal(s)?;
+                continue;
+            }
+            pb.seq.push(s);
+        }
+        // An escape sequence: the escape byte, then a control code.
+        if !ppmd_fill(&mut pb.seq, 2, &mut pb.model, rc, &mut gate)? {
+            return Ok(Segment::NeedInput);
+        }
+        let code = pb.seq[1];
+        if at_end {
+            // The end marker of a solid member, decoded through the model
+            // like any other symbol or the shared statistics desync from
+            // the encoder's for every later member.
+            pb.seq.clear();
             return match code {
                 2 => Ok(Segment::MemberEnd),
                 0 => Ok(Segment::NewTableThenEnd),
                 _ => Err(Error::Corrupt),
             };
         }
-        if ctx.produced() >= ctx.next_release_at {
-            // Same release points as the LZ path, so filters run (and the
-            // pending queue drains) at the same stream positions.
-            ctx.release(false)?;
-            if ctx.has_ready() {
-                // Let the caller drain before decoding further. The coder
-                // sits between two symbols; the caller saves it, and the
-                // model and escape byte stay in the context.
-                return Ok(Segment::Paused);
-            }
-        }
-        let s = ppmd_symbol(&mut pb.model, rc)?;
-        if s != pb.escape {
-            ctx.emit_literal(s)?;
-            continue;
-        }
-        let code = ppmd_symbol(&mut pb.model, rc)?;
         match code {
             0 => {
                 // start-new-table: a fresh block header follows in the bit
                 // domain at the coder's byte position (it may keep PPMd
                 // with or without a model reset, or switch back to LZ).
+                pb.seq.clear();
                 return Ok(Segment::NewTable);
             }
             2 => {
                 // End of PPMd data before the declared size: short member.
                 // Solid mode turns this into an error in `finish_member`.
+                pb.seq.clear();
                 return Ok(Segment::MemberEnd);
             }
             3 => {
                 // A filter declaration carried in the PPMd stream: the same
                 // wire layout as main symbol 257, with every byte decoded
                 // through the model.
-                read_filter_declaration_ppmd(ctx, &mut pb.model, rc)?;
+                if !read_filter_declaration_ppmd(ctx, pb, rc, &mut gate)? {
+                    return Ok(Segment::NeedInput);
+                }
             }
             4 => {
                 // 24-bit distance from three symbols (big-endian), then a
                 // length symbol. Distance +2, length +32.
-                let mut dist = 0u32;
-                for i in (0..3).rev() {
-                    let b = ppmd_symbol(&mut pb.model, rc)? as u32;
-                    dist |= b << (i * 8);
+                if !ppmd_fill(&mut pb.seq, 6, &mut pb.model, rc, &mut gate)? {
+                    return Ok(Segment::NeedInput);
                 }
-                let len = ppmd_symbol(&mut pb.model, rc)? as u32;
+                let dist = (pb.seq[2] as u32) << 16 | (pb.seq[3] as u32) << 8 | pb.seq[4] as u32;
+                let len = pb.seq[5] as u32;
+                pb.seq.clear();
                 ctx.emit_match(dist + 2, len + 32)?;
             }
             5 => {
                 // Distance-1 run: length symbol, length +4.
-                let len = ppmd_symbol(&mut pb.model, rc)? as u32;
+                if !ppmd_fill(&mut pb.seq, 3, &mut pb.model, rc, &mut gate)? {
+                    return Ok(Segment::NeedInput);
+                }
+                let len = pb.seq[2] as u32;
+                pb.seq.clear();
                 ctx.emit_match(1, len + 4)?;
             }
             _ => {
                 // Any other control code encodes a literal equal to the
                 // escape byte (the control symbol is consumed and dropped).
+                pb.seq.clear();
                 ctx.emit_literal(pb.escape)?;
             }
         }
@@ -1498,34 +1776,49 @@ fn run_ppmd_inner(
 /// Parse a filter declaration whose bytes arrive as PPMd symbols (escape
 /// code 3): an 8-bit flags byte, a 1/2/3-byte length field, then `length`
 /// payload bytes forming the same self-contained declaration payload the
-/// bit-domain parser (main symbol 257) reads.
+/// bit-domain parser (main symbol 257) reads. The symbols collect in
+/// `pb.seq` behind the escape byte and the code; `Ok(false)` when the
+/// buffered input ran out before the declaration was complete.
 fn read_filter_declaration_ppmd(
     ctx: &mut RunCtx,
-    model: &mut Ppmd7,
+    pb: &mut PpmdBlock,
     rc: &mut RangeDec,
-) -> Result<(), Error> {
-    let flags = ppmd_symbol(model, rc)? as u32;
+    gate: &mut PpmdGate,
+) -> Result<bool, Error> {
+    let (seq, model) = (&mut pb.seq, &mut pb.model);
+    if !ppmd_fill(seq, 3, model, rc, gate)? {
+        return Ok(false);
+    }
+    let flags = seq[2] as u32;
+    let mut head = 3usize;
     let mut decl_len = (flags & 0x07) + 1;
     if decl_len == 7 {
-        decl_len = ppmd_symbol(model, rc)? as u32 + 7;
+        head = 4;
+        if !ppmd_fill(seq, head, model, rc, gate)? {
+            return Ok(false);
+        }
+        decl_len = seq[3] as u32 + 7;
     } else if decl_len == 8 {
-        let hi = ppmd_symbol(model, rc)? as u32;
-        let lo = ppmd_symbol(model, rc)? as u32;
-        decl_len = (hi << 8) | lo;
+        head = 5;
+        if !ppmd_fill(seq, head, model, rc, gate)? {
+            return Ok(false);
+        }
+        decl_len = (seq[3] as u32) << 8 | seq[4] as u32;
     }
     if decl_len == 0 {
         return Err(Error::Corrupt);
     }
-    let mut payload = vec![0u8; decl_len as usize];
-    for b in payload.iter_mut() {
-        *b = ppmd_symbol(model, rc)?;
+    if !ppmd_fill(seq, head + decl_len as usize, model, rc, gate)? {
+        return Ok(false);
     }
     let mut db = BitReader::new();
-    db.feed_slice(&payload);
+    db.feed_slice(&seq[head..]);
+    seq.clear();
     parse_declaration_payload(ctx, flags, &mut db).map_err(|e| match e {
         Error::UnexpectedEnd => Error::Corrupt,
         other => other,
-    })
+    })?;
+    Ok(true)
 }
 
 // ─── In-band filter declarations (main symbol 257) ──────────────────────
@@ -1797,6 +2090,9 @@ mod tests {
     fn test_ctx() -> RunCtx {
         RunCtx {
             bits: BitReader::new(),
+            input_done: true,
+            decl_pending: false,
+            ppmd_symbol_budget: None,
             lengths: vec![],
             main: None,
             offset: None,
@@ -2237,6 +2533,10 @@ mod tests {
         err: Option<Error>,
         /// `pump` calls that returned with a PPMd block suspended.
         ppmd_pauses: usize,
+        /// `pump` calls that returned for more input.
+        input_stops: usize,
+        /// ... of which in the middle of a PPMd escape sequence.
+        mid_sequence_stops: usize,
     }
 
     /// Decode a solid group through the context, bringing the next release
@@ -2244,27 +2544,48 @@ mod tests {
     /// each resumption. The real fixtures are far smaller than the
     /// dictionary and would otherwise never pause.
     fn decode_group_pausing(group: &[(&[u8], u64)], every: u64) -> Paused {
+        decode_group_stopping(group, every, None)
+    }
+
+    /// Like [`decode_group_pausing`], and with `budget` set every
+    /// `run_ppmd` call also stops for input after that many model symbols
+    /// — in the middle of escape sequences too.
+    fn decode_group_stopping(group: &[(&[u8], u64)], every: u64, budget: Option<u32>) -> Paused {
         let mut ctx = RunCtx::new();
+        ctx.ppmd_symbol_budget = budget;
         let mut seen = Paused {
             members: Vec::new(),
             err: None,
             ppmd_pauses: 0,
+            input_stops: 0,
+            mid_sequence_stops: 0,
         };
         let mut buf = [0u8; 61];
         for &(payload, unpack_size) in group {
-            ctx.begin_member(payload.to_vec(), unpack_size, u64::MAX, None);
+            ctx.begin_member(unpack_size, u64::MAX, None);
+            ctx.feed(payload);
+            ctx.input_done = true;
             let mut out = Vec::new();
             loop {
                 if !ctx.has_ready() && !ctx.member_finished() {
                     ctx.next_release_at = ctx
                         .next_release_at
                         .min(ctx.produced().saturating_add(every));
-                    if let Err(e) = ctx.pump(true) {
-                        seen.members.push(out);
-                        seen.err = Some(e);
-                        return seen;
-                    }
-                    if ctx.ppmd_coder.is_some() {
+                    let short = match ctx.pump(true) {
+                        Ok(short) => short,
+                        Err(e) => {
+                            seen.members.push(out);
+                            seen.err = Some(e);
+                            return seen;
+                        }
+                    };
+                    assert!(!short || budget.is_some(), "all input was fed");
+                    if short {
+                        seen.input_stops += 1;
+                        if ctx.ppmd.as_ref().is_some_and(|pb| !pb.seq.is_empty()) {
+                            seen.mid_sequence_stops += 1;
+                        }
+                    } else if ctx.ppmd_coder.is_some() {
                         assert!(matches!(ctx.phase, Phase::Symbols));
                         assert!(matches!(ctx.block, BlockKind::Ppm));
                         seen.ppmd_pauses += 1;
@@ -2310,6 +2631,33 @@ mod tests {
                 paused.ppmd_pauses as u64 >= total / (every + 300),
                 "every {every}: only {} pauses",
                 paused.ppmd_pauses
+            );
+        }
+    }
+
+    /// A PPMd block that runs out of buffered input after every symbol or
+    /// two — between literals and inside escape sequences alike — picks up
+    /// where it stopped: the output is that of an uninterrupted run.
+    #[test]
+    fn ppmd_block_resumes_after_running_out_of_input() {
+        let group: &[(&[u8], u64)] = &[(PPMD_NOTES, 20001), (PPMD_PROSE, 236737)];
+        let straight = decode_group_pausing(group, u64::MAX);
+        assert_eq!(straight.err, None);
+        for (budget, every) in [(1, u64::MAX), (2, u64::MAX), (3, 4099), (5, 1)] {
+            let stopped = decode_group_stopping(group, every, Some(budget));
+            assert_eq!(stopped.err, None, "budget {budget}");
+            assert!(
+                stopped.members == straight.members,
+                "output differs when stopping every {budget} symbols"
+            );
+            // With a release pass after every byte as well, few calls live
+            // long enough to use their budget up; a six-symbol match
+            // escape still does.
+            let floor = if every == u64::MAX { 1000 } else { 1 };
+            assert!(stopped.input_stops >= floor, "budget {budget}");
+            assert!(
+                stopped.mid_sequence_stops > 0,
+                "budget {budget}: never stopped inside an escape sequence"
             );
         }
     }

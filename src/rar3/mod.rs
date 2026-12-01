@@ -39,30 +39,46 @@
 //!
 //! ```ignore
 //! use compcol::rar3::Decoder;
-//! use compcol::Decoder as _;
+//! use compcol::{Decoder as _, Status};
 //!
 //! let mut dec = Decoder::with_unpack_size(file_header.unpacked_size);
-//! // feed bytes
-//! let _ = dec.decode(&compressed_block, &mut [])?;
-//! // collect output
-//! let mut out = vec![0u8; file_header.unpacked_size as usize];
-//! let mut total = 0;
+//! let mut buf = [0u8; 64 * 1024];
+//! // Feed the member as it is read; the decoder takes what it needs.
+//! while let Some(chunk) = next_chunk_of_packed_data() {
+//!     let mut off = 0;
+//!     while off < chunk.len() {
+//!         let (p, status) = dec.decode(&chunk[off..], &mut buf)?;
+//!         off += p.consumed;
+//!         sink(&buf[..p.written]);
+//!         if status == Status::StreamEnd { break }
+//!     }
+//! }
+//! // The input is complete: decode the rest.
 //! loop {
-//!     let p = dec.finish(&mut out[total..])?;
-//!     total += p.written;
-//!     if p.done { break }
+//!     let (p, status) = dec.finish(&mut buf)?;
+//!     sink(&buf[..p.written]);
+//!     if status == Status::StreamEnd { break }
 //! }
 //! ```
 //!
 //! ## Streaming and memory
 //!
-//! `decode` buffers the compressed stream; decoding starts on the first
-//! `finish` call and then proceeds as the caller drains: each `finish`
-//! returns as soon as it has bytes to hand out. Output is released one
-//! dictionary (4 MiB) behind the decoding position and never past the
-//! start of an in-band filter window that is still incomplete, so the
-//! decoder holds about 4.3 MiB of output at most, whatever the unpacked
-//! size and whether the blocks are LZ or PPMd — plus the compressed input,
+//! `decode` decodes the member as its compressed bytes arrive and drops
+//! them once decoded: it takes input only when the next symbol needs it,
+//! 128 KiB at a time at most (so `consumed` can be less than the input
+//! offered), and holds a few hundred KiB of compressed data at most —
+//! whatever the packed size. The last few bytes of a member (up to about
+//! 16 KiB in a PPMd block, whose range coder reads ahead) are decoded once
+//! `finish` has declared the input complete.
+//!
+//! A `decode` call with an *empty* output buffer only queues its input.
+//! Feeding the whole member that way and draining it with `finish` still
+//! works, at the cost of holding the whole member in memory.
+//!
+//! Output is released one dictionary (4 MiB) behind the decoding position
+//! and never past the start of an in-band filter window that is still
+//! incomplete, so the decoder holds about 4.3 MiB of output at most,
+//! whatever the unpacked size and whether the blocks are LZ or PPMd — plus
 //! the 4 MiB dictionary and, for PPMd blocks, the model the block header
 //! sizes: 1 to 256 MiB, chosen by one byte of the stream and allocated as
 //! soon as that byte is read. Cap it with

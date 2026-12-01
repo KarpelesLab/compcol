@@ -46,6 +46,23 @@ pub(crate) struct RangeDecState {
     pos: usize,
 }
 
+#[cfg_attr(not(feature = "rar3"), allow(dead_code))]
+impl RangeDecState {
+    /// Input offset of the next byte the coder will read: everything
+    /// before it is no longer needed.
+    #[inline]
+    pub(crate) fn pos(&self) -> usize {
+        self.pos
+    }
+
+    /// The owner dropped the first `n` bytes of the input (`n <= pos`).
+    #[inline]
+    pub(crate) fn rebase(&mut self, n: usize) {
+        debug_assert!(n <= self.pos);
+        self.pos -= n;
+    }
+}
+
 pub(crate) struct RangeDec<'a> {
     range: u32,
     code: u32,
@@ -156,6 +173,13 @@ impl<'a> RangeDec<'a> {
     #[cfg_attr(not(feature = "rar3"), allow(dead_code))]
     pub(crate) fn pos(&self) -> usize {
         self.pos.min(self.input.len())
+    }
+
+    /// Input bytes not read yet.
+    #[inline]
+    #[cfg_attr(not(feature = "rar3"), allow(dead_code))]
+    pub(crate) fn available(&self) -> usize {
+        self.input.len().saturating_sub(self.pos)
     }
 
     #[inline]
