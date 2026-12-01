@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.1](https://github.com/KarpelesLab/compcol/compare/v0.8.0...v0.8.1) - 2026-12-01
+
+### Added
+
+- *(lha)* decode the compressed input as it arrives
+- *(rar3)* decode the compressed input as it arrives
+- *(rar3)* cap the PPMd model size with Decoder::with_max_ppmd_memory
+
+### Fixed
+
+- *(lzx)* reject matches reaching before the start of the stream
+
+### Other
+
+- *(rar3)* resume a PPMd-carried filter declaration at every symbol
+- satisfy rustfmt and clippy from the current stable toolchain
+
 ## [0.8.0](https://github.com/KarpelesLab/compcol/compare/v0.7.9...v0.8.0) - 2026-11-10
 
 ### Added
