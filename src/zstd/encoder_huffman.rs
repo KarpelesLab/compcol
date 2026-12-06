@@ -36,17 +36,6 @@ pub struct HuffEncoder {
     pub lengths: HuffLengths,
 }
 
-impl HuffEncoder {
-    /// Encode one symbol. Caller guarantees the symbol is present
-    /// (i.e. `self.lengths[sym] != 0`).
-    pub fn encode_symbol(&self, writer: &mut RevBitWriter, sym: u8) {
-        let len = self.lengths[sym as usize];
-        debug_assert!(len > 0, "encoding absent symbol {sym}");
-        let code = self.codes[sym as usize];
-        writer.write_bits(code as u64, len as u32);
-    }
-}
-
 // ─── Length-limited Huffman code construction ─────────────────────────────
 
 /// Build a length-limited Huffman tree from a 256-bin frequency histogram.
@@ -433,10 +422,12 @@ pub fn encode_huff_tree_fse(weights: &[u8]) -> Option<Vec<u8>> {
 /// end via [`RevBitReader`](crate::zstd::bitreader::RevBitReader)) recovers
 /// them in the original order.
 pub fn encode_huff_stream(enc: &HuffEncoder, data: &[u8]) -> Vec<u8> {
-    let mut writer = RevBitWriter::new();
-    for &b in data.iter().rev() {
-        enc.encode_symbol(&mut writer, b);
+    let mut codes = [0u32; 256];
+    for (c, (&code, &len)) in codes.iter_mut().zip(enc.codes.iter().zip(&enc.lengths)) {
+        *c = u32::from(code) | u32::from(len) << 16;
     }
+    let mut writer = RevBitWriter::with_capacity(data.len() + 16);
+    writer.write_huff_reversed(&codes, data);
     writer.finish()
 }
 

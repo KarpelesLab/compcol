@@ -820,9 +820,7 @@ impl Decoder {
                     // back-reference these bytes. (In contiguous mode they
                     // will read them from `output`.)
                     if !contiguous {
-                        let at = self.hist_grow(n);
-                        self.history[at..at + n].copy_from_slice(&input[consumed..consumed + n]);
-                        self.history_emitted = self.hist_len;
+                        self.hist_append(&input[consumed..consumed + n]);
                     }
                     consumed += n;
                     written += n;
@@ -858,9 +856,7 @@ impl Decoder {
                     }
                     // Mirror into history.
                     if !contiguous {
-                        let at = self.hist_grow(n);
-                        self.history[at..at + n].fill(self.rle_byte);
-                        self.history_emitted = self.hist_len;
+                        self.hist_fill(self.rle_byte, n);
                     }
                     written += n;
                     self.rle_remaining -= n as u32;
@@ -1118,15 +1114,33 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
-    /// Make room for `n` more bytes of history and return where they go;
-    /// the logical length grows by `n`.
-    fn hist_grow(&mut self, n: usize) -> usize {
+    /// Append delivered bytes to the history. Past the initialised part the
+    /// vector grows by the bytes themselves, not by zeros first.
+    fn hist_append(&mut self, bytes: &[u8]) {
         let at = self.hist_len;
-        if self.history.len() < at + n {
-            self.history.resize(at + n, 0);
+        let end = at + bytes.len();
+        if self.history.len() < end {
+            self.history.truncate(at);
+            self.history.extend_from_slice(bytes);
+        } else {
+            self.history[at..end].copy_from_slice(bytes);
         }
-        self.hist_len = at + n;
-        at
+        self.hist_len = end;
+        self.history_emitted = end;
+    }
+
+    /// Append `n` delivered copies of `byte` to the history.
+    fn hist_fill(&mut self, byte: u8, n: usize) {
+        let at = self.hist_len;
+        let end = at + n;
+        if self.history.len() < end {
+            self.history.truncate(at);
+            self.history.resize(end, byte);
+        } else {
+            self.history[at..end].fill(byte);
+        }
+        self.hist_len = end;
+        self.history_emitted = end;
     }
 
     /// Decode the fully-buffered Compressed_Block in `comp_buf` into the

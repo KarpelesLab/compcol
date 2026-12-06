@@ -63,6 +63,39 @@ impl RevBitWriter {
         self.n_bits &= 7;
     }
 
+    /// Write the Huffman codes of `data` in reverse order (last byte first),
+    /// with `codes[sym] = code | length << 16` and every length at most 11
+    /// bits. Four codes (at most 44 bits) go in between two flushes.
+    pub fn write_huff_reversed(&mut self, codes: &[u32; 256], data: &[u8]) {
+        self.flush();
+        let mut acc = self.acc;
+        let mut n_bits = self.n_bits;
+        let put = |acc: &mut u64, n_bits: &mut u32, b: u8| {
+            let e = codes[b as usize];
+            *acc |= u64::from(e & 0xFFFF) << *n_bits;
+            *n_bits += e >> 16;
+        };
+        let mut chunks = data.rchunks_exact(4);
+        for c in &mut chunks {
+            put(&mut acc, &mut n_bits, c[3]);
+            put(&mut acc, &mut n_bits, c[2]);
+            put(&mut acc, &mut n_bits, c[1]);
+            put(&mut acc, &mut n_bits, c[0]);
+            let nb = (n_bits >> 3) as usize;
+            let len = self.buf.len();
+            self.buf.extend_from_slice(&acc.to_le_bytes());
+            self.buf.truncate(len + nb);
+            acc = acc.checked_shr(8 * nb as u32).unwrap_or(0);
+            n_bits &= 7;
+        }
+        for &b in chunks.remainder().iter().rev() {
+            put(&mut acc, &mut n_bits, b);
+        }
+        self.acc = acc;
+        self.n_bits = n_bits;
+        self.flush();
+    }
+
     /// Finalise: append the 1-bit start marker and return the produced bytes.
     pub fn finish(mut self) -> Vec<u8> {
         self.flush();

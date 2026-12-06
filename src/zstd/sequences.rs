@@ -446,13 +446,17 @@ pub fn decode_execute(
 /// The caller guarantees 16 bytes of slack past both ends.
 #[inline(always)]
 fn copy_literals_wide(out: &mut [u8], dst: usize, lits: &[u8], src: usize, n: usize) {
-    out[dst..dst + 16].copy_from_slice(&lits[src..src + 16]);
-    let mut i = 16;
-    while i < n {
-        out[dst + i..dst + i + 16].copy_from_slice(&lits[src + i..src + i + 16]);
-        i += 16;
+    if n <= 16 {
+        out[dst..dst + 16].copy_from_slice(&lits[src..src + 16]);
+    } else {
+        // Long runs: one exact copy beats a chunk loop.
+        out[dst..dst + n].copy_from_slice(&lits[src..src + n]);
     }
 }
+
+/// Matches longer than this are copied with [`copy_match_exact`]: a few
+/// large copies beat a long chunk loop.
+const LONG_MATCH: usize = 64;
 
 /// Period-extension offsets for matches closer than 8 bytes: once the first
 /// 8 bytes of such a match are in place, copying from `8 - SPREAD[offset]`
@@ -466,7 +470,9 @@ const SPREAD: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
 #[inline(always)]
 fn copy_match_wide(out: &mut [u8], dst: usize, offset: usize, n: usize) {
     let src = dst - offset;
-    if offset >= 16 {
+    if n > LONG_MATCH {
+        copy_match_exact(out, dst, offset, n);
+    } else if offset >= 16 {
         // Chunks never overlap the bytes they read.
         out.copy_within(src..src + 16, dst);
         let mut i = 16;
