@@ -2424,11 +2424,18 @@ impl Decoder {
             if raw.len() < need {
                 return Err(Error::UnexpectedEnd);
             }
-            let slice = raw[byte_pos..need].to_vec();
-            // Push to output and update p1/p2/total.
-            for b in &slice {
-                self.emit_literal(*b);
+            let slice = &raw[byte_pos..need];
+            // Push to output and update p1/p2/total, as `emit_literal`
+            // byte by byte would.
+            self.out.extend_from_slice(slice);
+            if let [.., b2, b1] = *slice {
+                self.p2 = b2;
+                self.p1 = b1;
+            } else if let [b1] = *slice {
+                self.p2 = self.p1;
+                self.p1 = b1;
             }
+            self.total_out += slice.len() as u64;
             src.set_position(need as u64 * 8);
             self.bit_pos = src.position();
             return Ok(None);
