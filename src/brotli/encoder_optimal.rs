@@ -27,6 +27,13 @@ use super::encoder_iac::{
 use super::encoder_lz77::{FinderParams, MAX_MATCH, MIN_MATCH, MatchFinder, match_len_at};
 use super::{Command, CopyKind, DistRing, dictionary};
 
+/// Copies at least this long are taken whole by the forward DP: shorter
+/// lengths of the same candidates are not priced and no copy starts
+/// inside it. Keeps the DP linear with a small constant on runs and
+/// periodic data, where every position would otherwise relax thousands
+/// of lengths; splitting such a copy almost never pays.
+const LONG_COPY: usize = 512;
+
 /// `log2(x)` for positive, finite `x`, without `std`: `f32::log2` lives in
 /// `std` (it calls into libm) and this crate is `no_std`, so using it broke
 /// every build of the `brotli` feature without `std`. The exponent comes
@@ -428,6 +435,9 @@ fn forward_dp(
     };
 
     let mut ring4 = [0u32; 4];
+    // Positions before this lie inside a long copy taken whole (see
+    // `LONG_COPY`): only the literal step is relaxed there.
+    let mut skip_copies_until = 0usize;
     for p in 0..n {
         let here = nodes[p];
         if !here.cost.is_finite() {
@@ -467,6 +477,9 @@ fn forward_dp(
         // have accumulated; its bits are already in `here.cost`.
         let insert_len = run_in;
         let copy_start_cost = here.cost;
+        if p < skip_copies_until {
+            continue;
+        }
 
         // (b) Copy transitions.
         if p + MIN_MATCH <= n {
@@ -481,21 +494,44 @@ fn forward_dp(
                 }
             };
 
-            // Repeat-distance candidates: cheap short codes 0..=3. We try
-            // every length from MIN_MATCH up to the match length so the DP
-            // can break a long copy when a better-aligned match starts a
-            // few bytes in (the key zopfli win over greedy).
-            for k in 0..4usize {
+            // Repeat-distance match lengths, and whether any copy from
+            // here (repeat or explicit) reaches `LONG_COPY`.
+            let mut rep_len = [0usize; 4];
+            for (k, rl) in rep_len.iter_mut().enumerate() {
                 let d = ring_get(k);
                 if d == 0 || d as usize > p {
                     continue;
                 }
-                let rl = match_len_at(payload, p, d as usize);
-                if rl < MIN_MATCH {
+                *rl = match_len_at(payload, p, d as usize).min(MAX_MATCH).min(n - p);
+            }
+            let (cands, dcodes) = cache.explicit(p);
+            let explicit_max = cands.last().map_or(0, |&(l, _)| l as usize);
+            let longest = rep_len
+                .iter()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .max(explicit_max.min(MAX_MATCH).min(n - p));
+            // A long copy is taken whole: each candidate is relaxed at its
+            // full length only, and no copy starts inside the longest one.
+            // Enumerating every length of every long candidate at every
+            // position costs up to 4 x MAX_MATCH relaxations per byte on
+            // runs and periodic data.
+            let long = longest >= LONG_COPY;
+            if long {
+                skip_copies_until = p + longest;
+            }
+
+            // Repeat-distance candidates: cheap short codes 0..=3. We try
+            // every length from MIN_MATCH up to the match length so the DP
+            // can break a long copy when a better-aligned match starts a
+            // few bytes in (the key zopfli win over greedy).
+            for (k, &maxl) in rep_len.iter().enumerate() {
+                if maxl < MIN_MATCH {
                     continue;
                 }
-                let maxl = rl.min(MAX_MATCH).min(n - p);
-                let mut len = MIN_MATCH;
+                let d = ring_get(k);
+                let mut len = if long { maxl } else { MIN_MATCH };
                 while len <= maxl {
                     let cost = copy_start_cost
                         + repeat_command_cost(model, insert_len, len as u32, k as u32);
@@ -514,7 +550,6 @@ fn forward_dp(
             // distance it can be coded as a cheap short code instead of a
             // full distance symbol + extra bits — price it as the cheaper
             // of the two so the DP prefers ring-reusing matches.
-            let (cands, dcodes) = cache.explicit(p);
             let mut prev_len = MIN_MATCH - 1;
             for (&(clen, cdist), &(dcode, ndb)) in cands.iter().zip(dcodes.iter()) {
                 let maxl = (clen as usize).min(MAX_MATCH).min(n - p);
@@ -522,7 +557,7 @@ fn forward_dp(
                     continue;
                 }
                 let short = ring_short_code(&ring4, &seed, cdist);
-                let mut l = prev_len + 1;
+                let mut l = if long { maxl } else { prev_len + 1 };
                 while l <= maxl {
                     let full = command_cost(model, insert_len, l as u32, dcode, ndb);
                     let cost = match short {
