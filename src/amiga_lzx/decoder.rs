@@ -295,14 +295,9 @@ impl RawDecoder for Decoder {
                         continue;
                     }
 
-                    // Refill the bit reader.
-                    while ctx.bit_reader.can_accept_word() && consumed < input.len() {
-                        ctx.bit_reader.feed(input[consumed]);
-                        consumed += 1;
-                    }
-
-                    // Run the state machine; on error poison and return.
-                    if let Err(e) = step(ctx) {
+                    // Run the state machine (it refills the bit reader from
+                    // `input` as it goes); on error poison and return.
+                    if let Err(e) = step(ctx, input, &mut consumed) {
                         return Err(self.poison(e));
                     }
                     drain_stage(ctx, output, &mut written);
@@ -411,7 +406,7 @@ fn finish_running(ctx: &mut RunCtx, output: &mut [u8], written: &mut usize) -> R
             ctx.bit_reader.pad_eof();
             ctx.eof_padded = true;
         }
-        let res = step(ctx);
+        let res = step(ctx, &[], &mut 0);
         // The pad is lookahead only. If any of it was consumed, the stream
         // ended before its data did — whatever those bits then decoded to
         // (output bytes, or some other error) is meaningless.
@@ -457,11 +452,76 @@ fn drain_stage(ctx: &mut RunCtx, output: &mut [u8], written: &mut usize) {
 }
 
 /// Push a single byte into both the LZ sliding window and the staging buffer.
+#[inline]
 fn emit_window(ctx: &mut RunCtx, b: u8) {
     debug_assert_eq!(ctx.window.len(), WINDOW_SIZE);
     ctx.window[ctx.window_pos] = b;
     ctx.window_pos = (ctx.window_pos + 1) & (WINDOW_SIZE - 1);
     ctx.stage.push(b);
+}
+
+/// Push `data` into both the LZ sliding window and the staging buffer.
+fn emit_slice(ctx: &mut RunCtx, data: &[u8]) {
+    let mut rest = data;
+    while !rest.is_empty() {
+        let n = rest.len().min(WINDOW_SIZE - ctx.window_pos);
+        ctx.window[ctx.window_pos..ctx.window_pos + n].copy_from_slice(&rest[..n]);
+        ctx.window_pos = (ctx.window_pos + n) & (WINDOW_SIZE - 1);
+        rest = &rest[n..];
+    }
+    ctx.stage.extend_from_slice(data);
+}
+
+/// Copy `n` bytes of a match `dist` bytes back (`1 <= dist <= WINDOW_SIZE`)
+/// into the window and the staging buffer, byte by byte in effect: the
+/// source may overlap the bytes being written.
+fn copy_match(ctx: &mut RunCtx, dist: usize, n: usize) {
+    let mut left = n;
+    while left > 0 {
+        let pos = ctx.window_pos;
+        let src = (pos + WINDOW_SIZE - dist) & (WINDOW_SIZE - 1);
+        let span = left.min(WINDOW_SIZE - pos).min(WINDOW_SIZE - src);
+        if span <= 32 {
+            // Short: a plain forward byte copy (the overlapping-copy
+            // semantics as it stands) beats two library calls, and hands
+            // each byte on as it goes rather than reading fresh stores back.
+            for i in 0..span {
+                let b = ctx.window[src + i];
+                ctx.window[pos + i] = b;
+                ctx.stage.push(b);
+            }
+        } else {
+            if src > pos || src + span <= pos {
+                // The source lies ahead of the destination (a forward copy
+                // reads each byte before overwriting it, as memmove does),
+                // or the two do not overlap.
+                ctx.window.copy_within(src..src + span, pos);
+            } else if dist == 1 {
+                let b = ctx.window[src];
+                ctx.window[pos..pos + span].fill(b);
+            } else {
+                // `[src, pos + done)` repeats with period `dist`: copy
+                // forward a doubling span at a time.
+                let mut done = 0;
+                while done < span {
+                    let k = (dist + done).min(span - done);
+                    ctx.window.copy_within(src..src + k, pos + done);
+                    done += k;
+                }
+            }
+            ctx.stage.extend_from_slice(&ctx.window[pos..pos + span]);
+        }
+        ctx.window_pos = (pos + span) & (WINDOW_SIZE - 1);
+        left -= span;
+    }
+}
+
+/// Top the bit reader up from `input`.
+#[inline]
+fn refill(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) {
+    if *consumed < input.len() && ctx.bit_reader.can_accept_word() {
+        *consumed += ctx.bit_reader.feed_from(&input[*consumed..]);
+    }
 }
 
 /// Decoding must pause: a chunk is staged for the caller to drain, or the
@@ -474,8 +534,13 @@ fn stage_complete(ctx: &RunCtx) -> bool {
 
 /// Run one or more state-machine substeps. Returns Ok when progress is
 /// blocked on more input or the staging buffer is full (callers re-enter).
-fn step(ctx: &mut RunCtx) -> Result<(), Error> {
+fn step(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<(), Error> {
     loop {
+        // An uncompressed block's payload is copied straight from `input`
+        // once the reader is empty: leave it empty there.
+        if !matches!(ctx.block, BlockState::UncompressedData { .. }) {
+            refill(ctx, input, consumed);
+        }
         // Yield once we've staged a chunk so the caller can drain, or once
         // the stream is complete.
         if stage_complete(ctx) {
@@ -590,10 +655,36 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
             }
 
             BlockState::UncompressedData { mut remaining } => {
-                // Drain pre-buffered words byte-by-byte (low byte of word first).
-                // An odd-sized block's pad byte is the high half of its last
-                // word, dropped by the `remaining == 0` break below.
-                while remaining > 0 && ctx.bit_reader.bits_available() >= 16 {
+                // Bytes come in words, low byte first. An odd-sized block's
+                // pad byte is the high half of its last word, dropped below.
+                while remaining > 0 && !stage_complete(ctx) {
+                    if ctx.bit_reader.is_empty() && *consumed < input.len() {
+                        // Nothing buffered: the payload is the raw input
+                        // bytes, word-aligned. Copy whole words straight
+                        // across; an odd last byte (or room or input for
+                        // just one) takes the word path below.
+                        let stage_room = STAGE_BYTES - ctx.stage.len();
+                        let total_room =
+                            ctx.output_total - ctx.output_so_far - ctx.stage.len() as u64;
+                        let n = (remaining as usize)
+                            .min(stage_room)
+                            .min(total_room.min(STAGE_BYTES as u64) as usize)
+                            .min(input.len() - *consumed)
+                            & !1;
+                        if n > 0 {
+                            let start = *consumed;
+                            emit_slice(ctx, &input[start..start + n]);
+                            *consumed += n;
+                            remaining -= n as u32;
+                            continue;
+                        }
+                    }
+                    if ctx.bit_reader.bits_available() < 16 {
+                        refill(ctx, input, consumed);
+                        if ctx.bit_reader.bits_available() < 16 {
+                            break;
+                        }
+                    }
                     // The block's last byte may be the last byte of the
                     // stream, its pad byte left off.
                     if remaining == 1
@@ -605,20 +696,13 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
                     }
                     let word = ctx.bit_reader.peek(16);
                     ctx.bit_reader.drop_bits(16);
-                    let lo = (word & 0xFF) as u8;
-                    let hi = (word >> 8) as u8;
-                    emit_window(ctx, lo);
+                    emit_window(ctx, (word & 0xFF) as u8);
                     remaining -= 1;
                     if remaining == 0 {
                         break;
                     }
-                    emit_window(ctx, hi);
+                    emit_window(ctx, (word >> 8) as u8);
                     remaining -= 1;
-                    if ctx.stage.len() >= STAGE_BYTES
-                        || ctx.output_so_far + ctx.stage.len() as u64 >= ctx.output_total
-                    {
-                        break;
-                    }
                 }
                 if remaining > 0 {
                     ctx.block = BlockState::UncompressedData { remaining };
@@ -629,14 +713,14 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
 
             BlockState::Verbatim { remaining, ph } => {
                 ctx.block = BlockState::Verbatim { remaining, ph };
-                let made = step_huff(ctx)?;
+                let made = step_huff(ctx, input, consumed)?;
                 if !made {
                     return Ok(());
                 }
             }
             BlockState::Aligned { remaining, ph } => {
                 ctx.block = BlockState::Aligned { remaining, ph };
-                let made = step_huff(ctx)?;
+                let made = step_huff(ctx, input, consumed)?;
                 if !made {
                     return Ok(());
                 }
@@ -649,7 +733,7 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
 /// progress happened. The block-level `remaining` counter is updated whenever
 /// a literal or match completes (counted in *output bytes*, matching the LZX
 /// spec's BLOCK_SIZE semantics).
-fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
+fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<bool, Error> {
     let is_aligned = matches!(ctx.block, BlockState::Aligned { .. });
     let (mut remaining, mut ph) =
         match core::mem::replace(&mut ctx.block, BlockState::AwaitBlockHeader) {
@@ -699,6 +783,9 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
     }
 
     loop {
+        if ctx.bit_reader.bits_available() < 32 {
+            refill(ctx, input, consumed);
+        }
         let cur = ph;
         match cur {
             HuffPhase::BuildingTrees(mut build) => {
@@ -729,6 +816,8 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
                             if stage_complete(ctx) {
                                 yield_progress!(HuffPhase::NextMain);
                             }
+                            // Literals tend to come in runs.
+                            literal_run(ctx, input, consumed, &mut remaining);
                             ph = HuffPhase::NextMain;
                             continue;
                         }
@@ -854,12 +943,12 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
                         return Err(Error::Corrupt);
                     }
                     debug_assert_eq!(ctx.window.len(), WINDOW_SIZE);
-                    let src =
-                        (ctx.window_pos + WINDOW_SIZE - distance as usize) & (WINDOW_SIZE - 1);
-                    let b = ctx.window[src];
-                    emit_window(ctx, b);
-                    copied += 1;
-                    remaining -= 1;
+                    let chunk = ((length - copied) as usize)
+                        .min(STAGE_BYTES - ctx.stage.len())
+                        .min(remaining as usize);
+                    copy_match(ctx, distance as usize, chunk);
+                    copied += chunk as u16;
+                    remaining -= chunk as u32;
                     if remaining == 0 {
                         ctx.block = BlockState::AwaitBlockHeader;
                         return Ok(true);
@@ -875,6 +964,66 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
             }
         }
     }
+}
+
+/// Decode a run of literals with the bit buffer and window in locals,
+/// stopping before anything the general symbol loop must see: a match
+/// symbol, a code the primary table does not resolve, too few bits, or a
+/// literal that would end the block, fill the stage or reach the declared
+/// total. Decodes exactly what that loop would.
+#[inline(never)]
+fn literal_run(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize, remaining: &mut u32) {
+    let RunCtx {
+        bit_reader,
+        window,
+        window_pos,
+        stage,
+        main_tree,
+        output_so_far,
+        output_total,
+        ..
+    } = ctx;
+    let Some(mt) = main_tree.as_deref() else {
+        return;
+    };
+    let stage_room = (STAGE_BYTES - 1).saturating_sub(stage.len());
+    let total_room = output_total
+        .saturating_sub(*output_so_far + stage.len() as u64)
+        .saturating_sub(1);
+    let limit = (remaining.saturating_sub(1) as usize)
+        .min(stage_room)
+        .min(total_room.min(STAGE_BYTES as u64) as usize);
+    if limit == 0 {
+        return;
+    }
+    let mut br = *bit_reader;
+    let mut pos = *window_pos;
+    let mut n = 0;
+    while n < limit {
+        if br.bits_available() < 16 {
+            if *consumed < input.len() {
+                *consumed += br.feed_from(&input[*consumed..]);
+            }
+            if br.bits_available() < 16 {
+                break;
+            }
+        }
+        let Some((sym, len)) = mt.peek_primary(&br) else {
+            break;
+        };
+        if sym as usize >= NUM_CHARS {
+            break;
+        }
+        br.drop_bits(len);
+        let b = sym as u8;
+        window[pos] = b;
+        pos = (pos + 1) & (WINDOW_SIZE - 1);
+        stage.push(b);
+        n += 1;
+    }
+    *bit_reader = br;
+    *window_pos = pos;
+    *remaining -= n as u32;
 }
 
 fn start_offset_decode_verbatim(length: u16, pos_slot: u16) -> HuffPhase {
