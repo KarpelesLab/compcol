@@ -508,7 +508,9 @@ fn forward_dp(
                 if d == 0 || d as usize > p {
                     continue;
                 }
-                *rl = match_len_at(payload, p, d as usize).min(MAX_MATCH).min(n - p);
+                *rl = match_len_at(payload, p, d as usize)
+                    .min(MAX_MATCH)
+                    .min(n - p);
             }
             let (cands, dcodes) = cache.explicit(p);
             let explicit_max = cands.last().map_or(0, |&(l, _)| l as usize);

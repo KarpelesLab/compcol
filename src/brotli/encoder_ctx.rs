@@ -227,17 +227,12 @@ pub(crate) fn cluster(
     // `delta[ci][cj]` for `ci < cj`; valid only for currently-active pairs.
     let mut delta = alloc::vec![alloc::vec![0i64; NUM_CONTEXTS]; NUM_CONTEXTS];
     let mut masks: Vec<SymMask> = histograms.iter().map(sym_mask).collect();
-    let pair_delta = |ci: usize,
-                      cj: usize,
-                      sb: &[u64],
-                      hs: &[[u32; 256]],
-                      ts: &[u32],
-                      ms: &[SymMask]|
-     -> i64 {
-        let used = mask_union(&ms[ci], &ms[cj]);
-        let bm = merged_bits(&hs[ci], ts[ci], &hs[cj], ts[cj], &used);
-        bm as i64 - sb[ci] as i64 - sb[cj] as i64 - HEADER_COST_BITS as i64
-    };
+    let pair_delta =
+        |ci: usize, cj: usize, sb: &[u64], hs: &[[u32; 256]], ts: &[u32], ms: &[SymMask]| -> i64 {
+            let used = mask_union(&ms[ci], &ms[cj]);
+            let bm = merged_bits(&hs[ci], ts[ci], &hs[cj], ts[cj], &used);
+            bm as i64 - sb[ci] as i64 - sb[cj] as i64 - HEADER_COST_BITS as i64
+        };
     for ai in 0..active.len() {
         for aj in (ai + 1)..active.len() {
             let (ci, cj) = (active[ai], active[aj]);

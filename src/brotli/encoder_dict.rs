@@ -504,7 +504,10 @@ mod tests {
                 found += got.is_some() as usize;
             }
         }
-        assert!(found > 10_000, "only {found} matches: test input too sparse");
+        assert!(
+            found > 10_000,
+            "only {found} matches: test input too sparse"
+        );
     }
 
     #[test]

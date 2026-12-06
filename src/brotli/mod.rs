@@ -775,10 +775,10 @@ fn has_distinct_bytes(payload: &[u8], k: usize) -> bool {
     let mut n = 0usize;
     let mut last: Option<u8> = None;
     for chunk in payload.chunks(64) {
-        if let Some(l) = last {
-            if chunk.iter().fold(true, |all, &b| all & (b == l)) {
-                continue;
-            }
+        if let Some(l) = last
+            && chunk.iter().fold(true, |all, &b| all & (b == l))
+        {
+            continue;
         }
         for &b in chunk {
             let s = &mut seen[b as usize];
