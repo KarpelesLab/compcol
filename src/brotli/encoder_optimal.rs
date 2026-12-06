@@ -256,14 +256,11 @@ pub(crate) fn optimal_parse(
 
     let use_dict = dict_index.is_some() && id_transforms.is_some();
 
-    // Populate the hash chains, then precompute every position's match
-    // candidates *once*. The candidates don't change between passes (only
+    // Precompute every position's match candidates *once*, filling the
+    // hash chains as we go. The candidates don't change between passes (only
     // the cost model does), so caching them makes the extra iterations
     // nearly free — the per-pass work is just the DP relaxation.
     mf.reset();
-    for pos in 0..n {
-        mf.insert(payload, pos);
-    }
     let cache = MatchCache::build(
         payload,
         mf,
@@ -322,7 +319,7 @@ struct MatchCache {
 impl MatchCache {
     fn build(
         payload: &[u8],
-        mf: &MatchFinder,
+        mf: &mut MatchFinder,
         dict_index: Option<&DictIndex>,
         id_transforms: Option<&[IdTransform]>,
         prev_total_out: u64,
@@ -336,10 +333,19 @@ impl MatchCache {
         let mut dict: Vec<Option<DictCand>> = Vec::with_capacity(n);
 
         let mut buf = [(0u32, 0u32); 8];
+        // What `find_matches` returned at `p - 1`.
+        let mut prev_buf = [(0u32, 0u32); 8];
+        let mut prev_cnt = 0usize;
         for p in 0..n {
             cand_off.push(cand.len() as u32);
+            // Chains hold positions up to `p` only: had every position
+            // been inserted up front, a probe on a run would spend its
+            // whole chain budget stepping over positions after `p`.
+            mf.insert(payload, p);
             if p + MIN_MATCH <= n {
-                let cnt = mf.find_matches(payload, p, finder, &mut buf);
+                let cnt = mf.find_matches(payload, p, finder, &prev_buf[..prev_cnt], &mut buf);
+                prev_buf = buf;
+                prev_cnt = cnt;
                 for &(clen, cdist) in &buf[..cnt] {
                     if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
                         cand.push((clen, cdist));

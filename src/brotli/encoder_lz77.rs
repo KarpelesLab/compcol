@@ -106,11 +106,19 @@ impl MatchFinder {
     /// Unlike [`find_match`] this keeps the chain entries that a
     /// longest-only search would discard — exactly the closer, cheaper
     /// distances the DP wants to price against the cost model.
+    ///
+    /// `prev_found` is what this returned for `pos - 1` (empty if
+    /// unknown). It only saves work: a match of length `L` at distance `d`
+    /// from `pos - 1` means the first `L - 1` bytes at distance `d` from
+    /// `pos` are equal, so the comparison starts there. On runs and
+    /// periodic data that turns a compare of up to `MAX_MATCH` bytes per
+    /// position into a compare of one or two.
     pub(crate) fn find_matches(
         &self,
         buffer: &[u8],
         pos: usize,
         params: FinderParams,
+        prev_found: &[(u32, u32)],
         out: &mut [(u32, u32)],
     ) -> usize {
         if out.is_empty() {
@@ -152,7 +160,11 @@ impl MatchFinder {
             // Only bother if this candidate could extend past best_len.
             if buffer[cur_pos + best_len] == target[best_len] {
                 let cand = &buffer[cur_pos..cur_pos + max_len];
-                let mut len = 0usize;
+                let mut len = prev_found
+                    .iter()
+                    .find(|&&(_, d)| d as usize == dist)
+                    .map_or(0, |&(l, _)| (l as usize).saturating_sub(1))
+                    .min(max_len);
                 while len + 8 <= max_len {
                     let a = u64::from_le_bytes([
                         cand[len],
