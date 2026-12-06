@@ -266,12 +266,8 @@ impl Decoder {
             }
         }
         // Phase 2: once `i >= dist`, `buf[i - dist]` already holds the
-        // original byte we need. This drops both the ring modulo branch and
-        // the history load/store from the hot loop and exposes a simple
-        // `buf[i] += buf[i-dist]` recurrence.
-        for i in dist..n {
-            buf[i] = buf[i].wrapping_add(buf[i - dist]);
-        }
+        // original byte we need: the `buf[i] += buf[i-dist]` recurrence.
+        undo_delta(buf, dist);
         // Phase 3: refresh the ring from the last `dist` reconstructed bytes so
         // the next call continues seamlessly. (When `n < dist` the ring was
         // already fully advanced byte-by-byte in phase 1 and is correct.)
@@ -290,6 +286,94 @@ impl Decoder {
             h.pos = pos_final;
         }
         Ok(())
+    }
+}
+
+/// `buf[i] += buf[i - dist]` for `i` in `dist..buf.len()`, in order (each
+/// addend already final).
+///
+/// Done naively that is a serial chain of dependent byte additions per
+/// lane, which for a short distance means one add per few cycles. So
+/// large distances go a block of `dist` bytes at a time (a block only
+/// reads the one before it: a plain element-wise add the compiler
+/// vectorizes), and the power-of-two small ones by a block scan (see
+/// [`undo_delta_blocks`]).
+fn undo_delta(buf: &mut [u8], dist: usize) {
+    let n = buf.len();
+    let mut i = dist;
+    if dist >= 16 {
+        // A block of `dist` bytes only reads the block before it.
+        while i < n {
+            let k = dist.min(n - i);
+            let (done, rest) = buf.split_at_mut(i);
+            for (x, y) in rest[..k].iter_mut().zip(&done[i - dist..i - dist + k]) {
+                *x = x.wrapping_add(*y);
+            }
+            i += k;
+        }
+        return;
+    }
+    if matches!(dist, 1 | 2 | 4 | 8) {
+        undo_delta_blocks(buf, dist);
+        return;
+    }
+    // Other small distances: `dist` independent lanes already keep the
+    // plain loop busy enough (it beats a block scan here).
+    for j in i..n {
+        buf[j] = buf[j].wrapping_add(buf[j - dist]);
+    }
+}
+
+/// [`undo_delta`] for `dist` in {1, 2, 4, 8}, 16 bytes at a time: the
+/// in-block scan is `log2(16 / dist)` shifted adds that do not depend on
+/// the previous block, which only contributes its last `dist` bytes,
+/// repeated, in one final add. Written on fixed-size arrays so the
+/// compiler turns each step into a vector shift and add.
+fn undo_delta_blocks(buf: &mut [u8], dist: usize) {
+    #[inline(always)]
+    fn shifted_add(t: [u8; 16], s: usize) -> [u8; 16] {
+        let mut u = t;
+        for j in s..16 {
+            u[j] = t[j].wrapping_add(t[j - s]);
+        }
+        u
+    }
+    #[inline(always)]
+    fn blocks<const D: usize>(buf: &mut [u8]) {
+        let n = buf.len();
+        let mut i = D;
+        if i + 16 <= n {
+            // The `D` bytes each lane of the next block starts from.
+            let mut carry = [0u8; 16];
+            for j in 0..16 {
+                carry[j] = buf[j % D];
+            }
+            while i + 16 <= n {
+                let mut t: [u8; 16] = buf[i..i + 16].try_into().unwrap_or([0; 16]);
+                let mut s = D;
+                while s < 16 {
+                    t = shifted_add(t, s);
+                    s *= 2;
+                }
+                for j in 0..16 {
+                    t[j] = t[j].wrapping_add(carry[j]);
+                }
+                buf[i..i + 16].copy_from_slice(&t);
+                for j in 0..16 {
+                    carry[j] = t[16 - D + j % D];
+                }
+                i += 16;
+            }
+        }
+        for j in i..n {
+            buf[j] = buf[j].wrapping_add(buf[j - D]);
+        }
+    }
+    match dist {
+        1 => blocks::<1>(buf),
+        2 => blocks::<2>(buf),
+        4 => blocks::<4>(buf),
+        _ => blocks::<8>(buf),
     }
 }
 
