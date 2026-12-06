@@ -24,7 +24,7 @@
 //! ```
 //!
 //! The encoder buffers `block_max_size` bytes of input, compresses each
-//! block via [`super::block::encode_block`], and emits each block with a
+//! block with the [`super::block`] match finders, and emits each block with a
 //! 4-byte LZ4-frame block header. If the compressed result is larger than
 //! the raw input, the block is emitted uncompressed with the high bit of
 //! the size set.
@@ -34,11 +34,14 @@
 //! When `block_independence = false` (the LZ4 CLI default and ours), the
 //! decoder must keep up to 64 KiB of the previously-decoded payload
 //! available so the next block's back-references can address it. Our
-//! encoder produces such references: it carries a sliding 64 KiB window of
-//! the most recently emitted raw output and offers it to the block match
-//! finder as a dictionary (see [`block::encode_block_level_dict`]), so a
+//! encoder produces such references: it keeps the block being buffered
+//! behind a sliding window of the earlier raw input in one buffer, so a
 //! match in one block can reference bytes that were emitted by previous
-//! blocks. This is what gives linked mode its ratio edge over independent
+//! blocks. The fast parse (levels below 3, the default) keeps its hash table
+//! across blocks, as the reference's streaming compressor does, so the
+//! history is already indexed; the HC parses are handed the trailing 64 KiB
+//! as a dictionary (see [`block::encode_block_level_dict`]). The decoder
+//! likewise decodes each block straight onto its history buffer. This is what gives linked mode its ratio edge over independent
 //! blocks, whose match window is just the block's own ≤ 64 KiB.
 //!
 //! When `block_independence = true`, the window is never populated and each
@@ -311,7 +314,8 @@ impl XxHash32 {
             .wrapping_mul(XXH_PRIME32_1)
     }
 
-    fn process_stripe(&mut self, s: &[u8; 16]) {
+    /// Initialise the accumulators before the first stripe.
+    fn prime(&mut self) {
         if !self.primed {
             // Seed = 0; canonical init constants.
             self.v1 = XXH_PRIME32_1.wrapping_add(XXH_PRIME32_2);
@@ -320,11 +324,28 @@ impl XxHash32 {
             self.v4 = 0u32.wrapping_sub(XXH_PRIME32_1);
             self.primed = true;
         }
-        let lane = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
-        self.v1 = Self::round(self.v1, lane(0));
-        self.v2 = Self::round(self.v2, lane(4));
-        self.v3 = Self::round(self.v3, lane(8));
-        self.v4 = Self::round(self.v4, lane(12));
+    }
+
+    fn process_stripe(&mut self, s: &[u8; 16]) {
+        self.process_stripes(s);
+    }
+
+    /// Run every whole 16-byte stripe of `data` (its length is a multiple
+    /// of 16) through the accumulators, kept in locals for the loop.
+    fn process_stripes(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.prime();
+        let (mut v1, mut v2, mut v3, mut v4) = (self.v1, self.v2, self.v3, self.v4);
+        for s in data.as_chunks::<16>().0 {
+            let lane = |i: usize| u32::from_le_bytes([s[i], s[i + 1], s[i + 2], s[i + 3]]);
+            v1 = Self::round(v1, lane(0));
+            v2 = Self::round(v2, lane(4));
+            v3 = Self::round(v3, lane(8));
+            v4 = Self::round(v4, lane(12));
+        }
+        (self.v1, self.v2, self.v3, self.v4) = (v1, v2, v3, v4);
     }
 
     fn update(&mut self, mut data: &[u8]) {
@@ -347,12 +368,9 @@ impl XxHash32 {
         }
 
         // Full 16-byte stripes.
-        while data.len() >= 16 {
-            let mut stripe = [0u8; 16];
-            stripe.copy_from_slice(&data[..16]);
-            self.process_stripe(&stripe);
-            data = &data[16..];
-        }
+        let whole = data.len() & !15;
+        self.process_stripes(&data[..whole]);
+        data = &data[whole..];
 
         // Tail.
         if !data.is_empty() {
@@ -434,17 +452,22 @@ enum EncPhase {
 pub struct Encoder {
     cfg: EncoderConfig,
     block_size: usize,
-    raw: Vec<u8>,
+    /// History followed by the block being buffered: `hist[block_start..]`
+    /// is the current block's raw input, `hist[..block_start]` the tail of
+    /// the earlier blocks (at least the last 64 KiB of them, in linked-block
+    /// mode; nothing in independent mode) that its matches may reference.
+    /// Holding both in one buffer lets the match finder address them with
+    /// plain offsets and lets its hash table carry over from block to block.
+    hist: Vec<u8>,
+    block_start: usize,
+    /// Fast-parse hash table over `hist`, kept across linked blocks.
+    table: block::FastTable,
     staged: Vec<u8>,
     staged_idx: usize,
     phase: EncPhase,
     /// xxHash32 over the entire raw content. Only used when
     /// `cfg.content_checksum`.
     content_hash: XxHash32,
-    /// Sliding 64 KiB window of the most recently emitted *raw* output, used
-    /// as a back-reference dictionary for the next block in linked-block mode
-    /// (`cfg.block_independence == false`). Empty in independent mode.
-    window: Vec<u8>,
 }
 
 impl Encoder {
@@ -456,43 +479,46 @@ impl Encoder {
     /// Construct with an explicit config.
     pub fn with_config(cfg: EncoderConfig) -> Self {
         let bs = cfg.block_max_size.bytes();
-        let window_cap = if cfg.block_independence {
-            0
-        } else {
-            WINDOW_SIZE
-        };
         let mut enc = Self {
             cfg,
             block_size: bs,
-            raw: Vec::with_capacity(bs),
+            hist: Vec::new(),
+            block_start: 0,
+            table: block::FastTable::new(),
             staged: Vec::with_capacity(block::compress_bound(bs) + 16),
             staged_idx: 0,
             phase: EncPhase::Header,
             content_hash: XxHash32::new(),
-            window: Vec::with_capacity(window_cap),
         };
         enc.build_header();
         enc
     }
 
-    /// Append `bytes` (a block's raw payload) to the sliding back-reference
-    /// window, keeping only the trailing [`WINDOW_SIZE`] bytes. No-op in
-    /// independent mode.
-    fn push_window(&mut self, bytes: &[u8]) {
+    /// Bytes of the block currently being buffered.
+    fn pending(&self) -> usize {
+        self.hist.len() - self.block_start
+    }
+
+    /// Make room for the next block once the previous one is out: drop the
+    /// history entirely in independent mode, or keep its trailing 64 KiB in
+    /// linked mode. The front is only cut once the buffer would outgrow a
+    /// few windows, so the memmove that slides it is amortised over several
+    /// small blocks.
+    fn start_next_block(&mut self) {
         if self.cfg.block_independence {
+            self.hist.clear();
+            self.block_start = 0;
+            self.table.clear();
             return;
         }
-        if bytes.len() >= WINDOW_SIZE {
-            self.window.clear();
-            self.window
-                .extend_from_slice(&bytes[bytes.len() - WINDOW_SIZE..]);
-            return;
+        let len = self.hist.len();
+        let cap = (4 * WINDOW_SIZE).max(WINDOW_SIZE + self.block_size);
+        if len > WINDOW_SIZE && len + self.block_size > cap {
+            let drop = len - WINDOW_SIZE;
+            self.hist.drain(..drop);
+            self.table.rebase(drop);
         }
-        let combined = self.window.len() + bytes.len();
-        if combined > WINDOW_SIZE {
-            self.window.drain(..combined - WINDOW_SIZE);
-        }
-        self.window.extend_from_slice(bytes);
+        self.block_start = self.hist.len();
     }
 
     /// Stage the frame header (magic + FLG + BD + HC) in `staged`.
@@ -526,55 +552,66 @@ impl Encoder {
         self.staged_idx = 0;
     }
 
-    /// Compress whatever is in `raw` and stage the resulting block.
+    /// Compress the buffered block (`hist[block_start..]`) and stage it.
     fn build_block(&mut self) {
-        debug_assert!(!self.raw.is_empty());
+        debug_assert!(self.pending() > 0);
+        let raw_len = self.pending();
 
         // Update the running content checksum with the raw payload.
         if self.cfg.content_checksum {
-            self.content_hash.update(&self.raw);
+            self.content_hash.update(&self.hist[self.block_start..]);
         }
 
-        // Compress into a scratch buffer. In linked-block mode the previous
-        // blocks' trailing output (`self.window`, ≤ 64 KiB) is offered as a
-        // back-reference dictionary so matches can cross the block boundary.
-        let mut compressed = Vec::with_capacity(block::compress_bound(self.raw.len()));
-        block::encode_block_level_dict(&self.window, &self.raw, &mut compressed, self.cfg.level);
-
-        // Slide the window forward with this block's raw payload, regardless of
-        // whether we end up emitting it compressed or raw — the decoder's
-        // window tracks decoded output either way.
-        if !self.cfg.block_independence {
-            let raw = core::mem::take(&mut self.raw);
-            self.push_window(&raw);
-            self.raw = raw;
-        }
-
+        // Compress straight into `staged`, behind a placeholder size word.
+        // In linked-block mode the history ahead of the block (≤ 64 KiB is
+        // reachable) serves as a back-reference dictionary, so matches can
+        // cross the block boundary.
         self.staged.clear();
-        // Choose the smaller of compressed / raw. The LZ4 Frame spec
-        // says: if compressed >= raw, set the high bit of the size and
-        // store the raw payload — saves an unnecessary decode step and
-        // ensures the block never grows the output unnecessarily.
-        let (payload_is_raw, payload): (bool, &[u8]) = if compressed.len() >= self.raw.len() {
-            (true, &self.raw[..])
+        self.staged.extend_from_slice(&[0; 4]);
+        if self.cfg.level < block::HC_LEVEL_THRESHOLD {
+            block::encode_block_fast_prefix(
+                &self.hist,
+                self.block_start,
+                &mut self.table,
+                &mut self.staged,
+            );
         } else {
-            (false, &compressed[..])
-        };
-
-        let mut size_word = payload.len() as u32;
-        // Bit 31 = uncompressed flag.
-        if payload_is_raw {
-            size_word |= 0x8000_0000;
+            let dict_from = self.block_start.saturating_sub(WINDOW_SIZE);
+            let mut compressed = Vec::new();
+            block::encode_block_level_dict(
+                &self.hist[dict_from..self.block_start],
+                &self.hist[self.block_start..],
+                &mut compressed,
+                self.cfg.level,
+            );
+            self.staged.extend_from_slice(&compressed);
         }
-        self.staged.extend_from_slice(&size_word.to_le_bytes());
-        self.staged.extend_from_slice(payload);
+
+        // The LZ4 Frame spec: if compressed >= raw, set the high bit of the
+        // size and store the raw payload — saves an unnecessary decode step
+        // and ensures the block never grows the output unnecessarily.
+        let payload_len;
+        let size_word;
+        if self.staged.len() - 4 >= raw_len {
+            self.staged.truncate(4);
+            self.staged
+                .extend_from_slice(&self.hist[self.block_start..]);
+            payload_len = raw_len;
+            size_word = raw_len as u32 | 0x8000_0000;
+        } else {
+            payload_len = self.staged.len() - 4;
+            size_word = payload_len as u32;
+        }
+        self.staged[..4].copy_from_slice(&size_word.to_le_bytes());
 
         if self.cfg.block_checksum {
-            let h = xxhash32(payload);
+            let h = xxhash32(&self.staged[4..4 + payload_len]);
             self.staged.extend_from_slice(&h.to_le_bytes());
         }
 
-        self.raw.clear();
+        // The decoder's window tracks decoded output whether the block went
+        // out compressed or raw, so history always advances.
+        self.start_next_block();
         self.staged_idx = 0;
         self.phase = EncPhase::Flushing;
     }
@@ -658,12 +695,12 @@ impl RawEncoder for Encoder {
                             done: false,
                         });
                     }
-                    let room = self.block_size - self.raw.len();
+                    let room = self.block_size - self.pending();
                     let take = (input.len() - consumed).min(room);
-                    self.raw
+                    self.hist
                         .extend_from_slice(&input[consumed..consumed + take]);
                     consumed += take;
-                    if self.raw.len() == self.block_size {
+                    if self.pending() == self.block_size {
                         self.build_block();
                     }
                 }
@@ -698,7 +735,7 @@ impl RawEncoder for Encoder {
                     self.phase = EncPhase::Buffering;
                 }
                 EncPhase::Buffering => {
-                    if !self.raw.is_empty() {
+                    if self.pending() > 0 {
                         self.build_block();
                     } else {
                         self.build_trailer();
@@ -742,11 +779,12 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_reset(&mut self) {
-        self.raw.clear();
+        self.hist.clear();
+        self.block_start = 0;
+        self.table.clear();
         self.staged.clear();
         self.staged_idx = 0;
         self.content_hash = XxHash32::new();
-        self.window.clear();
         self.phase = EncPhase::Header;
         self.build_header();
     }
@@ -832,15 +870,17 @@ pub struct Decoder {
     cur_block_len: u32,
     /// `true` if the current block was emitted uncompressed in the wire.
     cur_block_uncompressed: bool,
-    /// Compressed (or uncompressed) buffer for the current block.
+    /// Compressed (or uncompressed) buffer for the current block, when it
+    /// arrives split over several `decode` calls. A block found whole in
+    /// the caller's input is decoded from there without this copy.
     compressed: Vec<u8>,
-    /// Decoded payload of the current block.
-    decoded: Vec<u8>,
+    /// Decoded output: the history earlier blocks left (linked-block mode
+    /// only, see [`Decoder::start_block`]) followed by the current block's
+    /// payload. Matches are resolved within this one buffer, so they cross
+    /// block boundaries without special cases.
+    hist: Vec<u8>,
+    /// Start of the bytes of `hist` not yet handed to the caller.
     decoded_idx: usize,
-    /// History of the last decoded bytes, for linked-block back-references.
-    /// Holds between one and two windows' worth (see `push_window`); only
-    /// its trailing 64 KiB is ever referenced.
-    window: Vec<u8>,
     /// Running content checksum (if enabled).
     content_hash: XxHash32,
     /// The descriptor's ContentSize, when FLG.C.Size is set: the exact
@@ -885,9 +925,8 @@ impl Decoder {
             cur_block_len: 0,
             cur_block_uncompressed: false,
             compressed: Vec::new(),
-            decoded: Vec::new(),
+            hist: Vec::new(),
             decoded_idx: 0,
-            window: Vec::with_capacity(WINDOW_SIZE),
             content_hash: XxHash32::new(),
             content_size: None,
             content_count: 0,
@@ -916,9 +955,8 @@ impl Decoder {
         self.cur_block_len = 0;
         self.cur_block_uncompressed = false;
         self.compressed.clear();
-        self.decoded.clear();
+        self.hist.clear();
         self.decoded_idx = 0;
-        self.window.clear();
         self.content_hash = XxHash32::new();
         self.content_size = None;
         self.content_count = 0;
@@ -951,47 +989,73 @@ impl Decoder {
     }
 
     fn drain_decoded(&mut self, output: &mut [u8], written: &mut usize) {
-        let avail = self.decoded.len() - self.decoded_idx;
+        let avail = self.hist.len() - self.decoded_idx;
         let space = output.len() - *written;
         let n = avail.min(space);
         if n > 0 {
             output[*written..*written + n]
-                .copy_from_slice(&self.decoded[self.decoded_idx..self.decoded_idx + n]);
+                .copy_from_slice(&self.hist[self.decoded_idx..self.decoded_idx + n]);
             self.decoded_idx += n;
             *written += n;
         }
     }
 
-    /// Push `bytes` onto the sliding-back-reference window. Only meaningful
-    /// when blocks are linked.
-    ///
-    /// The buffer is allowed to grow to [`WINDOW_HIGH_WATER`] (twice the
-    /// window) before its front is dropped, so the memmove that slides it
-    /// happens once per 64 KiB of output rather than once per block — a
-    /// frame of tiny blocks would otherwise pay a 64 KiB move for each.
-    /// The block decoder is only ever handed the trailing [`WINDOW_SIZE`]
-    /// bytes.
-    fn push_window(&mut self, bytes: &[u8]) {
+    /// Whether the decoded block has been handed out entirely.
+    fn drained(&self) -> bool {
+        self.decoded_idx == self.hist.len()
+    }
+
+    /// Prepare `hist` for the next block (called once the previous one is
+    /// drained): empty it for independent blocks, or keep the history that
+    /// linked blocks may reference. Only the trailing 64 KiB can be reached
+    /// by a 16-bit offset; the buffer is allowed to grow to
+    /// [`WINDOW_HIGH_WATER`] before its front is dropped, so the memmove that
+    /// slides it happens once per 64 KiB of output rather than once per
+    /// block — a frame of tiny blocks would otherwise pay a 64 KiB move for
+    /// each.
+    fn start_block(&mut self) {
         if self.block_independent {
-            return;
+            self.hist.clear();
+        } else if self.hist.len() > WINDOW_HIGH_WATER {
+            let drop = self.hist.len() - WINDOW_SIZE;
+            self.hist.drain(..drop);
         }
-        if bytes.len() >= WINDOW_SIZE {
-            // The tail of `bytes` is enough on its own.
-            self.window.clear();
-            self.window
-                .extend_from_slice(&bytes[bytes.len() - WINDOW_SIZE..]);
-            return;
+        self.decoded_idx = self.hist.len();
+    }
+
+    /// Decode one block's wire payload, appending its output to `hist`.
+    fn decode_payload(&mut self, payload: &[u8]) -> Result<(), Error> {
+        self.start_block();
+        let before = self.hist.len();
+        let raw_max = self.block_max.bytes();
+        if self.cur_block_uncompressed {
+            // Wire payload is the raw block bytes (its length was checked
+            // against `raw_max` when the size word was read).
+            self.hist.extend_from_slice(payload);
+        } else {
+            // Linked blocks may reference the history ahead of the block;
+            // for independent ones `hist` starts out empty, so any reach
+            // before the block is out of range.
+            block::decode_block_append(payload, &mut self.hist, raw_max)?;
         }
-        if self.window.len() + bytes.len() > WINDOW_HIGH_WATER {
-            // Keep just enough of the old tail that, with `bytes` appended,
-            // exactly one window remains. `bytes.len() < WINDOW_SIZE` here,
-            // and the buffer holds more than a full window, so both
-            // subtractions are in range.
-            let keep = WINDOW_SIZE - bytes.len();
-            let drop = self.window.len() - keep;
-            self.window.drain(..drop);
+        let block = &self.hist[before..];
+        // Backstop: the per-append cap already enforces this.
+        if block.len() > raw_max {
+            return Err(Error::Corrupt);
         }
-        self.window.extend_from_slice(bytes);
+        // Enforce the declared ContentSize as soon as the output overruns
+        // it, before handing the block out.
+        self.content_count = self.content_count.saturating_add(block.len() as u64);
+        if self
+            .content_size
+            .is_some_and(|size| self.content_count > size)
+        {
+            return Err(Error::Corrupt);
+        }
+        if self.content_checksum {
+            self.content_hash.update(block);
+        }
+        Ok(())
     }
 
     /// Parse FLG + BD, validate version + reserved bits, capture the
@@ -1221,12 +1285,29 @@ impl RawDecoder for Decoder {
                     self.cur_block_len = len as u32;
                     self.cur_block_uncompressed = uncompressed;
                     self.compressed.clear();
-                    self.compressed.reserve(len);
                     self.phase = DecPhase::BlockData;
                     self.accum_len = 0;
                 }
                 DecPhase::BlockData => {
-                    let need = self.cur_block_len as usize - self.compressed.len();
+                    let len = self.cur_block_len as usize;
+                    if self.compressed.is_empty()
+                        && !self.block_checksum
+                        && input.len() - consumed >= len
+                    {
+                        // The whole block is in the caller's input: decode
+                        // it from there instead of copying it aside first.
+                        let payload = &input[consumed..consumed + len];
+                        consumed += len;
+                        if let Err(e) = self.decode_payload(payload) {
+                            return self.poison(e);
+                        }
+                        self.phase = DecPhase::Draining;
+                        continue;
+                    }
+                    if self.compressed.capacity() < len {
+                        self.compressed.reserve(len - self.compressed.len());
+                    }
+                    let need = len - self.compressed.len();
                     let avail = input.len() - consumed;
                     let take = need.min(avail);
                     if take > 0 {
@@ -1270,70 +1351,24 @@ impl RawDecoder for Decoder {
                     self.phase = DecPhase::Decode;
                 }
                 DecPhase::Decode => {
-                    self.decoded.clear();
-                    if self.cur_block_uncompressed {
-                        // Wire payload is the raw block bytes.
-                        self.decoded.extend_from_slice(&self.compressed);
-                    } else if self.block_independent {
-                        let raw_max = self.block_max.bytes();
-                        if let Err(e) =
-                            block::decode_block(&self.compressed, &mut self.decoded, raw_max)
-                        {
-                            return self.poison(e);
-                        }
-                        // Backstop: the per-append cap above already enforces
-                        // this, but keep an explicit post-decode check for
-                        // parity with the linked-block path and LZ5.
-                        if self.decoded.len() > raw_max {
-                            return self.poison(Error::Corrupt);
-                        }
-                    } else {
-                        // Linked-block decode: the back-reference search
-                        // space is the 64 KiB sliding window plus what
-                        // we've decoded in this block so far.
-                        let history_start = self.window.len().saturating_sub(WINDOW_SIZE);
-                        if let Err(e) = decode_linked_block(
-                            &self.compressed,
-                            &self.window[history_start..],
-                            &mut self.decoded,
-                            self.block_max.bytes(),
-                        ) {
-                            return self.poison(e);
-                        }
+                    let payload = core::mem::take(&mut self.compressed);
+                    let r = self.decode_payload(&payload);
+                    self.compressed = payload;
+                    self.compressed.clear();
+                    if let Err(e) = r {
+                        return self.poison(e);
                     }
-                    // Enforce the declared ContentSize as soon as the
-                    // output overruns it, before handing the block out.
-                    self.content_count =
-                        self.content_count.saturating_add(self.decoded.len() as u64);
-                    if self
-                        .content_size
-                        .is_some_and(|size| self.content_count > size)
-                    {
-                        return self.poison(Error::Corrupt);
-                    }
-                    if self.content_checksum {
-                        self.content_hash.update(&self.decoded);
-                    }
-                    // Update the sliding window with this block's output.
-                    if !self.block_independent {
-                        let bytes = core::mem::take(&mut self.decoded);
-                        self.push_window(&bytes);
-                        self.decoded = bytes;
-                    }
-                    self.decoded_idx = 0;
                     self.phase = DecPhase::Draining;
                 }
                 DecPhase::Draining => {
                     self.drain_decoded(output, &mut written);
-                    if self.decoded_idx < self.decoded.len() {
+                    if !self.drained() {
                         return Ok(RawProgress {
                             consumed,
                             written,
                             done: false,
                         });
                     }
-                    self.decoded.clear();
-                    self.decoded_idx = 0;
                     self.phase = DecPhase::BlockSize;
                     self.accum_len = 0;
                     self.accum_need = 4;
@@ -1410,15 +1445,13 @@ impl RawDecoder for Decoder {
         // Drain whatever block payload is still staged.
         if self.phase == DecPhase::Draining {
             self.drain_decoded(output, &mut written);
-            if self.decoded_idx < self.decoded.len() {
+            if !self.drained() {
                 return Ok(RawProgress {
                     consumed: 0,
                     written,
                     done: false,
                 });
             }
-            self.decoded.clear();
-            self.decoded_idx = 0;
             self.phase = DecPhase::BlockSize;
             self.accum_len = 0;
             self.accum_need = 4;
@@ -1458,119 +1491,6 @@ impl RawDecoder for Decoder {
     }
 }
 
-// ─── Linked-block decoder ────────────────────────────────────────────────
-//
-// Mostly mirrors `super::block::decode_block` but lets matches reach into
-// a prefix buffer (`prefix`) representing the tail of the previously
-// decoded content. A back-reference whose offset is greater than the
-// number of bytes already written in this block draws from the prefix.
-
-fn decode_linked_block(
-    input: &[u8],
-    prefix: &[u8],
-    out: &mut Vec<u8>,
-    raw_max: usize,
-) -> Result<(), Error> {
-    out.clear();
-    if input.is_empty() {
-        return Ok(());
-    }
-    let mut ip = 0usize;
-    let n = input.len();
-
-    loop {
-        if ip >= n {
-            return Err(Error::UnexpectedEnd);
-        }
-        let token = input[ip];
-        ip += 1;
-
-        let mut lit_len = (token >> 4) as usize;
-        if lit_len == 15 {
-            loop {
-                if ip >= n {
-                    return Err(Error::UnexpectedEnd);
-                }
-                let b = input[ip];
-                ip += 1;
-                lit_len = lit_len.checked_add(b as usize).ok_or(Error::Corrupt)?;
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-
-        if lit_len > 0 {
-            if ip + lit_len > n {
-                return Err(Error::UnexpectedEnd);
-            }
-            if out.len() + lit_len > raw_max {
-                return Err(Error::Corrupt);
-            }
-            out.extend_from_slice(&input[ip..ip + lit_len]);
-            ip += lit_len;
-        }
-
-        if ip == n {
-            return Ok(());
-        }
-        if ip + 2 > n {
-            return Err(Error::UnexpectedEnd);
-        }
-        let offset = (input[ip] as usize) | ((input[ip + 1] as usize) << 8);
-        ip += 2;
-        if offset == 0 {
-            return Err(Error::InvalidDistance);
-        }
-        let in_block = out.len();
-        let total = in_block + prefix.len();
-        if offset > total {
-            return Err(Error::InvalidDistance);
-        }
-
-        let mut match_excess = (token & 0x0F) as usize;
-        if match_excess == 15 {
-            loop {
-                if ip >= n {
-                    return Err(Error::UnexpectedEnd);
-                }
-                let b = input[ip];
-                ip += 1;
-                match_excess = match_excess.checked_add(b as usize).ok_or(Error::Corrupt)?;
-                if b != 255 {
-                    break;
-                }
-            }
-        }
-        let match_len = 4 + match_excess;
-        if out.len() + match_len > raw_max {
-            return Err(Error::Corrupt);
-        }
-
-        // Copy bytewise; the match may straddle the prefix/in-block
-        // boundary and may overlap itself inside the block.
-        for i in 0..match_len {
-            // Source position counted backwards from the current write
-            // position (= out.len() at the time of *this* copy iteration).
-            let cur_len = out.len();
-            let src_back = offset; // distance from the current write head
-            let b = if src_back <= cur_len {
-                // Sits inside what we've written in this block.
-                out[cur_len - src_back]
-            } else {
-                // Reaches into the prefix.
-                let into_prefix = src_back - cur_len;
-                if into_prefix > prefix.len() {
-                    return Err(Error::InvalidDistance);
-                }
-                prefix[prefix.len() - into_prefix]
-            };
-            out.push(b);
-            let _ = i;
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1588,21 +1508,23 @@ mod tests {
         let mut model: Vec<u8> = Vec::new();
         let mut trims = 0usize;
         let mut push = |dec: &mut Decoder, model: &mut Vec<u8>, bytes: &[u8]| {
-            let before = dec.window.len();
-            dec.push_window(bytes);
-            model.extend_from_slice(bytes);
-            let trimmed = dec.window.len() < before + bytes.len();
+            let before = dec.hist.len();
+            dec.start_block();
+            let trimmed = dec.hist.len() < before;
             if trimmed {
                 trims += 1;
             }
-            assert!(dec.window.len() <= WINDOW_HIGH_WATER);
-            // Whatever is buffered, its tail is the true last 64 KiB
-            // (sampled for the 1-byte pushes to keep the test quick).
+            assert!(dec.hist.len() <= WINDOW_HIGH_WATER);
+            // Whatever is kept, its tail is the true last 64 KiB (sampled
+            // for the 1-byte pushes to keep the test quick).
             if trimmed || bytes.len() > 1 || model.len().is_multiple_of(509) {
                 let want = &model[model.len().saturating_sub(WINDOW_SIZE)..];
-                let have = &dec.window[dec.window.len().saturating_sub(WINDOW_SIZE)..];
+                let have = &dec.hist[dec.hist.len().saturating_sub(WINDOW_SIZE)..];
                 assert_eq!(have, want);
             }
+            dec.hist.extend_from_slice(bytes);
+            dec.decoded_idx = dec.hist.len();
+            model.extend_from_slice(bytes);
         };
 
         let first: Vec<u8> = (0..WINDOW_SIZE as u32).map(|i| (i * 13) as u8).collect();

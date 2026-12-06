@@ -52,7 +52,7 @@ const HASH_EMPTY: u32 = u32::MAX;
 
 /// Lowest level that engages the HC (hash-chain + lazy) parse. Levels below
 /// this use the fast greedy parse (preserving LZ4's speed crown).
-const HC_LEVEL_THRESHOLD: u8 = 3;
+pub(crate) const HC_LEVEL_THRESHOLD: u8 = 3;
 
 /// Lowest level that engages the price-based optimal parse. Levels in
 /// `HC_LEVEL_THRESHOLD..OPT_LEVEL_THRESHOLD` use the lazy HC parse; this level
@@ -70,38 +70,30 @@ const OPT_LEVEL_THRESHOLD: u8 = 10;
 /// speedup over a byte-at-a-time loop. The result is identical to the scalar
 /// loop, so the emitted match length (and thus the bitstream) is unchanged.
 #[inline]
+// `chunks_exact` + `zip` compiles to a tighter loop here than `as_chunks`
+// (measured: ~30% faster on long matches).
+#[allow(clippy::chunks_exact_to_as_chunks)]
 fn match_forward(input: &[u8], a: usize, b: usize, a_limit: usize) -> usize {
+    if a >= a_limit {
+        return 0;
+    }
+    let cur = &input[a..a_limit];
+    let old = &input[b..b + cur.len()];
     let mut len = 0usize;
-    while a + len + 8 <= a_limit {
-        let x = read_u64(input, a + len) ^ read_u64(input, b + len);
-        if x != 0 {
-            return len + (x.trailing_zeros() as usize >> 3);
+    for (x, y) in cur.chunks_exact(8).zip(old.chunks_exact(8)) {
+        let x = u64::from_le_bytes(x.try_into().unwrap_or([0; 8]));
+        let y = u64::from_le_bytes(y.try_into().unwrap_or([0; 8]));
+        let d = x ^ y;
+        if d != 0 {
+            return len + (d.trailing_zeros() as usize >> 3);
         }
         len += 8;
     }
-    while a + len < a_limit && input[a + len] == input[b + len] {
-        len += 1;
-    }
-    len
-}
-
-/// Little-endian `u64` load from `input[at..at + 8]`. Caller guarantees
-/// `at + 8 <= input.len()`.
-#[inline]
-fn read_u64(input: &[u8], at: usize) -> u64 {
-    let mut buf = [0u8; 8];
-    buf.copy_from_slice(&input[at..at + 8]);
-    u64::from_le_bytes(buf)
-}
-
-/// Hash 4 bytes down to `HASH_LOG` bits.
-///
-/// Uses the classic LZ4 multiply-and-shift hash. `2654435761` is Knuth's
-/// golden-ratio constant — any good odd 32-bit multiplier works here.
-#[inline]
-fn hash4(bytes: [u8; 4]) -> usize {
-    let v = u32::from_le_bytes(bytes);
-    ((v.wrapping_mul(2_654_435_761)) >> (32 - HASH_LOG)) as usize
+    len + cur[len..]
+        .iter()
+        .zip(&old[len..])
+        .take_while(|(x, y)| x == y)
+        .count()
 }
 
 /// Hash 4 bytes down to `HC_HASH_LOG` bits (HC parse).
@@ -126,35 +118,114 @@ pub fn compress_bound(input_len: usize) -> usize {
 /// literal-only sequence, as required by the spec.
 pub fn encode_block(input: &[u8], out: &mut Vec<u8>) {
     out.clear();
-    if input.is_empty() {
-        return;
+    let mut table = FastTable::new();
+    encode_block_fast_prefix(input, 0, &mut table, out);
+}
+
+/// Hash table of the fast greedy parse: `HASH_TABLE_SIZE` positions into the
+/// buffer handed to [`encode_block_fast_prefix`].
+///
+/// A caller that compresses a stream block after block in one sliding buffer
+/// (the LZ4 frame's linked-block mode) keeps one table alive across blocks, so
+/// the history before the current block is already indexed for free, and calls
+/// [`FastTable::rebase`] whenever it drops bytes off the buffer's front.
+#[derive(Clone)]
+pub(crate) struct FastTable {
+    slots: [u32; HASH_TABLE_SIZE],
+}
+
+impl FastTable {
+    /// An empty table (every slot unset).
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: [HASH_EMPTY; HASH_TABLE_SIZE],
+        }
     }
 
-    // Tiny inputs cannot contain a match satisfying the end-of-block rules
+    /// Forget every recorded position.
+    pub(crate) fn clear(&mut self) {
+        self.slots.fill(HASH_EMPTY);
+    }
+
+    /// The buffer lost its first `dropped` bytes: shift every position down,
+    /// unsetting those that pointed into the dropped part.
+    pub(crate) fn rebase(&mut self, dropped: usize) {
+        let d = u32::try_from(dropped).unwrap_or(u32::MAX);
+        for s in &mut self.slots {
+            *s = if *s == HASH_EMPTY || *s < d {
+                HASH_EMPTY
+            } else {
+                *s - d
+            };
+        }
+    }
+}
+
+/// Hash of the 5 bytes at `buf[at..]` for the fast parse (reads 8 bytes, so
+/// `at + 8 <= buf.len()`). Hashing a fifth byte spreads the positions of
+/// repetitive text over the table better than 4 bytes do, which finds more
+/// matches; a hit is still verified on 4 bytes.
+#[inline(always)]
+fn fast_hash(buf: &[u8], at: usize) -> usize {
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[at..at + 8]);
+    let v = u64::from_le_bytes(b) << 24;
+    (v.wrapping_mul(889_523_592_379) >> (64 - HASH_LOG)) as usize
+}
+
+/// Little-endian `u32` load from `buf[at..at + 4]`.
+#[inline(always)]
+fn read_u32(buf: &[u8], at: usize) -> u32 {
+    let mut b = [0u8; 4];
+    b.copy_from_slice(&buf[at..at + 4]);
+    u32::from_le_bytes(b)
+}
+
+/// Fast greedy parse of `buf[start..]` as one LZ4 block, **appended** to
+/// `out`.
+///
+/// `buf[..start]` is history the block may back-reference (the tail of
+/// earlier blocks of the same stream); the sequences only ever start inside
+/// `buf[start..]`, and the end-of-block rules apply to that block. History is
+/// found only through `table`: positions recorded by earlier calls over the
+/// same buffer (with [`FastTable::rebase`] applied whenever the buffer slid),
+/// so a fresh table means "no history". Every slot must be unset or a
+/// position below `start`; positions at or past the probe point are ignored
+/// anyway, so a stale table can only cost ratio, never correctness.
+pub(crate) fn encode_block_fast_prefix(
+    buf: &[u8],
+    start: usize,
+    table: &mut FastTable,
+    out: &mut Vec<u8>,
+) {
+    let n = buf.len();
+    if start >= n {
+        return;
+    }
+    // Tiny blocks cannot contain a match satisfying the end-of-block rules
     // (last match start >= MFLIMIT before block end, last 5 bytes literals).
-    if input.len() < MFLIMIT + 1 {
-        emit_last_literals(input, out);
+    if n - start < MFLIMIT + 1 {
+        emit_last_literals(&buf[start..], out);
         return;
     }
+    let table = &mut table.slots;
 
-    let mut table = [HASH_EMPTY; HASH_TABLE_SIZE];
-
-    let mut ip: usize = 0; // current input position
-    let mut anchor: usize = 0; // start of the current pending literal run
+    let mut anchor: usize = start; // start of the current pending literal run
 
     // Position of the last byte we are allowed to start a match at. Anything
     // past `match_limit` must be emitted as trailing literals. (Note this is
     // the *match-start* bound, len - MFLIMIT, which is stricter than the
     // hashable bound len - MIN_MATCH - LAST_LITERALS — the spec forbids a
     // match starting in the final MFLIMIT bytes.)
-    let match_limit = input.len() - MFLIMIT;
+    let match_limit = n - MFLIMIT;
+    // The forward limit is `n - LAST_LITERALS` because the last 5 bytes must
+    // be literals.
+    let forward_limit = n - LAST_LITERALS;
 
-    // The first byte is never the start of a match in our matcher; insert it
-    // into the table so subsequent positions can refer to it.
-    let mut next_ip = ip;
+    let mut next_ip = start;
 
     while next_ip <= match_limit {
-        ip = next_ip;
+        let mut ip = next_ip;
         let mut step = 1usize;
         let mut search_match_nb = 1u32 << 6; // skip-step accelerator
 
@@ -164,61 +235,48 @@ pub fn encode_block(input: &[u8], out: &mut Vec<u8>) {
         // skip faster over incompressible data instead of probing every byte.
         let mut match_pos;
         loop {
-            // A match may only *start* at or before `match_limit` (the spec
-            // requires the last match to begin at least MFLIMIT bytes before
-            // the block end). `hash_limit` (len - 4 - 5) is larger than
-            // `match_limit` (len - 12), so bounding the probe at `hash_limit`
-            // could find a match starting in the forbidden tail region — a
-            // block the strict reference decoder rejects. Stop at
-            // `match_limit`; the rest becomes trailing literals.
+            // A match may only *start* at or before `match_limit`. Stop
+            // there; the rest becomes trailing literals.
             if ip > match_limit {
-                emit_last_literals(&input[anchor..], out);
+                emit_last_literals(&buf[anchor..], out);
                 return;
             }
-            let h = hash4([input[ip], input[ip + 1], input[ip + 2], input[ip + 3]]);
+            let seq = read_u32(buf, ip);
+            let h = fast_hash(buf, ip);
             let candidate = table[h];
             table[h] = ip as u32;
 
-            // Found a candidate within the 64 KiB window with a real 4-byte
-            // match? Take it.
+            // Found an older candidate within the 64 KiB window with a real
+            // 4-byte match? Take it.
             if candidate != HASH_EMPTY {
                 let cand = candidate as usize;
-                if ip - cand <= MAX_DISTANCE
-                    && input[cand] == input[ip]
-                    && input[cand + 1] == input[ip + 1]
-                    && input[cand + 2] == input[ip + 2]
-                    && input[cand + 3] == input[ip + 3]
-                {
+                if cand < ip && ip - cand <= MAX_DISTANCE && read_u32(buf, cand) == seq {
                     match_pos = cand;
                     break;
                 }
             }
-            next_ip = ip + step;
+            ip += step;
             step = (search_match_nb >> 6) as usize;
             search_match_nb += 1;
-            ip = next_ip;
         }
 
         // We have ip and match_pos with a guaranteed 4-byte match. Try to
         // walk the match backward as far as the anchor (catch a longer match
         // when the hash hit fell on a misaligned start).
-        while ip > anchor && match_pos > 0 && input[ip - 1] == input[match_pos - 1] {
+        while ip > anchor && match_pos > 0 && buf[ip - 1] == buf[match_pos - 1] {
             ip -= 1;
             match_pos -= 1;
         }
 
-        // Extend the match forward. The forward limit is `input.len() -
-        // LAST_LITERALS` because the last 5 bytes must be literals.
-        let forward_limit = input.len() - LAST_LITERALS;
         let match_len =
-            MIN_MATCH + match_forward(input, ip + MIN_MATCH, match_pos + MIN_MATCH, forward_limit);
+            MIN_MATCH + match_forward(buf, ip + MIN_MATCH, match_pos + MIN_MATCH, forward_limit);
 
         // Emit the sequence: literals from anchor..ip, then offset, then
         // match-length excess.
         let literal_len = ip - anchor;
         let offset = (ip - match_pos) as u16;
         let match_excess = match_len - MIN_MATCH;
-        emit_sequence(&input[anchor..ip], literal_len, offset, match_excess, out);
+        emit_sequence(&buf[anchor..ip], literal_len, offset, match_excess, out);
 
         ip += match_len;
         anchor = ip;
@@ -227,23 +285,15 @@ pub fn encode_block(input: &[u8], out: &mut Vec<u8>) {
         // helps the *next* probe find a longer back-reference without
         // pointing at the position we're about to probe ourselves (which
         // would yield a zero-distance match).
-        if ip >= 2 {
-            let seed = ip - 2;
-            if seed + MIN_MATCH <= input.len() {
-                let h = hash4([
-                    input[seed],
-                    input[seed + 1],
-                    input[seed + 2],
-                    input[seed + 3],
-                ]);
-                table[h] = seed as u32;
-            }
+        let seed = ip - 2;
+        if seed + 8 <= n {
+            table[fast_hash(buf, seed)] = seed as u32;
         }
         next_ip = ip;
     }
 
     // Emit anything past the last match as literals.
-    emit_last_literals(&input[anchor..], out);
+    emit_last_literals(&buf[anchor..], out);
 }
 
 /// Encode `input` as a single LZ4 block at compression `level`.
@@ -892,27 +942,51 @@ fn emit_last_literals(literals: &[u8], out: &mut Vec<u8>) {
 /// returns [`Error::Corrupt`].
 pub fn decode_block(input: &[u8], out: &mut Vec<u8>, raw_max: usize) -> Result<(), Error> {
     out.clear();
+    decode_block_append(input, out, raw_max)
+}
+
+/// Decode one LZ4 block from `input`, **appending** the decompressed bytes
+/// to `out`.
+///
+/// Whatever `out` already holds is history the block's matches may reach
+/// back into (the previous blocks of an LZ4 frame in linked-block mode; an
+/// offset can never exceed 65 535, so only the last 64 KiB matter). A match
+/// reaching before the start of `out` is [`Error::InvalidDistance`].
+///
+/// `raw_max` bounds the bytes this block adds: a single LZ4 block can expand
+/// a match-copy by up to ~255×, so without a ceiling a small malicious block
+/// could be coaxed into a multi-gigabyte allocation (decompression bomb). Any
+/// literal or match append that would grow the block past `raw_max` returns
+/// [`Error::Corrupt`]. On error `out` holds an unspecified prefix of the
+/// output.
+pub(crate) fn decode_block_append(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    raw_max: usize,
+) -> Result<(), Error> {
     if input.is_empty() {
         return Ok(());
     }
+    // Every append below is checked against this; it can't overflow, being
+    // at most the history length plus a block-size limit.
+    let limit = out.len().saturating_add(raw_max);
+    out.reserve(raw_max.min(input.len().saturating_mul(255)));
     let mut ip = 0usize;
     let n = input.len();
 
     loop {
-        if ip >= n {
+        let Some(&token) = input.get(ip) else {
             return Err(Error::UnexpectedEnd);
-        }
-        let token = input[ip];
+        };
         ip += 1;
 
         // Literal length
         let mut lit_len = (token >> 4) as usize;
         if lit_len == 15 {
             loop {
-                if ip >= n {
+                let Some(&b) = input.get(ip) else {
                     return Err(Error::UnexpectedEnd);
-                }
-                let b = input[ip];
+                };
                 ip += 1;
                 lit_len = lit_len.checked_add(b as usize).ok_or(Error::Corrupt)?;
                 if b != 255 {
@@ -922,10 +996,10 @@ pub fn decode_block(input: &[u8], out: &mut Vec<u8>, raw_max: usize) -> Result<(
         }
 
         if lit_len > 0 {
-            if ip + lit_len > n {
+            if lit_len > n - ip {
                 return Err(Error::UnexpectedEnd);
             }
-            if out.len() + lit_len > raw_max {
+            if lit_len > limit - out.len() {
                 return Err(Error::Corrupt);
             }
             out.extend_from_slice(&input[ip..ip + lit_len]);
@@ -937,25 +1011,21 @@ pub fn decode_block(input: &[u8], out: &mut Vec<u8>, raw_max: usize) -> Result<(
         if ip == n {
             return Ok(());
         }
-        if ip + 2 > n {
+        if n - ip < 2 {
             return Err(Error::UnexpectedEnd);
         }
         let offset = (input[ip] as usize) | ((input[ip + 1] as usize) << 8);
         ip += 2;
-        if offset == 0 {
-            return Err(Error::InvalidDistance);
-        }
-        if offset > out.len() {
+        if offset == 0 || offset > out.len() {
             return Err(Error::InvalidDistance);
         }
 
         let mut match_excess = (token & 0x0F) as usize;
         if match_excess == 15 {
             loop {
-                if ip >= n {
+                let Some(&b) = input.get(ip) else {
                     return Err(Error::UnexpectedEnd);
-                }
-                let b = input[ip];
+                };
                 ip += 1;
                 match_excess = match_excess.checked_add(b as usize).ok_or(Error::Corrupt)?;
                 if b != 255 {
@@ -964,30 +1034,37 @@ pub fn decode_block(input: &[u8], out: &mut Vec<u8>, raw_max: usize) -> Result<(
             }
         }
         let match_len = MIN_MATCH + match_excess;
-        if out.len() + match_len > raw_max {
+        if match_len > limit - out.len() {
             return Err(Error::Corrupt);
         }
+        copy_match(out, offset, match_len);
+    }
+}
 
-        // Non-overlapping match collapses to memcpy; offset==1 is a byte-splat;
-        // otherwise replicate in `offset`-sized chunks to handle LZ77
-        // self-overlap while still copying in bulk.
-        let start = out.len() - offset;
-        if offset >= match_len {
-            out.extend_from_within(start..start + match_len);
-        } else if offset == 1 {
-            let b = out[start];
-            out.resize(out.len() + match_len, b);
-        } else {
-            // Overlapping: each round copies the `offset`-byte tail produced so
-            // far. The source region doubles every round, so the number of
-            // rounds is logarithmic in `match_len`.
-            let mut remaining = match_len;
-            while remaining > 0 {
-                let chunk = remaining.min(offset);
-                let s = out.len() - offset;
-                out.extend_from_within(s..s + chunk);
-                remaining -= chunk;
-            }
+/// Append `len` bytes copied from `offset` bytes back in `out` (LZ77 match
+/// copy; the source may overlap the bytes being produced). The caller checked
+/// `1 <= offset <= out.len()`.
+#[inline]
+pub(crate) fn copy_match(out: &mut Vec<u8>, offset: usize, len: usize) {
+    let start = out.len() - offset;
+    if offset >= len {
+        // Non-overlapping: one memcpy.
+        out.extend_from_within(start..start + len);
+    } else if offset == 1 {
+        // Run of one byte: a fill.
+        let b = out[start];
+        out.resize(out.len() + len, b);
+    } else {
+        // Overlapping: the output from `start` on is periodic with period
+        // `offset`, so any prefix of it whose length is a multiple of the
+        // period can be appended as-is. Copying everything produced since
+        // `start` doubles the copied region each round, so the number of
+        // rounds is logarithmic in `len`.
+        let mut remaining = len;
+        while remaining > 0 {
+            let chunk = remaining.min(out.len() - start);
+            out.extend_from_within(start..start + chunk);
+            remaining -= chunk;
         }
     }
 }
