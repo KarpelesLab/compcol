@@ -77,7 +77,12 @@ impl BitBuf {
 
     /// Peek up to 16 bits MSB-first, right-justified. If fewer than 16 bits
     /// remain in the buffer the missing low bits read as zero.
+    #[inline]
     pub fn peek16(&self) -> u16 {
+        if let Some(b) = self.buf.get(self.byte_pos..self.byte_pos + 3) {
+            let w = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+            return ((w >> (8 - self.bit_pos as u32)) & 0xFFFF) as u16;
+        }
         let b0 = *self.buf.get(self.byte_pos).unwrap_or(&0) as u32;
         let b1 = *self.buf.get(self.byte_pos + 1).unwrap_or(&0) as u32;
         let b2 = *self.buf.get(self.byte_pos + 2).unwrap_or(&0) as u32;
@@ -89,10 +94,17 @@ impl BitBuf {
 
     /// Peek up to 32 bits MSB-first. Bits beyond the end of the buffer read
     /// as zero. The result is right-justified at width `n` (with `n <= 32`).
+    #[inline]
     pub fn peek_bits(&self, n: u32) -> u32 {
         debug_assert!(n <= 32);
         if n == 0 {
             return 0;
+        }
+        if let Some(b) = self.buf.get(self.byte_pos..self.byte_pos + 8) {
+            // The same 40 bits as the byte loop below, in one load.
+            let acc = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) >> 24;
+            let top = 40 - self.bit_pos as u32;
+            return ((acc >> (top - n)) & ((1u64 << n) - 1)) as u32;
         }
         let mut acc: u64 = 0;
         // Pull up to 5 bytes to cover 32 bits + a partial-byte offset.
@@ -116,6 +128,7 @@ impl BitBuf {
 
     /// Read `n` bits (`1..=16`) MSB-first and consume them. Returns
     /// `Error::UnexpectedEnd` if fewer than `n` bits remain in the block.
+    #[inline]
     pub fn read(&mut self, n: u32) -> Result<u32, Error> {
         debug_assert!(n <= 16);
         if self.bits_remaining() < n {

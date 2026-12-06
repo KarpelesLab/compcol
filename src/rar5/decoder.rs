@@ -261,12 +261,7 @@ impl RawDecoder for Decoder {
 
         loop {
             // Drain whatever's ready into the caller's output.
-            while written < output.len()
-                && let Some(b) = self.ready.pop_front()
-            {
-                output[written] = b;
-                written += 1;
-            }
+            written += drain_into(&mut self.ready, &mut output[written..]);
             if self.unpack_so_far == self.unpack_total
                 && self.ready.is_empty()
                 && self.out_queue.is_empty()
@@ -294,10 +289,8 @@ impl RawDecoder for Decoder {
             }
 
             // Accept more bytes from the caller.
-            while consumed < input.len() {
-                self.input.push_back(input[consumed]);
-                consumed += 1;
-            }
+            self.input.extend(&input[consumed..]);
+            consumed = input.len();
 
             // Try to make progress.
             let progressed = match self.step() {
@@ -415,16 +408,14 @@ impl Decoder {
                     return Ok(false);
                 }
                 // We have a whole block. Consume the header bytes…
-                for _ in 0..header_len {
-                    self.input.pop_front();
-                }
+                self.input.drain(..header_len);
                 // …and copy the block body into a BitBuf.
                 let mut block_bytes = Vec::with_capacity(block_size);
-                for _ in 0..block_size {
-                    if let Some(b) = self.input.pop_front() {
-                        block_bytes.push(b);
-                    }
-                }
+                let (a, b) = self.input.as_slices();
+                let na = block_size.min(a.len());
+                block_bytes.extend_from_slice(&a[..na]);
+                block_bytes.extend_from_slice(&b[..block_size - na]);
+                self.input.drain(..block_size);
                 let mut bits = Box::new(BitBuf::new());
                 bits.reset(&block_bytes, bit_size);
                 if table_present {
@@ -580,12 +571,18 @@ impl Decoder {
         let mut src = (self.window_pos + ws - off) & wmask;
 
         if off == 1 {
-            // Distance-1 run: one repeated byte.
+            // Distance-1 run: one repeated byte, read before any window
+            // write (src is behind window_pos). Fill the window in
+            // wrap-capped segments.
             let b = self.window[src];
-            for _ in 0..length_n {
-                self.window[self.window_pos] = b;
-                self.window_pos = (self.window_pos + 1) & wmask;
-                self.out_queue.push_back(b);
+            self.out_queue.extend(core::iter::repeat_n(b, length_n));
+            let mut done = 0usize;
+            while done < length_n {
+                let run = (length_n - done).min(ws - self.window_pos);
+                let sp = self.window_pos;
+                self.window[sp..sp + run].fill(b);
+                self.window_pos = (self.window_pos + run) & wmask;
+                done += run;
             }
         } else if off >= length_n {
             // Non-overlapping: copy in contiguous window segments.
@@ -605,12 +602,24 @@ impl Decoder {
             }
         } else {
             // Overlapping match: each written byte feeds a later read.
+            let start = self.window_pos;
+            let lapped = length_n > ws;
             for _ in 0..length_n {
                 let b = self.window[src];
                 self.window[self.window_pos] = b;
                 src = (src + 1) & wmask;
                 self.window_pos = (self.window_pos + 1) & wmask;
-                self.out_queue.push_back(b);
+                if lapped {
+                    self.out_queue.push_back(b);
+                }
+            }
+            if !lapped {
+                // The run fits in the window (always: lengths stay far
+                // below the smallest window), so queue it from there, in
+                // at most two wrap-split pieces.
+                let first = length_n.min(ws - start);
+                self.out_queue.extend(&self.window[start..start + first]);
+                self.out_queue.extend(&self.window[..length_n - first]);
             }
         }
         self.last_len = length;
@@ -669,9 +678,7 @@ impl Decoder {
                 None => {
                     // No filters — drain everything in out_queue to ready.
                     let drained = self.out_queue.len() as u64;
-                    while let Some(b) = self.out_queue.pop_front() {
-                        self.ready.push_back(b);
-                    }
+                    move_front(&mut self.out_queue, &mut self.ready, drained as usize);
                     self.out_queue_start += drained;
                     self.unpack_so_far += drained;
                     return Ok(());
@@ -684,11 +691,7 @@ impl Decoder {
                     // target, which left this loop spinning without ever
                     // advancing `pos`.
                     let take = (s - pos).min(self.out_queue.len() as u64) as usize;
-                    for _ in 0..take {
-                        if let Some(b) = self.out_queue.pop_front() {
-                            self.ready.push_back(b);
-                        }
-                    }
+                    move_front(&mut self.out_queue, &mut self.ready, take);
                     pos += take as u64;
                     self.out_queue_start = pos;
                     self.unpack_so_far += take as u64;
@@ -721,11 +724,7 @@ impl Decoder {
                     // contiguous Vec, apply the filter, then push back to
                     // ready.
                     let leading = (f.start - pos) as usize;
-                    for _ in 0..leading {
-                        if let Some(b) = self.out_queue.pop_front() {
-                            self.ready.push_back(b);
-                        }
-                    }
+                    move_front(&mut self.out_queue, &mut self.ready, leading);
                     pos += leading as u64;
                     self.unpack_so_far += leading as u64;
                     self.out_queue_start = pos;
@@ -733,11 +732,12 @@ impl Decoder {
                     // Collect the filter region.
                     let length = f.length as usize;
                     let mut region = Vec::with_capacity(length);
-                    for _ in 0..length {
-                        if let Some(b) = self.out_queue.pop_front() {
-                            region.push(b);
-                        }
-                    }
+                    let n = length.min(self.out_queue.len());
+                    let (a, b) = self.out_queue.as_slices();
+                    let na = n.min(a.len());
+                    region.extend_from_slice(&a[..na]);
+                    region.extend_from_slice(&b[..n - na]);
+                    self.out_queue.drain(..n);
                     // Propagate filter failures instead of silently emitting
                     // the raw, unfiltered bytes. An unsupported or corrupt
                     // filter would otherwise yield wrong output with no error.
@@ -751,9 +751,7 @@ impl Decoder {
                         ..f
                     };
                     super::filters::apply(&file_rel, &mut region)?;
-                    for &b in &region {
-                        self.ready.push_back(b);
-                    }
+                    self.ready.extend(&region);
                     pos += length as u64;
                     self.unpack_so_far += length as u64;
                     self.out_queue_start = pos;
@@ -860,6 +858,29 @@ impl Decoder {
         }
         Ok(Tables { nc, dc, ldc, rc })
     }
+}
+
+/// Move the first `n` bytes of `from` (at most all of them) to the back of
+/// `to`.
+fn move_front(from: &mut VecDeque<u8>, to: &mut VecDeque<u8>, n: usize) {
+    let n = n.min(from.len());
+    let (a, b) = from.as_slices();
+    let na = n.min(a.len());
+    to.extend(&a[..na]);
+    to.extend(&b[..n - na]);
+    from.drain(..n);
+}
+
+/// Pop bytes off the front of `from` into `out` until either runs out;
+/// returns how many were moved.
+fn drain_into(from: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
+    let n = out.len().min(from.len());
+    let (a, b) = from.as_slices();
+    let na = n.min(a.len());
+    out[..na].copy_from_slice(&a[..na]);
+    out[na..n].copy_from_slice(&b[..n - na]);
+    from.drain(..n);
+    n
 }
 
 /// Decode an RAR5 length value from the bitstream given a length symbol
