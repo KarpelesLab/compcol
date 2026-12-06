@@ -40,7 +40,14 @@ pub(crate) fn sort_rotations(block: &[u8]) -> Result<Vec<u32>, usize> {
     let n = block.len();
     // `sais` keeps a flag in the top bit of each entry.
     assert!(n >= 1 && n <= i32::MAX as usize);
-    let m = least_rotation(block);
+    let (m, equal) = least_rotation(block);
+    if equal {
+        // Two distinct rotations are equal: the block is periodic.
+        let p = smallest_period(block);
+        if p < n {
+            return Err(p);
+        }
+    }
     let w = cyclic_from(block, m);
     let mut sa = vec![0u32; n];
     sais(
@@ -82,7 +89,10 @@ fn cyclic_from(block: &[u8], m: usize) -> Vec<u8> {
 /// losing candidate in one step. A start whose byte is not the smallest
 /// in the block is ruled out too, so a candidate moves on to the next
 /// occurrence of that byte, found eight bytes at a time.
-fn least_rotation(s: &[u8]) -> usize {
+///
+/// Also tells whether two distinct rotations were found equal, which
+/// happens (not always) when the block is periodic.
+fn least_rotation(s: &[u8]) -> (usize, bool) {
     let n = s.len();
     let lo = s.iter().fold(u8::MAX, |a, &b| a.min(b));
     let next = |p: usize| next_byte(s, lo, p);
@@ -123,7 +133,26 @@ fn least_rotation(s: &[u8]) -> usize {
         }
         k = 0;
     }
-    i.min(j)
+    (i.min(j), k >= n)
+}
+
+/// The smallest `p` such that `s` is `s[..p]` repeated (`s.len()` if
+/// none), from the prefix function.
+fn smallest_period(s: &[u8]) -> usize {
+    let n = s.len();
+    let mut pi = vec![0u32; n];
+    for i in 1..n {
+        let mut k = pi[i - 1] as usize;
+        while k > 0 && s[i] != s[k] {
+            k = pi[k - 1] as usize;
+        }
+        if s[i] == s[k] {
+            k += 1;
+        }
+        pi[i] = k as u32;
+    }
+    let p = n - pi[n - 1] as usize;
+    if n.is_multiple_of(p) { p } else { n }
 }
 
 /// The first position `>= p` holding `b`, or `s.len()` if none.
@@ -279,7 +308,9 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize, direct: Option<(&[u8], usize)
         && let Some(n1) =
             sort_lms_direct(cyc, n, &ty, sa, deep_pct, &mut (n as isize * DIRECT_BUDGET))
     {
-        stage3(t, sa, n1, &counts, &mut bkt);
+        // Branch-free induction pays off on varied data, which has
+        // plenty of LMS positions; runs make them rare.
+        stage3(t, sa, n1, &counts, &mut bkt, n1 >= n / 8);
         return;
     }
 
@@ -294,7 +325,7 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize, direct: Option<(&[u8], usize)
         sa[bkt[c] as usize] = i as u32;
         n1 += 1;
     }
-    induce(t, sa, &counts, &mut bkt);
+    induce(t, sa, &counts, &mut bkt, false);
 
     // Gather the sorted LMS positions at the front.
     let mut j = 0usize;
@@ -369,13 +400,13 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize, direct: Option<(&[u8], usize)
         }
     }
 
-    stage3(t, sa, n1, &counts, &mut bkt);
+    stage3(t, sa, n1, &counts, &mut bkt, false);
 }
 
 /// Stage 3: drop the sorted LMS suffixes (`sa[..n1]`) at their bucket
 /// ends (from the largest down, so none is overwritten before it moves)
 /// and induce the full order from them.
-fn stage3<T: Sym>(t: &[T], sa: &mut [u32], n1: usize, counts: &[u32], bkt: &mut [u32]) {
+fn stage3<T: Sym>(t: &[T], sa: &mut [u32], n1: usize, counts: &[u32], bkt: &mut [u32], flat: bool) {
     sa[n1..].fill(0);
     bucket_ends(counts, bkt);
     for i in (0..n1).rev() {
@@ -385,7 +416,7 @@ fn stage3<T: Sym>(t: &[T], sa: &mut [u32], n1: usize, counts: &[u32], bkt: &mut 
         bkt[c] -= 1;
         sa[bkt[c] as usize] = p;
     }
-    induce(t, sa, counts, bkt);
+    induce(t, sa, counts, bkt, flat);
 }
 
 // ─── Direct LMS sort ─────────────────────────────────────────────────────
@@ -787,10 +818,24 @@ fn bucket_ends(counts: &[u32], bkt: &mut [u32]) {
 /// for an S-type `j`, `j - 1` is L-type exactly when `t[j - 1] > t[j]`.
 /// The L pass flips every entry it scans, so afterwards the positive
 /// ones are the L-type suffixes with an S-type neighbour, the seeds of
-/// the S pass, which flips the rest back. The bucket cursor of the
-/// current symbol is kept in a local (`b`) while consecutive inductions
-/// hit the same bucket.
-fn induce<T: Sym>(t: &[T], sa: &mut [u32], counts: &[u32], bkt: &mut [u32]) {
+/// the S pass, which flips the rest back.
+///
+/// Two ways to run the passes:
+///
+/// * `flat`, for varied data, where whether an entry induces anything
+///   is a coin toss: the loops do not branch on it. Every step makes
+///   one store, the induced entry at its bucket cursor or the flipped
+///   entry back in place (an induced entry always lands past the scan
+///   point, ahead in the L pass and behind in the S pass), and moves
+///   the cursor by 0 or 1.
+/// * Otherwise, for repetitive data, where those branches follow the
+///   text's repeats and predict well, and runs of inductions go to the
+///   same bucket: the cursor of that bucket stays in a register instead
+///   of each step waiting on the previous one's store.
+fn induce<T: Sym>(t: &[T], sa: &mut [u32], counts: &[u32], bkt: &mut [u32], flat: bool) {
+    if flat {
+        return induce_flat(t, sa, counts, bkt);
+    }
     #[inline(always)]
     fn pos(p: u32) -> bool {
         (p as i32) > 0
@@ -851,6 +896,55 @@ fn induce<T: Sym>(t: &[T], sa: &mut [u32], counts: &[u32], bkt: &mut [u32]) {
     }
 }
 
+/// [`induce`] without branching on whether an entry induces.
+fn induce_flat<T: Sym>(t: &[T], sa: &mut [u32], counts: &[u32], bkt: &mut [u32]) {
+    let n = t.len();
+    bucket_starts(counts, bkt);
+    let j = n - 1;
+    let c = t[j].ix();
+    let b = bkt[c] as usize;
+    sa[b] = if j > 0 && t[j - 1].ix() < c {
+        !(j as u32)
+    } else {
+        j as u32
+    };
+    bkt[c] += 1;
+    for i in 0..n {
+        let p = sa[i];
+        let ok = (p as i32) > 0;
+        let j = if ok { p as usize - 1 } else { 0 };
+        let c0 = t[j].ix();
+        let cp = t[j.saturating_sub(1)].ix();
+        let v = if j > 0 && cp < c0 {
+            !(j as u32)
+        } else {
+            j as u32
+        };
+        let b = bkt[c0] as usize;
+        let (at, v) = if ok { (b, v) } else { (i, !p) };
+        sa[i] = !p;
+        sa[at] = v;
+        bkt[c0] = (b + usize::from(ok)) as u32;
+    }
+    bucket_ends(counts, bkt);
+    for i in (0..n).rev() {
+        let p = sa[i];
+        let ok = (p as i32) > 0;
+        let j = if ok { p as usize - 1 } else { 0 };
+        let c0 = t[j].ix();
+        let cp = t[j.saturating_sub(1)].ix();
+        let v = if j == 0 || cp > c0 {
+            !(j as u32)
+        } else {
+            j as u32
+        };
+        let b = bkt[c0] as usize - usize::from(ok);
+        let (at, v) = if ok { (b, v) } else { (i, !p) };
+        sa[at] = v;
+        bkt[c0] = b as u32;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -873,7 +967,7 @@ mod tests {
         v
     }
 
-    fn smallest_period(b: &[u8]) -> usize {
+    fn naive_period(b: &[u8]) -> usize {
         let n = b.len();
         (1..=n)
             .find(|&p| n.is_multiple_of(p) && (p..n).all(|i| b[i] == b[i - p]))
@@ -885,13 +979,16 @@ mod tests {
         sais(b, &mut sa, 256, None);
         assert_eq!(sa, naive_sa(b), "suffix array of {b:?}");
         // The direct LMS sort, on a block's least rotation.
-        let m = least_rotation(b);
-        let w = cyclic_from(b, m);
+        let m = least_rotation(b).0;
         let n = b.len();
+        let rot = |r: usize| (0..n).map(move |d| b[(r + d) % n]);
+        assert!((0..n).all(|r| rot(m).le(rot(r))), "least rotation of {b:?}");
+        assert_eq!(smallest_period(b), naive_period(b), "period of {b:?}");
+        let w = cyclic_from(b, m);
         let mut sa = vec![0u32; n];
         sais(&w[..n], &mut sa, 256, Some((&w[..], 100)));
         assert_eq!(sa, naive_sa(&w[..n]), "suffix array of {:?}", &w[..n]);
-        let p = smallest_period(b);
+        let p = naive_period(b);
         match sort_rotations(b) {
             Ok(order) => {
                 assert_eq!(p, b.len(), "{b:?} is periodic");
@@ -916,7 +1013,7 @@ mod tests {
             let data = std::fs::read(f).unwrap();
             for blk in data.chunks(bs).take(4) {
                 let n = blk.len();
-                let m = least_rotation(blk);
+                let m = least_rotation(blk).0;
                 let w = cyclic_from(blk, m);
                 let mut sa = vec![0u32; n];
                 let share: usize = std::env::var("SAIS_SHARE")
@@ -1006,7 +1103,7 @@ mod tests {
         blocks.push(v);
         for blk in &blocks {
             let n = blk.len();
-            let w = cyclic_from(blk, least_rotation(blk));
+            let w = cyclic_from(blk, least_rotation(blk).0);
             let mut want = vec![0u32; n];
             sais(&w[..n], &mut want, 256, None);
             let mut got = vec![0u32; n];
