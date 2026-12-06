@@ -554,7 +554,13 @@ fn small_dictionary_wraps_and_is_not_overgrown() {
         let mut dec = Decoder::new();
         let got = decode_chunked_with(&mut dec, &stream, in_chunk, out_chunk).unwrap();
         assert!(got == plain, "dict {dict}");
-        assert_eq!(dec.dict_allocated(), dict as usize, "dict {dict}");
+        // The ring keeps a few hundred bytes beyond the dictionary (the
+        // oldest, out of every match's reach) as room for fast copies.
+        let alloc = dec.dict_allocated();
+        assert!(
+            alloc >= dict as usize && alloc <= dict as usize + 1024,
+            "dict {dict}: {alloc}"
+        );
     }
 }
 
