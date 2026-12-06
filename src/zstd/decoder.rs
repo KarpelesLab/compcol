@@ -806,17 +806,13 @@ impl Decoder {
                         });
                     }
                     let n = core::cmp::min(self.rle_remaining as usize, out_avail);
-                    for slot in &mut output[written..written + n] {
-                        *slot = self.rle_byte;
-                    }
+                    output[written..written + n].fill(self.rle_byte);
                     if self.has_content_checksum {
                         self.content_hash.update(&output[written..written + n]);
                     }
                     // Mirror into history.
                     if !contiguous {
-                        for _ in 0..n {
-                            self.history.push(self.rle_byte);
-                        }
+                        self.history.resize(self.history.len() + n, self.rle_byte);
                         self.history_emitted = self.history.len();
                     }
                     written += n;

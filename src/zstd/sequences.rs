@@ -12,9 +12,9 @@
 use alloc::vec::Vec;
 
 use crate::error::Error;
-use crate::zstd::bitreader::RevBitReader;
 use crate::zstd::fse::{
-    FseState, FseTable, decode_fse_table, default_ll_table, default_ml_table, default_of_table,
+    FseEntry, FseState, FseTable, decode_fse_table, default_ll_table, default_ml_table,
+    default_of_table,
 };
 
 /// Tables that may be reused (`Repeat_Mode`) by the next block.
@@ -112,38 +112,31 @@ pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<S
     // What's left is the FSE bit stream (reverse). Its last byte holds the
     // start marker. Bounds-check the slice for the same reason as above.
     let bitstream = data.get(cur..).ok_or(Error::Corrupt)?;
-    if bitstream.is_empty() {
-        return Err(Error::Corrupt);
-    }
-    let mut br = RevBitReader::new(bitstream)?;
+    let mut br = SeqBits::new(bitstream)?;
 
-    // Initialise states in order: LL, OF, ML.
-    let mut ll_state = FseState::init(&ll_table, &mut br)?;
-    let mut of_state = FseState::init(&of_table, &mut br)?;
-    let mut ml_state = FseState::init(&ml_table, &mut br)?;
+    // Initialise states in order: LL, OF, ML (at most 8 + 3 * 9 bits, well
+    // inside the first 64-bit window).
+    let mut ll_state = br.init_state(&ll_table)?;
+    let mut of_state = br.init_state(&of_table)?;
+    let mut ml_state = br.init_state(&ml_table)?;
 
     // Cap only the capacity HINT so a tiny header advertising a huge sequence
     // count can't force a large reservation before the corresponding sequence
     // data is parsed; the loop below still pushes exactly `n_seq` entries.
     let mut sequences: Vec<Sequence> = Vec::with_capacity((n_seq as usize).min(128 * 1024));
 
-    // Table sizes are loop-invariant; hoist them so the per-sequence advance
-    // doesn't reload `entries.len()` three times.
-    let ll_size = ll_table.size();
-    let ml_size = ml_table.size();
-    let of_size = of_table.size();
+    // The repeat-offset stack lives in a local for the loop (a decode error
+    // poisons the decoder, so a half-updated stack is never reused).
+    let mut reps = state.prev_offsets;
 
     for i in 0..n_seq {
-        // Per RFC §3.1.1.3.2.1.1 decoding order:
-        //   1. Read literal_length extra bits.
-        //   2. Read offset_code extra bits.
-        //   3. Read match_length extra bits.
-        // Then advance ll, ml, of states (in that order) by reading their
-        // num_bits. Final sequence skips the advance.
-        //
-        // Fetch each state's table entry once: it yields both the symbol (used
-        // now) and the (num_bits, base_state) recipe reused by advance_with
-        // below, so we index each FSE table only once per sequence.
+        // Every read below stays inside the 64-bit window: after a reload at
+        // most 7 bits of it are used, then at most 31 offset bits; after the
+        // second reload at most 16 + 16 length bits; after the third the
+        // three state updates (at most 9 bits each).
+        br.reload()?;
+        // Fetch each state's table entry once: it yields both the symbol
+        // (used now) and the (num_bits, base_state) recipe for the update.
         let ll_entry = ll_state.entry(&ll_table);
         let ml_entry = ml_state.entry(&ml_table);
         let of_entry = of_state.entry(&of_table);
@@ -154,10 +147,8 @@ pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<S
         let (ll_base, ll_extra) = ll_base_extra(ll_sym)?;
         let (ml_base, ml_extra) = ml_base_extra(ml_sym)?;
 
-        // Read order is offset first (then match-length, then literal-length)
-        // when consuming from the reverse stream. Actually per RFC the order
-        // is: 1) Offset_Value extra bits, 2) Match_Length extra bits,
-        // 3) Literal_Length extra bits.
+        // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
+        // match length, then literal length.
         //
         // `of_sym` comes from an FSE-decoded table whose contents are
         // taken from the input — malformed input can yield a symbol
@@ -168,16 +159,16 @@ pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<S
             return Err(Error::Corrupt);
         }
         let offset_value = if of_sym > 0 {
-            (1u32 << of_sym) + br.read(of_sym as u32)? as u32
+            (1u32 << of_sym) + br.read(of_sym as u32)
         } else {
             1u32 // of_sym==0 means offset_value=1 (no extra bits)
         };
-
-        let ml_value = ml_base + br.read(ml_extra)? as u32;
-        let ll_value = ll_base + br.read(ll_extra)? as u32;
+        br.reload()?;
+        let ml_value = ml_base + br.read(ml_extra);
+        let ll_value = ll_base + br.read(ll_extra);
 
         // Resolve "previous offsets" aliasing.
-        let offset = apply_offset(offset_value, ll_value, &mut state.prev_offsets)?;
+        let offset = apply_offset(offset_value, ll_value, &mut reps)?;
 
         sequences.push(Sequence {
             literal_length: ll_value,
@@ -191,27 +182,139 @@ pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<S
 
         // Advance states: LL, ML, OF (RFC ordering), reusing the entries we
         // already fetched for this state above.
-        ll_state.advance_with(ll_entry, ll_size, &mut br)?;
-        ml_state.advance_with(ml_entry, ml_size, &mut br)?;
-        of_state.advance_with(of_entry, of_size, &mut br)?;
+        br.reload()?;
+        ll_state.state = br.next_state(ll_entry, ll_table.size())?;
+        ml_state.state = br.next_state(ml_entry, ml_table.size())?;
+        of_state.state = br.next_state(of_entry, of_table.size())?;
     }
 
     // The bitstream must be used up exactly: nothing may be left between the
-    // last sequence's bits and the start of the stream. (Reading past the
-    // start already fails in `br.read`.) The reference decoder makes the same
-    // check (`BIT_endOfDStream` after the last sequence) and reports
-    // corruption; without it, bytes smuggled into the stream go unnoticed in
-    // a frame that carries no content checksum.
-    if br.remaining() != 0 {
+    // last sequence's bits and the start of the stream, and nothing may have
+    // been read from before it. The reference decoder makes the same check
+    // (`BIT_endOfDStream` after the last sequence) and reports corruption;
+    // without it, bytes smuggled into the stream go unnoticed in a frame that
+    // carries no content checksum.
+    if !br.finished() {
         return Err(Error::Corrupt);
     }
 
+    state.prev_offsets = reps;
     // Stash tables for potential Repeat_Mode reuse next block.
     state.ll_table = Some(ll_table);
     state.ml_table = Some(ml_table);
     state.of_table = Some(of_table);
 
     Ok(sequences)
+}
+
+/// Backward bit reader specialised for the sequence bitstream.
+///
+/// The stream is read from its last byte (below the start marker) towards
+/// byte 0, MSB-first. `window` holds the 8 bytes at `data[pos..pos + 8]` as a
+/// little-endian word, so its top bit is the highest unread position of that
+/// stretch; `used` counts the bits of it already consumed from the top.
+/// [`Self::reload`] slides the window down by the whole bytes consumed, so
+/// between reloads every read is a shift and a mask, with no per-read bounds
+/// check. The caller reloads often enough that a valid stream never needs
+/// more than the 64 bits of one window between reloads.
+///
+/// Once the window reaches the start of the stream it cannot slide further;
+/// reading past the start then shows as `used > limit`, which
+/// [`Self::reload`] and [`Self::finished`] report as corruption. Bits read
+/// beyond the window in the meantime come back as zeros (never a panic), and
+/// the sequence they produce is discarded with the error.
+struct SeqBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    window: u64,
+    used: u32,
+    /// Bits of the window that belong to the stream once `pos == 0`: 64, or
+    /// less for a stream shorter than 8 bytes (zero-padded at the bottom).
+    limit: u32,
+}
+
+impl<'a> SeqBits<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, Error> {
+        let n = data.len();
+        let last = *data.last().ok_or(Error::Corrupt)?;
+        if last == 0 {
+            // No start marker.
+            return Err(Error::Corrupt);
+        }
+        let mut word = [0u8; 8];
+        let (pos, limit) = if n >= 8 {
+            word.copy_from_slice(&data[n - 8..]);
+            (n - 8, 64)
+        } else {
+            word[8 - n..].copy_from_slice(data);
+            (0, 8 * n as u32)
+        };
+        Ok(Self {
+            data,
+            pos,
+            window: u64::from_le_bytes(word),
+            // The marker bit and the zero bits above it.
+            used: last.leading_zeros() + 1,
+            limit,
+        })
+    }
+
+    /// Read `n` bits (`n <= 32`; the caller keeps `used + n <= 64`).
+    #[inline(always)]
+    fn read(&mut self, n: u32) -> u32 {
+        // `>> 1 >> (63 - n)` is `>> (64 - n)` that also yields 0 for n == 0.
+        // (Wrapping shifts: an out-of-contract `n` gives garbage, not a
+        // panic.)
+        let top = self.window.checked_shl(self.used).unwrap_or(0);
+        self.used = self.used.saturating_add(n);
+        (top >> 1).wrapping_shr(63u32.wrapping_sub(n)) as u32
+    }
+
+    /// Slide the window down over the whole bytes consumed so far. Fails once
+    /// more bits were read than the stream holds.
+    #[inline(always)]
+    fn reload(&mut self) -> Result<(), Error> {
+        if self.pos > 0 {
+            let back = ((self.used >> 3) as usize).min(self.pos);
+            self.pos -= back;
+            self.used -= 8 * back as u32;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&self.data[self.pos..self.pos + 8]);
+            self.window = u64::from_le_bytes(word);
+        } else if self.used > self.limit {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Every bit of the stream was read, and none from before its start.
+    fn finished(&mut self) -> bool {
+        // A valid stream has `pos` at 0 after this; with bits left over it
+        // stays above 0 or `used` stays below the limit.
+        let _ = self.reload();
+        self.pos == 0 && self.used == self.limit
+    }
+
+    /// Initial FSE state: `accuracy_log` bits, which must index the table.
+    fn init_state(&mut self, table: &FseTable) -> Result<FseState, Error> {
+        let s = self.read(u32::from(table.accuracy_log));
+        if s as usize >= table.size() {
+            return Err(Error::Corrupt);
+        }
+        Ok(FseState { state: s as u16 })
+    }
+
+    /// Next FSE state from the current state's table entry.
+    #[inline(always)]
+    fn next_state(&mut self, e: FseEntry, table_size: usize) -> Result<u16, Error> {
+        let next = e
+            .base_state
+            .wrapping_add(self.read(u32::from(e.num_bits)) as u16);
+        if next as usize >= table_size {
+            return Err(Error::Corrupt);
+        }
+        Ok(next)
+    }
 }
 
 fn parse_sequence_count(data: &[u8]) -> Result<(u32, usize), Error> {
@@ -437,82 +540,36 @@ fn ml_base_extra(code: u8) -> Result<(u32, u32), Error> {
 /// - `3`: "repeat offset 3" (or "repeat offset 1 - 1" when LL=0).
 /// - `>= 4`: normal offset, actual distance = offset_value - 3, then the
 ///   previous-offsets stack is updated.
+#[inline(always)]
 fn apply_offset(offset_value: u32, literal_length: u32, prev: &mut [u32; 3]) -> Result<u32, Error> {
-    let actual: u32;
+    let [r0, r1, r2] = *prev;
     if offset_value > 3 {
-        actual = offset_value - 3;
-        // Shift prev: [actual, prev[0], prev[1]]
-        prev[2] = prev[1];
-        prev[1] = prev[0];
-        prev[0] = actual;
-    } else {
-        // Repeat-offset path.
-        let idx = offset_value as usize;
-        if literal_length == 0 {
-            // When LL==0, the "repeat 1" code is actually "repeat 2", etc.
-            // Specifically: idx 1 → repeat 2, idx 2 → repeat 3,
-            // idx 3 → repeat[0] - 1.
-            let candidate = match idx {
-                1 => prev[1],
-                2 => prev[2],
-                3 => prev[0].wrapping_sub(1),
-                _ => unreachable!(),
-            };
-            if candidate == 0 {
-                return Err(Error::Corrupt);
-            }
-            actual = candidate;
-            // Update history depending on which slot was used.
-            match idx {
-                1 => {
-                    prev.swap(0, 1);
-                }
-                2 => {
-                    // [prev[2], prev[0], prev[1]]
-                    let tmp = prev[2];
-                    prev[2] = prev[1];
-                    prev[1] = prev[0];
-                    prev[0] = tmp;
-                }
-                3 => {
-                    // [prev[0]-1, prev[0], prev[1]]
-                    prev[2] = prev[1];
-                    prev[1] = prev[0];
-                    prev[0] = actual;
-                }
-                _ => unreachable!(),
-            }
-        } else {
-            // Plain repeat-offset case.
-            actual = match idx {
-                1 => prev[0],
-                2 => prev[1],
-                3 => prev[2],
-                _ => unreachable!(),
-            };
-            if actual == 0 {
-                return Err(Error::Corrupt);
-            }
-            // Update history.
-            match idx {
-                1 => { /* no change */ }
-                2 => {
-                    prev.swap(0, 1);
-                }
-                3 => {
-                    // [prev[2], prev[0], prev[1]]
-                    let tmp = prev[2];
-                    prev[2] = prev[1];
-                    prev[1] = prev[0];
-                    prev[0] = tmp;
-                }
-                _ => unreachable!(),
-            }
-        }
+        // A new offset (never 0) pushes onto the stack.
+        let actual = offset_value - 3;
+        *prev = [actual, r0, r1];
+        return Ok(actual);
     }
+    if offset_value == 0 {
+        return Err(Error::Corrupt);
+    }
+    // Repeat codes 1..=3 select from `[r0, r1, r2, r0 - 1]`; with a literal
+    // length of 0 they select one slot further along.
+    let idx = offset_value as usize - 1 + usize::from(literal_length == 0);
+    let actual = match idx {
+        0 => r0,
+        1 => r1,
+        2 => r2,
+        _ => r0.wrapping_sub(1),
+    };
     if actual == 0 {
         return Err(Error::Corrupt);
     }
+    // The chosen offset moves to the front; slot 0 itself stays put.
+    *prev = match idx {
+        0 => [r0, r1, r2],
+        1 => [r1, r0, r2],
+        _ => [actual, r0, r1],
+    };
     Ok(actual)
 }
 

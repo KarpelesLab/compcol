@@ -58,7 +58,7 @@ use crate::zstd::encoder_huffman::{
     encode_huff_tree_direct, encode_huff_tree_fse, histogram, lengths_to_weights, predicted_bits,
 };
 use crate::zstd::encoder_seq::{encode_sequence_count, ll_code, ml_code, of_code};
-use crate::zstd::matcher::{MIN_MATCH, MatchFinder};
+use crate::zstd::matcher::{MAX_MATCH, MIN_MATCH, MatchFinder};
 
 const MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
 const FHD: u8 = 0x00;
@@ -239,15 +239,17 @@ impl LevelParams {
 const SEARCH_STRENGTH: u32 = 8;
 
 /// Bytes to advance after a failed probe, given acceleration `accel` and a
-/// current literal run of `run` bytes. Levels ≥ 1 (`accel` 0) always step one
-/// byte. A negative level steps `1 + accel` bytes, plus `accel` more per 256
-/// bytes of unmatched run, so long incompressible stretches are crossed in
-/// ever larger strides (libzstd's `fast` strategy grows its step the same
-/// way, by `(ip - anchor) >> kSearchStrength`).
+/// current literal run of `run` bytes. Levels ≥ 1 (`accel` 0) step one byte,
+/// plus one more per 256 bytes of unmatched run: inside text every miss is
+/// followed by a match within a few bytes and the step stays 1, while an
+/// incompressible stretch is crossed in ever larger strides instead of being
+/// searched exhaustively (libzstd's greedy/lazy parsers grow their step the
+/// same way, by `(ip - anchor) >> kSearchStrength`). A negative level steps
+/// `1 + accel` bytes, plus `accel` more per 256 bytes of run.
 #[inline]
 fn miss_step(accel: usize, run: usize) -> usize {
     if accel == 0 {
-        1
+        1 + (run >> SEARCH_STRENGTH)
     } else {
         1 + accel.saturating_mul(1 + (run >> SEARCH_STRENGTH))
     }
@@ -261,23 +263,34 @@ fn miss_step(accel: usize, run: usize) -> usize {
 /// keeps total work near-linear.
 const MATCH_WINDOW: usize = 8 * 1024 * 1024;
 
+/// How far the retained history may grow past [`MATCH_WINDOW`] before its
+/// front is cut. Cutting shifts every position, so the match finder's tables
+/// are rebased (one pass over them); doing it once per 2 MiB of input rather
+/// than once per block keeps that cost, and the memmove, amortised O(1) per
+/// byte. Distances stay below `MATCH_WINDOW + SLACK + BLOCK_SIZE`, well inside
+/// the advertised 16 MiB window.
+const WINDOW_SLACK: usize = 2 * 1024 * 1024;
+
 /// Streaming Zstandard encoder.
 pub struct Encoder {
     state: State,
-    /// Match context retained from already-emitted blocks (the sliding window).
-    /// Back-references in the current block may point anywhere in here, giving
-    /// cross-block matching up to [`MATCH_WINDOW`] bytes. Trimmed from the front
-    /// once it exceeds the window.
-    history: Vec<u8>,
-    /// Input buffer pending block emission.
-    pending: Vec<u8>,
+    /// Match context retained from already-emitted blocks (the sliding window)
+    /// followed by the input pending block emission: `window[..block_start]`
+    /// is history, `window[block_start..]` the block being buffered.
+    /// Back-references in the current block may point anywhere in the
+    /// history, giving cross-block matching over at least [`MATCH_WINDOW`]
+    /// bytes. One buffer, so a block is compressed in place: no per-block
+    /// copy of the history.
+    window: Vec<u8>,
+    /// Start of the pending block in `window`.
+    block_start: usize,
     /// Output bytes ready to drain into the caller's buffer.
     out_buf: Vec<u8>,
     /// Cursor into `out_buf`.
     out_idx: usize,
-    /// Reusable matcher. Re-indexed per block over `history ++ pending` so that
-    /// back-references in the current block can reach into earlier blocks
-    /// (cross-block matching within the advertised window).
+    /// Reusable matcher over `window`, so that back-references in the current
+    /// block can reach into earlier blocks (cross-block matching within the
+    /// advertised window). Its chains persist across blocks.
     matcher: MatchFinder,
     /// Have we written the frame header yet?
     header_written: bool,
@@ -317,8 +330,8 @@ impl Encoder {
     pub fn with_config(config: EncoderConfig) -> Self {
         Self {
             state: State::Accepting,
-            history: Vec::new(),
-            pending: Vec::with_capacity(BLOCK_SIZE),
+            window: Vec::with_capacity(BLOCK_SIZE),
+            block_start: 0,
             out_buf: Vec::new(),
             out_idx: 0,
             matcher: MatchFinder::new(BLOCK_SIZE),
@@ -393,21 +406,19 @@ impl Encoder {
     /// sequences emitted. On failure (return `None`), `prev_offsets` is left
     /// unchanged so the next block sees the same pre-block state.
     fn try_compress_block(&mut self) -> Option<Vec<u8>> {
-        if self.pending.len() < 16 {
+        if self.pending_len() < 16 {
             // Too small to bother — the framing overhead eats any savings.
             return None;
         }
 
-        // Cross-block matching: build a buffer of retained history followed by
-        // the current block, and compress only the `[start, end)` tail.
-        // Back-references in this block may point anywhere in `history`, up to
-        // the advertised 16 MiB window — `zstd -d` accepts them. `history` is
-        // already trimmed to `MATCH_WINDOW`, so every distance is in range.
-        let start = self.history.len();
-        let mut buffer: Vec<u8> = Vec::with_capacity(start + self.pending.len());
-        buffer.extend_from_slice(&self.history);
-        buffer.extend_from_slice(&self.pending);
-        let buffer = buffer.as_slice();
+        // Cross-block matching: `window` holds the retained history followed
+        // by the current block; compress only the `[start, end)` tail.
+        // Back-references in this block may point anywhere in the history, up
+        // to the advertised 16 MiB window — `zstd -d` accepts them. The
+        // history is trimmed (see `roll_history_from_pending`) to stay well
+        // inside it, so every distance is in range.
+        let start = self.block_start;
+        let buffer = self.window.as_slice();
         let buf_len = buffer.len();
 
         // Pre-index the retained history (`[0, start)`) so cross-block
@@ -489,10 +500,11 @@ impl Encoder {
 
                 if m_len == 0 {
                     pos += miss_step(accel, pos - lit_start);
-                    if accel > 0 {
-                        // Fast levels index only the positions they probe.
-                        next_insert = next_insert.max(pos);
-                    }
+                    // Positions skipped over are not indexed: fast levels
+                    // index only the positions they probe, and the others
+                    // only skip inside long incompressible runs, where
+                    // indexing every byte buys next to nothing.
+                    next_insert = next_insert.max(pos);
                     continue;
                 }
 
@@ -519,6 +531,23 @@ impl Encoder {
                     } else {
                         (pos, m_dist, m_len)
                     };
+
+                // Catch up: grow the match backwards over the pending
+                // literals while the bytes before both ends agree. After a
+                // skip over an incompressible stretch the first hit usually
+                // lands some way into a repeat, and this takes back the bytes
+                // the stride jumped past. (Not at the negative levels, whose
+                // ratio is meant to fall steadily with the acceleration.)
+                let (mut best_pos, mut best_len) = (best_pos, best_len);
+                while accel == 0
+                    && best_pos > lit_start
+                    && best_pos > best_dist
+                    && best_len < MAX_MATCH
+                    && buffer[best_pos - 1] == buffer[best_pos - 1 - best_dist]
+                {
+                    best_pos -= 1;
+                    best_len += 1;
+                }
 
                 let literal_run = best_pos - lit_start;
                 let offset_value =
@@ -782,10 +811,12 @@ impl Encoder {
         // RLE_Block: 4-byte total (3-byte header + 1 payload byte) iff every
         // byte of `pending` is identical. A clear win on any single-byte run
         // longer than 4 bytes.
-        if self.pending.len() >= 4 && all_same(&self.pending) {
-            let body_size = self.pending.len() as u32;
+        let pending = &self.window[self.block_start..];
+        if pending.len() >= 4 && all_same(pending) {
+            let body_size = pending.len() as u32;
+            let byte = pending[0];
             Self::push_block_header(&mut self.out_buf, body_size, 1, last);
-            self.out_buf.push(self.pending[0]);
+            self.out_buf.push(byte);
             self.roll_history_from_pending();
             return;
         }
@@ -794,11 +825,14 @@ impl Encoder {
             self.out_buf.extend_from_slice(&body);
         } else {
             // Fall back to Raw_Block.
-            let pending_snapshot = core::mem::take(&mut self.pending);
-            Self::append_raw_block(&mut self.out_buf, &pending_snapshot, last);
-            self.pending = pending_snapshot;
+            Self::append_raw_block(&mut self.out_buf, &self.window[self.block_start..], last);
         }
         self.roll_history_from_pending();
+    }
+
+    /// Bytes of input buffered for the next block.
+    fn pending_len(&self) -> usize {
+        self.window.len() - self.block_start
     }
 
     /// Move the just-emitted `pending` bytes into the cross-block match window
@@ -807,17 +841,15 @@ impl Encoder {
     /// in later blocks may reference these bytes. Keeping `history` ≤ the window
     /// guarantees every offset we emit stays within the advertised window.
     fn roll_history_from_pending(&mut self) {
-        if !self.pending.is_empty() {
-            self.history.extend_from_slice(&self.pending);
-            self.pending.clear();
-        }
-        if self.history.len() > MATCH_WINDOW {
-            let drop = self.history.len() - MATCH_WINDOW;
-            self.history.drain(0..drop);
-            // Front of the buffer shifted, so every absolute index recorded in
-            // the matcher is now stale. Drop the chains; the next block rebuilds
-            // them. Trimming only happens past the 8 MiB window, so this is rare.
-            self.matcher.resize_for(self.history.len().max(1));
+        self.block_start = self.window.len();
+        if self.block_start > MATCH_WINDOW + WINDOW_SLACK {
+            let drop = self.block_start - MATCH_WINDOW;
+            self.window.drain(0..drop);
+            self.block_start = self.window.len();
+            // Front of the buffer shifted: shift every position the matcher
+            // recorded by the same amount (those that fell off are dropped),
+            // so the chains stay valid without re-indexing the history.
+            self.matcher.rebase(drop);
         }
     }
 
@@ -826,7 +858,9 @@ impl Encoder {
     /// matches can reach back across it. The cached Huffman table is dropped
     /// too, so the next block carries its own literal tree.
     fn drop_history(&mut self) {
-        self.history.clear();
+        debug_assert_eq!(self.pending_len(), 0);
+        self.window.clear();
+        self.block_start = 0;
         self.matcher.resize_for(1);
         self.prev_huff_lengths = None;
     }
@@ -1943,14 +1977,14 @@ impl RawEncoder for Encoder {
             match self.state {
                 State::Accepting => {
                     // Accept input up to BLOCK_SIZE.
-                    let space = BLOCK_SIZE - self.pending.len();
+                    let space = BLOCK_SIZE - self.pending_len();
                     let take = core::cmp::min(space, input.len() - consumed);
                     if take > 0 {
-                        self.pending
+                        self.window
                             .extend_from_slice(&input[consumed..consumed + take]);
                         consumed += take;
                     }
-                    if self.pending.len() == BLOCK_SIZE {
+                    if self.pending_len() == BLOCK_SIZE {
                         // Flush a non-final block. More input may follow, so
                         // the content size is unknown: plain windowed header.
                         if !self.header_written {
@@ -2005,11 +2039,11 @@ impl RawEncoder for Encoder {
                     if !self.header_written {
                         // No block emitted yet: `pending` is the entire input,
                         // so the content size is known exactly.
-                        self.write_frame_header(Some(self.pending.len() as u64));
+                        self.write_frame_header(Some(self.pending_len() as u64));
                         self.header_written = true;
                     }
                     // Emit the final block (carries Last_Block = 1).
-                    if self.pending.is_empty() {
+                    if self.pending_len() == 0 {
                         // Empty last block (Raw_Block, size 0).
                         Self::push_block_header(&mut self.out_buf, 0, 0, true);
                     } else {
@@ -2065,7 +2099,7 @@ impl RawEncoder for Encoder {
         loop {
             match self.state {
                 State::Accepting => {
-                    if self.pending.is_empty() {
+                    if self.pending_len() == 0 {
                         // Everything given so far is in emitted blocks.
                         if mode == Flush::Full {
                             self.drop_history();
@@ -2107,8 +2141,8 @@ impl RawEncoder for Encoder {
 
     fn raw_reset(&mut self) {
         self.state = State::Accepting;
-        self.history.clear();
-        self.pending.clear();
+        self.window.clear();
+        self.block_start = 0;
         self.out_buf.clear();
         self.out_idx = 0;
         self.matcher = MatchFinder::new(BLOCK_SIZE);

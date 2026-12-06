@@ -155,6 +155,21 @@ impl MatchFinder {
         self.inserted_upto = 0;
     }
 
+    /// The indexed buffer lost its first `dropped` bytes: shift every
+    /// recorded position down by that much, forgetting those that pointed
+    /// into the dropped part. The chains stay valid for the shifted buffer,
+    /// so nothing needs re-indexing.
+    pub fn rebase(&mut self, dropped: usize) {
+        let d = u32::try_from(dropped).unwrap_or(u32::MAX);
+        let shift = |v: &mut u32| {
+            *v = if *v == NIL || *v < d { NIL } else { *v - d };
+        };
+        self.head.iter_mut().for_each(shift);
+        self.prev.drain(..dropped.min(self.prev.len()));
+        self.prev.iter_mut().for_each(shift);
+        self.inserted_upto = self.inserted_upto.saturating_sub(dropped);
+    }
+
     /// Record `buffer[pos..pos+4]`. Positions must be inserted in increasing
     /// order (the standard LZ invariant); `inserted_upto` tracks the high-water
     /// so later blocks can skip what is already indexed.
