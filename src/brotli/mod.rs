@@ -763,23 +763,55 @@ impl RawEncoder for Encoder {
 
 // ─── encoder helpers (compressed meta-block emission) ───────────────────
 
-/// Count distinct literal bytes in `payload` (capped at 32 — we only
-/// need a rough proxy for "literal entropy is high enough to make
-/// dictionary references pay off").
-fn distinct_bytes_low(payload: &[u8]) -> usize {
+/// Whether `payload` holds at least `k` distinct byte values — a rough
+/// proxy for "literal entropy is high enough to make dictionary
+/// references pay off".
+///
+/// Low-entropy payloads are exactly the ones read to the end, so chunks
+/// that only repeat the byte before them are skipped with one
+/// vectorisable comparison instead of a table probe per byte.
+fn has_distinct_bytes(payload: &[u8], k: usize) -> bool {
     let mut seen = [false; 256];
     let mut n = 0usize;
-    for &b in payload {
-        let s = &mut seen[b as usize];
-        if !*s {
-            *s = true;
-            n += 1;
-            if n >= 32 {
-                return n;
+    let mut last: Option<u8> = None;
+    for chunk in payload.chunks(64) {
+        if let Some(l) = last {
+            if chunk.iter().fold(true, |all, &b| all & (b == l)) {
+                continue;
             }
         }
+        for &b in chunk {
+            let s = &mut seen[b as usize];
+            if !*s {
+                *s = true;
+                n += 1;
+                if n >= k {
+                    return true;
+                }
+            }
+        }
+        last = chunk.last().copied();
     }
-    n
+    false
+}
+
+#[cfg(test)]
+#[test]
+fn has_distinct_bytes_counts_across_skipped_runs() {
+    let naive = |p: &[u8], k: usize| {
+        let mut seen = [false; 256];
+        p.iter().for_each(|&b| seen[b as usize] = true);
+        seen.iter().filter(|&&s| s).count() >= k
+    };
+    let mut p = alloc::vec![7u8; 1000];
+    for (i, b) in [(0usize, 1u8), (63, 2), (64, 3), (500, 4), (999, 5)] {
+        assert_eq!(has_distinct_bytes(&p, 5), naive(&p, 5), "before byte {i}");
+        p[i] = b;
+    }
+    assert!(has_distinct_bytes(&p, 6));
+    assert!(!has_distinct_bytes(&p, 7));
+    assert!(!has_distinct_bytes(&[], 1));
+    assert!(has_distinct_bytes(&[9], 1));
 }
 
 /// LZ77 pass over the payload. Writes commands directly into
@@ -815,7 +847,7 @@ fn lz77_to_commands(
     // We also disable it when the caller passed no dictionary index
     // (low quality tier).
     let use_dict =
-        dict_index.is_some() && id_transforms.is_some() && distinct_bytes_low(payload) >= 5;
+        dict_index.is_some() && id_transforms.is_some() && has_distinct_bytes(payload, 5);
 
     // Pre-reserve enough capacity for a worst-case command-count
     // estimate (one per ~8 input bytes is generous for compressible
