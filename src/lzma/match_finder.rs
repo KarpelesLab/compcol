@@ -234,6 +234,8 @@ pub(crate) struct BinTree {
     /// Compare no further than this (the longest match found is then
     /// extended to `MAX_MATCH_LEN`).
     nice: u32,
+    /// See [`thin_skips`](Self::thin_skips).
+    skip_keep: Option<u64>,
 }
 
 impl BinTree {
@@ -254,7 +256,19 @@ impl BinTree {
             next: 0,
             depth: depth.max(1),
             nice: nice.clamp(MATCH_LEN_MIN + 2, MAX_MATCH_LEN),
+            skip_keep: None,
         }
+    }
+
+    /// When [`skip_to`](Self::skip_to) passes over more than `4 * keep`
+    /// positions — the inside of a long match the parser has taken — insert
+    /// only the first and last `keep` of them. On long repeats that is most
+    /// of the tree work, and the positions left out are copies of strings the
+    /// tree already holds; leaving positions out never makes a reported
+    /// match wrong, it can only miss one.
+    pub(crate) fn thin_skips(mut self, keep: Option<u64>) -> Self {
+        self.skip_keep = keep;
+        self
     }
 
     /// Insert every position before `pos` not yet inserted (only those
@@ -263,6 +277,18 @@ impl BinTree {
         if self.next < base {
             self.next = base;
             self.cyc_pos = (base % self.cyc_size as u64) as usize;
+        }
+        if let Some(keep) = self.skip_keep
+            && pos.saturating_sub(self.next) > 4 * keep
+        {
+            let head_end = self.next + keep;
+            while self.next < head_end {
+                let p = self.next;
+                self.step(win, base, p, false, &mut Vec::new());
+            }
+            let tail = pos - keep;
+            self.next = tail;
+            self.cyc_pos = (tail % self.cyc_size as u64) as usize;
         }
         while self.next < pos {
             let p = self.next;
@@ -498,6 +524,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// With thinned skips, positions jumped over in long spans are left out
+    /// of the tree; what is found must still be real.
+    #[test]
+    fn bintree_thinned_skips_stay_real() {
+        let win = data(1 << 16);
+        let mut bt = BinTree::new(1 << 14, win.len(), 32, 64).thin_skips(Some(4));
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        let mut s = 7u32;
+        let mut found = 0;
+        while pos < win.len() {
+            let longest = bt.find(&win, 0, pos as u64, &mut out);
+            for &(len, dist) in &out {
+                let d = dist as usize + 1;
+                assert!(d <= pos);
+                assert_eq!(
+                    win[pos - d..pos - d + len as usize],
+                    win[pos..pos + len as usize]
+                );
+            }
+            found += (longest > 0) as usize;
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            pos += 1 + (s >> 26) as usize;
+        }
+        assert!(found > 100, "found {found}");
     }
 
     #[test]

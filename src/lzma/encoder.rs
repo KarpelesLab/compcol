@@ -153,7 +153,8 @@ impl LevelParams {
         } else {
             (
                 HashChain::new(0, 1),
-                BinTree::new(dict_size, cap_hint, e.bt_depth(), e.bt_nice()),
+                BinTree::new(dict_size, cap_hint, e.bt_depth(), e.bt_nice())
+                    .thin_skips(e.bt_skip_keep()),
             )
         }
     }

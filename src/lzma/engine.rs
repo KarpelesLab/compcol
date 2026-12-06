@@ -86,6 +86,13 @@ impl EncoderParams {
         self.nice_match.min(64)
     }
 
+    /// How many positions at each end of a long skipped span the binary
+    /// tree still inserts (see `BinTree::thin_skips`): thinned up to level 6,
+    /// every position above, where ratio matters more than speed.
+    pub fn bt_skip_keep(self) -> Option<u64> {
+        (self.max_chain <= 256).then_some(32)
+    }
+
     /// Expand a `0..=9` level into match-finder + parser knobs.
     ///
     /// The mapping is monotonic: higher level = deeper chain walk, longer

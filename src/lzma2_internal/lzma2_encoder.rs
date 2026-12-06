@@ -173,6 +173,7 @@ impl Lzma2StreamEncoder {
                 BinTree::new(0, 1, 1, 0)
             } else {
                 BinTree::new(dict_size, cap_hint, params.bt_depth(), params.bt_nice())
+                    .thin_skips(params.bt_skip_keep())
             },
             dict_size,
             params,
@@ -359,7 +360,8 @@ fn encode_chunk_body(
         input.len().max(1),
         params.bt_depth(),
         params.bt_nice(),
-    );
+    )
+    .thin_skips(params.bt_skip_keep());
 
     // One-shot: no compressed-size cap (encode the whole input in a single
     // range-coded blob); the test caller frames the length externally.
