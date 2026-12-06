@@ -100,49 +100,75 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
     // `next[i]` links row `i` of the last column to the row whose first-column
     // entry is the same physical symbol. Walking `next` from the primary index
     // yields the original bytes in order.
-    let mut cursor = start; // mutable copy of bucket starts
-    out.reserve(n);
-    if n <= 1 << 24 {
-        // Rows fit in 24 bits: carry each row's byte in the top 8 bits of
-        // its link, so a step of the walk is one random memory access.
-        let mut next = vec![0u32; n];
-        // Keep the current byte's cursor in a register through a run of
-        // it, instead of each step waiting on the previous one's store.
-        let mut cur_b = last_col[0];
-        let mut cur = cursor[cur_b as usize];
-        for (i, &b) in last_col.iter().enumerate() {
-            if b != cur_b {
-                cursor[cur_b as usize] = cur;
-                cur_b = b;
-                cur = cursor[b as usize];
-            }
-            next[cur] = i as u32 | (b as u32) << 24;
-            cur += 1;
+    //
+    // When rows fit in 24 bits, each row's byte can ride in the top 8 bits
+    // of its link, so that a step of the walk is one random memory access.
+    // Not worth it for a column of a few runs (a block of one repeated
+    // byte, say): the walk then goes through memory in order, the hardware
+    // prefetches both arrays, and the critical path is shorter without the
+    // mask.
+    let packed = n <= 1 << 24 && !few_runs(last_col);
+    let tag_mask = if packed { u32::MAX } else { 0 };
+    let mut next = vec![0u32; n];
+    // Keep the current byte's cursor in a register through a run of it,
+    // instead of each step waiting on the previous one's store.
+    let mut cursor = start;
+    let mut cur_b = last_col[0];
+    let mut cur = cursor[cur_b as usize];
+    for (i, &b) in last_col.iter().enumerate() {
+        if b != cur_b {
+            cursor[cur_b as usize] = cur;
+            cur_b = b;
+            cur = cursor[b as usize];
         }
-        let base = out.len();
-        out.resize(base + n, 0);
+        next[cur] = i as u32 | ((b as u32) << 24 & tag_mask);
+        cur += 1;
+    }
+    let base = out.len();
+    out.resize(base + n, 0);
+    if packed {
         let mut v = next[primary];
         for o in out[base..].iter_mut() {
             *o = (v >> 24) as u8;
             v = next[(v & 0x00FF_FFFF) as usize];
         }
-        return Ok(());
-    }
-    let mut next = vec![0u32; n];
-    for (i, &b) in last_col.iter().enumerate() {
-        let c = b as usize;
-        next[cursor[c]] = i as u32;
-        cursor[c] += 1;
-    }
-
-    // Walk: start at the primary row, follow `next` n times, emitting the
-    // last-column byte at each visited row.
-    let mut p = next[primary] as usize;
-    for _ in 0..n {
-        out.push(last_col[p]);
-        p = next[p] as usize;
+    } else {
+        let mut p = next[primary] as usize;
+        for o in out[base..].iter_mut() {
+            *o = last_col[p];
+            p = next[p] as usize;
+        }
     }
     Ok(())
+}
+
+/// Whether `col` has at most 16 runs of equal bytes (stops early).
+/// Inside a run, eight bytes are checked at a time.
+fn few_runs(col: &[u8]) -> bool {
+    let mut runs = 1usize;
+    let mut prev = col[0];
+    let (chunks, rest) = col.as_chunks::<8>();
+    for c in chunks {
+        if u64::from_ne_bytes(*c) == u64::from_ne_bytes([prev; 8]) {
+            continue;
+        }
+        for &b in c {
+            if b != prev {
+                runs += 1;
+                prev = b;
+            }
+        }
+        if runs > 16 {
+            return false;
+        }
+    }
+    for &b in rest {
+        if b != prev {
+            runs += 1;
+            prev = b;
+        }
+    }
+    runs <= 16
 }
 
 #[cfg(test)]
@@ -225,6 +251,21 @@ mod transform_tests {
         assert_eq!(l, block);
         assert_eq!(p, 0);
         roundtrip(&block);
+    }
+
+    #[test]
+    fn few_and_many_runs() {
+        // Both inverse walks: columns of a few runs and of many.
+        let mut block = vec![b'x'; 5000];
+        block[1234] = b'y';
+        block[4000] = b'a';
+        roundtrip(&block);
+        assert!(few_runs(&forward(&block).0));
+        let block: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 13) as u8).collect();
+        roundtrip(&block);
+        let varied: Vec<u8> = (0..5000u32).map(|i| (i * i % 251) as u8).collect();
+        assert!(!few_runs(&forward(&varied).0));
+        roundtrip(&varied);
     }
 
     #[test]
