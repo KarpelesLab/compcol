@@ -173,7 +173,9 @@ use crate::lzma2_internal::lzma2_encoder::{
     EncoderParams, LZMA2_PROPS_BYTE, Lzma2Chunk, Lzma2StreamEncoder,
 };
 
+mod crc;
 mod filters;
+use crc::{Crc32, Crc64, crc32};
 use filters::FilterChain;
 
 // ─── constants ─────────────────────────────────────────────────────────────
@@ -210,113 +212,6 @@ const LZMA2_DICT_SIZE: u32 = 4 * 1024 * 1024;
 /// shape uniform and bounds peak memory: with 96 MiB inputs we still
 /// allocate just one chunk's worth of working buffers.
 const LZMA2_CHUNK_MAX: usize = 65_536;
-
-// ─── inline CRC-32 ─────────────────────────────────────────────────────────
-//
-// IEEE / xz CRC-32. Polynomial 0xEDB88320 (reflected), initial 0xFFFFFFFF,
-// final XOR 0xFFFFFFFF. The wider crate has a `checksum::Crc32` but it is
-// feature-gated to `gzip`; in an `xz`-only build we'd lose access, so we
-// keep a self-sufficient copy here.
-
-#[derive(Clone, Copy)]
-struct Crc32 {
-    state: u32,
-}
-
-impl Crc32 {
-    const fn new() -> Self {
-        Self { state: 0xFFFF_FFFF }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let mut s = self.state;
-        for &b in data {
-            let idx = ((s ^ b as u32) & 0xFF) as usize;
-            s = (s >> 8) ^ CRC32_TABLE[idx];
-        }
-        self.state = s;
-    }
-
-    const fn finalize(self) -> u32 {
-        self.state ^ 0xFFFF_FFFF
-    }
-}
-
-const CRC32_TABLE: [u32; 256] = {
-    let mut table = [0u32; 256];
-    let mut i = 0u32;
-    while i < 256 {
-        let mut c = i;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xEDB8_8320 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i as usize] = c;
-        i += 1;
-    }
-    table
-};
-
-fn crc32(data: &[u8]) -> u32 {
-    let mut c = Crc32::new();
-    c.update(data);
-    c.finalize()
-}
-
-// ─── inline CRC-64 ─────────────────────────────────────────────────────────
-//
-// CRC-64/XZ (ECMA-182 polynomial, reflected 0xC96C5795D7870F42), initial
-// and final XOR all ones: the Block Check of a Stream whose check ID is 0x04
-// (`xz --check=crc64`, the CLI default).
-
-#[derive(Clone, Copy)]
-struct Crc64 {
-    state: u64,
-}
-
-impl Crc64 {
-    const fn new() -> Self {
-        Self { state: !0 }
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        let mut s = self.state;
-        for &b in data {
-            let idx = ((s ^ b as u64) & 0xFF) as usize;
-            s = (s >> 8) ^ CRC64_TABLE[idx];
-        }
-        self.state = s;
-    }
-
-    const fn finalize(self) -> u64 {
-        !self.state
-    }
-}
-
-const CRC64_TABLE: [u64; 256] = {
-    let mut table = [0u64; 256];
-    let mut i = 0u64;
-    while i < 256 {
-        let mut c = i;
-        let mut k = 0;
-        while k < 8 {
-            c = if c & 1 != 0 {
-                0xC96C_5795_D787_0F42 ^ (c >> 1)
-            } else {
-                c >> 1
-            };
-            k += 1;
-        }
-        table[i as usize] = c;
-        i += 1;
-    }
-    table
-};
 
 // ─── inline SHA-256 ────────────────────────────────────────────────────────
 //
