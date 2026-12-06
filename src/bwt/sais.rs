@@ -41,11 +41,14 @@ pub(crate) fn sort_rotations(block: &[u8]) -> Result<Vec<u32>, usize> {
     // `sais` keeps a flag in the top bit of each entry.
     assert!(n >= 1 && n <= i32::MAX as usize);
     let m = least_rotation(block);
-    let mut w = Vec::with_capacity(n);
-    w.extend_from_slice(&block[m..]);
-    w.extend_from_slice(&block[..m]);
+    let w = cyclic_from(block, m);
     let mut sa = vec![0u32; n];
-    sais(&w[..], &mut sa, 256);
+    sais(
+        &w[..n],
+        &mut sa,
+        256,
+        (n >= DIRECT_MIN).then_some((&w[..], DEEP_PCT)),
+    );
     drop(w);
     if sa[0] != 0 {
         return Err(n - sa[0] as usize);
@@ -60,13 +63,32 @@ pub(crate) fn sort_rotations(block: &[u8]) -> Result<Vec<u32>, usize> {
     Ok(sa)
 }
 
+/// The rotation of `block` starting at `m`, followed by its first 8
+/// bytes (cyclically, for a block shorter than that).
+fn cyclic_from(block: &[u8], m: usize) -> Vec<u8> {
+    let n = block.len();
+    let mut w = Vec::with_capacity(n + 8);
+    w.extend_from_slice(&block[m..]);
+    w.extend_from_slice(&block[..m]);
+    for i in 0..8 {
+        w.push(w[i % n]);
+    }
+    w
+}
+
 /// Start of a lexicographically least rotation of `s` (any of them, if
 /// several are equal). Linear: the classic two-candidate scan, where a
 /// mismatch after `k` equal bytes rules out the `k + 1` starts of the
-/// losing candidate in one step.
+/// losing candidate in one step. A start whose byte is not the smallest
+/// in the block is ruled out too, so a candidate moves on to the next
+/// occurrence of that byte, found eight bytes at a time.
 fn least_rotation(s: &[u8]) -> usize {
     let n = s.len();
-    let (mut i, mut j, mut k) = (0usize, 1usize, 0usize);
+    let lo = s.iter().fold(u8::MAX, |a, &b| a.min(b));
+    let next = |p: usize| next_byte(s, lo, p);
+    let mut i = next(0);
+    let mut j = next(i + 1);
+    let mut k = 0usize;
     while i < n && j < n && k < n {
         // Compare eight bytes at a time while neither side wraps: as
         // big-endian words, the numeric order is the byte order.
@@ -91,12 +113,41 @@ fn least_rotation(s: &[u8]) -> usize {
         };
         // The losing candidate and the k starts after it are out.
         let step = k + 1;
-        i += if gt { step } else { 0 };
-        j += if gt { 0 } else { step };
-        j += usize::from(i == j);
+        if gt {
+            i = next(i + step);
+        } else {
+            j = next(j + step);
+        }
+        if i == j {
+            j = next(j + 1);
+        }
         k = 0;
     }
     i.min(j)
+}
+
+/// The first position `>= p` holding `b`, or `s.len()` if none.
+#[inline(always)]
+fn next_byte(s: &[u8], b: u8, mut p: usize) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let pat = LO * u64::from(b);
+    while p + 8 <= s.len() {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&s[p..p + 8]);
+        let x = u64::from_le_bytes(w) ^ pat;
+        // Zero bytes of `x` are matches; the lowest flagged one is exact
+        // (borrows only run upwards from a real zero byte).
+        let z = x.wrapping_sub(LO) & !x & HI;
+        if z != 0 {
+            return p + (z.trailing_zeros() / 8) as usize;
+        }
+        p += 8;
+    }
+    while p < s.len() && s[p] != b {
+        p += 1;
+    }
+    p.min(s.len())
 }
 
 #[inline(always)]
@@ -137,6 +188,56 @@ impl Sym for u32 {
 struct Types(Vec<u64>);
 
 impl Types {
+    /// Types of the suffixes of `t` (`n >= 1`). The last suffix is
+    /// L-type (the sentinel follows). Built a word at a time, from the
+    /// end.
+    fn new<T: Sym>(t: &[T]) -> Self {
+        let n = t.len();
+        let mut bits = vec![0u64; n.div_ceil(64)];
+        let mut next_s = false;
+        let mut next_c = t[n - 1].ix();
+        let mut i = n - 1;
+        while i > 0 {
+            let w = (i - 1) >> 6;
+            let lo = w << 6;
+            let mut word = 0u64;
+            for k in (lo..i).rev() {
+                let c = t[k].ix();
+                next_s = c < next_c || (c == next_c && next_s);
+                word |= u64::from(next_s) << (k - lo);
+                next_c = c;
+            }
+            bits[w] = word;
+            i = lo;
+        }
+        Types(bits)
+    }
+    /// The LMS positions in bits `64 w ..`.
+    #[inline(always)]
+    fn lms_word(&self, w: usize) -> u64 {
+        let cur = self.0[w];
+        let carry = if w == 0 { 1 } else { self.0[w - 1] >> 63 };
+        cur & !(cur << 1 | carry)
+    }
+    /// The LMS positions, ascending.
+    fn lms_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.0.len()).flat_map(move |w| {
+            let mut m = self.lms_word(w);
+            core::iter::from_fn(move || {
+                (m != 0).then(|| {
+                    let b = m.trailing_zeros() as usize;
+                    m &= m - 1;
+                    w << 6 | b
+                })
+            })
+        })
+    }
+    /// How many LMS positions.
+    fn lms_count(&self) -> usize {
+        (0..self.0.len())
+            .map(|w| self.lms_word(w).count_ones() as usize)
+            .sum()
+    }
     #[inline(always)]
     fn s(&self, i: usize) -> bool {
         (self.0[i >> 6] >> (i & 63)) & 1 != 0
@@ -152,7 +253,7 @@ impl Types {
 ///
 /// The text has an implicit end sentinel smaller than every symbol,
 /// which is not part of the output: a proper prefix sorts first.
-fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
+fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize, direct: Option<(&[u8], usize)>) {
     let n = t.len();
     debug_assert_eq!(sa.len(), n);
     if n == 0 {
@@ -163,20 +264,7 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
         return;
     }
 
-    // Suffix types. The last suffix is L-type (the sentinel follows).
-    let mut bits = vec![0u64; n.div_ceil(64)];
-    let mut next_s = false;
-    let mut next_c = t[n - 1].ix();
-    for i in (0..n - 1).rev() {
-        let c = t[i].ix();
-        let s = c < next_c || (c == next_c && next_s);
-        if s {
-            bits[i >> 6] |= 1 << (i & 63);
-        }
-        next_s = s;
-        next_c = c;
-    }
-    let ty = Types(bits);
+    let ty = Types::new(t);
 
     let mut counts = vec![0u32; k];
     for &c in t {
@@ -184,18 +272,27 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
     }
     let mut bkt = vec![0u32; k];
 
+    // Fast path at the top level: sort the LMS suffixes outright by
+    // comparing their bytes, on a work budget; when they share long
+    // prefixes it runs out, and the induced sorting below takes over.
+    if let Some((cyc, deep_pct)) = direct
+        && let Some(n1) =
+            sort_lms_direct(cyc, n, &ty, sa, deep_pct, &mut (n as isize * DIRECT_BUDGET))
+    {
+        stage3(t, sa, n1, &counts, &mut bkt);
+        return;
+    }
+
     // Stage 1: sort the LMS substrings by inducing from the LMS
     // positions dropped at their bucket ends in text order.
     sa.fill(0);
     bucket_ends(&counts, &mut bkt);
     let mut n1 = 0usize;
-    for (i, c) in t.iter().enumerate().skip(1) {
-        if ty.lms(i) {
-            let c = c.ix();
-            bkt[c] -= 1;
-            sa[bkt[c] as usize] = i as u32;
-            n1 += 1;
-        }
+    for i in ty.lms_positions() {
+        let c = t[i].ix();
+        bkt[c] -= 1;
+        sa[bkt[c] as usize] = i as u32;
+        n1 += 1;
     }
     induce(t, sa, &counts, &mut bkt);
 
@@ -218,13 +315,15 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
     // position, so equal bytes give equal types. The last one, which
     // runs into the sentinel, gets length 0: unique.
     sa[n1..].fill(EMPTY);
-    let mut next_lms = n;
-    for i in (1..n).rev() {
-        if ty.lms(i) {
-            let len = if next_lms == n { 0 } else { next_lms - i + 1 };
-            sa[n1 + i / 2] = len as u32;
-            next_lms = i;
+    let mut prev_lms = None;
+    for i in ty.lms_positions() {
+        if let Some(q) = prev_lms {
+            sa[n1 + q / 2] = (i - q + 1) as u32;
         }
+        prev_lms = Some(i);
+    }
+    if let Some(q) = prev_lms {
+        sa[n1 + q / 2] = 0;
     }
     let mut names = 0u32;
     let (mut prev, mut prev_len) = (0usize, 0u32);
@@ -254,7 +353,7 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
         let (sa1, s1) = sa.split_at_mut(n - n1);
         let sa1 = &mut sa1[..n1];
         if (names as usize) < n1 {
-            sais(&s1[..], sa1, names as usize);
+            sais(&s1[..], sa1, names as usize, None);
         } else {
             for (i, &c) in s1.iter().enumerate() {
                 sa1[c as usize] = i as u32;
@@ -262,23 +361,23 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
         }
         // Reuse `s1` for the LMS positions in text order and map the
         // ranks back to positions.
-        let mut j = 0usize;
-        for i in 1..n {
-            if ty.lms(i) {
-                s1[j] = i as u32;
-                j += 1;
-            }
+        for (slot, i) in s1.iter_mut().zip(ty.lms_positions()) {
+            *slot = i as u32;
         }
         for v in sa1.iter_mut() {
             *v = s1[*v as usize];
         }
     }
 
-    // Stage 3: drop the sorted LMS suffixes at their bucket ends (from
-    // the largest down, so none is overwritten before it moves) and
-    // induce the full order from them.
+    stage3(t, sa, n1, &counts, &mut bkt);
+}
+
+/// Stage 3: drop the sorted LMS suffixes (`sa[..n1]`) at their bucket
+/// ends (from the largest down, so none is overwritten before it moves)
+/// and induce the full order from them.
+fn stage3<T: Sym>(t: &[T], sa: &mut [u32], n1: usize, counts: &[u32], bkt: &mut [u32]) {
     sa[n1..].fill(0);
-    bucket_ends(&counts, &mut bkt);
+    bucket_ends(counts, bkt);
     for i in (0..n1).rev() {
         let p = sa[i];
         sa[i] = 0;
@@ -286,7 +385,380 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
         bkt[c] -= 1;
         sa[bkt[c] as usize] = p;
     }
-    induce(t, sa, &counts, &mut bkt);
+    induce(t, sa, counts, bkt);
+}
+
+// ─── Direct LMS sort ─────────────────────────────────────────────────────
+
+/// Smallest text the direct LMS sort is tried on: below it the radix
+/// table costs more than it saves.
+const DIRECT_MIN: usize = 1 << 14;
+
+/// Work allowed for [`sort_lms_direct`], per byte of text, counted
+/// roughly in suffixes handled; the worst inputs found need about 9.
+const DIRECT_BUDGET: isize = 16;
+
+/// Groups this small are insertion-sorted.
+const INSERTION_MAX: usize = 16;
+
+/// Byte comparisons stop at this depth; groups still tied there are
+/// left to rank doubling.
+const DEPTH_CAP: usize = 32;
+
+/// Rank doubling is used when at most this percentage of the LMS
+/// suffixes are tied at [`DEPTH_CAP`] bytes; with more, the text is
+/// repetitive enough that induced sorting is faster.
+const DEEP_PCT: usize = 60;
+
+/// Sort the LMS suffixes of the text into `sa[..n1]` and return `n1`,
+/// or `None` if this route is not worth it (or the budget, counted in
+/// suffixes handled, runs out); `sa` is then garbage.
+///
+/// `cyc` is the text (`n` bytes) followed by its first 8 bytes again,
+/// and suffixes are compared as rotations, cyclically: for a Lyndon
+/// word the two orders agree (see the module notes), and the rotations
+/// of a primitive text are all distinct, so they all come apart. (A
+/// periodic text never does and runs out of budget instead.)
+///
+/// 1. A radix pass on the first two bytes.
+/// 2. Each bucket is sorted on the next 8 bytes (big-endian, so numeric
+///    order is byte order), then the groups still tied on the next 8,
+///    and so on, up to [`DEPTH_CAP`] bytes; groups of a few are
+///    insertion-sorted.
+/// 3. Groups still tied are equal on at least `d >= DEPTH_CAP` bytes,
+///    which makes the order of two members `p`, `q` that of `p + h`
+///    and `q + h` for any `h <= d`. With `h` chosen so that every
+///    `p + h` is an LMS position too, a group is sorted on the current
+///    rank of `p + h` (Larsson–Sadakane style: a rank is the end of the
+///    position's group, so it only ever gets finer), and as `h` is close
+///    to `d` the depth known for each group about doubles per round.
+fn sort_lms_direct(
+    cyc: &[u8],
+    n: usize,
+    ty: &Types,
+    sa: &mut [u32],
+    deep_pct: usize,
+    budget: &mut isize,
+) -> Option<usize> {
+    debug_assert_eq!(cyc.len(), n + 8);
+    // LMS positions, in text order, at the end of `sa`.
+    let n1 = ty.lms_count();
+    let j = n - n1;
+    for (slot, i) in sa[j..].iter_mut().zip(ty.lms_positions()) {
+        *slot = i as u32;
+    }
+    let mut bkt = vec![0u32; 1 << 16];
+    for &p in &sa[j..] {
+        bkt[key2(cyc, p as usize)] += 1;
+    }
+    let mut acc = 0u32;
+    for b in bkt.iter_mut() {
+        let c = *b;
+        *b = acc;
+        acc += c;
+    }
+    // Scatter to the front. LMS positions are at least two apart, so
+    // `n1 <= n / 2 <= j` and no source entry is overwritten unread.
+    debug_assert!(j >= n1);
+    for i in j..n {
+        let p = sa[i];
+        let k = key2(cyc, p as usize);
+        sa[bkt[k] as usize] = p;
+        bkt[k] += 1;
+    }
+    // `bkt[k]` is now the end of bucket `k`.
+    let mut st = Direct {
+        cyc,
+        n,
+        budget: *budget,
+        stack: Vec::new(),
+        keys: Vec::new(),
+        deep: Vec::new(),
+        deep_count: 0,
+    };
+    // Buckets in a scrambled order, so that the share of suffixes tied
+    // at the depth cap among those done so far is a fair sample: past a
+    // sixteenth of them, give up as soon as it is too large.
+    let mut done = 0usize;
+    for k in 0..1usize << 16 {
+        let k = k.wrapping_mul(0x9e37) & 0xffff;
+        let start = if k == 0 { 0 } else { bkt[k - 1] as usize };
+        let end = bkt[k] as usize;
+        if end - start > 1 {
+            st.stack.push((start as u32, end as u32, 2));
+            if !st.sort_groups(sa) {
+                return None;
+            }
+        }
+        done += end - start;
+        if done >= n1 / 16 && st.deep_count * 100 > done * deep_pct {
+            return None;
+        }
+    }
+    drop(bkt);
+    let deep = st.deep_count;
+    let ok = deep == 0 || st.resolve_deep(ty, sa, n1);
+    *budget = st.budget;
+    ok.then_some(n1)
+}
+
+#[inline(always)]
+fn key2(cyc: &[u8], p: usize) -> usize {
+    (cyc[p] as usize) << 8 | cyc[p + 1] as usize
+}
+
+/// The 8 bytes of the cyclic text from `p + d`, big-endian.
+#[inline(always)]
+fn chunk(cyc: &[u8], n: usize, p: usize, d: usize) -> u64 {
+    let mut s = p + d;
+    if s >= n {
+        s %= n;
+    }
+    load_be(cyc, s)
+}
+
+/// State of [`sort_lms_direct`]. Groups are `(lo, hi, d)`: `sa[lo..hi]`
+/// holds rotations equal on their first `d` bytes.
+struct Direct<'a> {
+    cyc: &'a [u8],
+    n: usize,
+    budget: isize,
+    stack: Vec<(u32, u32, u32)>,
+    keys: Vec<(u64, u32)>,
+    /// Groups tied at [`DEPTH_CAP`] bytes.
+    deep: Vec<(u32, u32, u32)>,
+    /// How many suffixes they hold.
+    deep_count: usize,
+}
+
+impl Direct<'_> {
+    /// Sort the groups on the stack by bytes. `false` if the budget ran
+    /// out.
+    fn sort_groups(&mut self, sa: &mut [u32]) -> bool {
+        while let Some((lo, hi, d)) = self.stack.pop() {
+            let (lo, hi, d) = (lo as usize, hi as usize, d as usize);
+            let m = hi - lo;
+            self.budget -= m as isize;
+            if self.budget < 0 {
+                return false;
+            }
+            if m <= INSERTION_MAX && self.insertion(&mut sa[lo..hi], d) {
+                continue;
+            }
+            let (cyc, n) = (self.cyc, self.n);
+            self.fill_keys(&sa[lo..hi], |p| chunk(cyc, n, p as usize, d));
+            let dd = d + 8;
+            let deep = dd >= DEPTH_CAP;
+            let (stack, deep_list) = (&mut self.stack, &mut self.deep);
+            let deep_count = &mut self.deep_count;
+            split_runs(&self.keys, &mut sa[lo..hi], |a, b, _| {
+                let g = ((lo + a) as u32, (lo + b) as u32, dd as u32);
+                if deep {
+                    deep_list.push(g);
+                    *deep_count += b - a;
+                } else {
+                    stack.push(g);
+                }
+            });
+        }
+        true
+    }
+
+    /// Sort `sa` by the keys `key(p)` of its entries into `self.keys`.
+    #[inline(always)]
+    fn fill_keys(&mut self, sa: &[u32], key: impl Fn(u32) -> u64) {
+        self.keys.clear();
+        self.keys.extend(sa.iter().map(|&p| (key(p), p)));
+        self.keys.sort_unstable_by_key(|k| k.0);
+    }
+
+    /// Insertion sort of a small group of rotations equal on `d` bytes,
+    /// comparing up to [`DEPTH_CAP`] bytes. `false` (with `a` permuted)
+    /// if two of them are equal that far.
+    fn insertion(&mut self, a: &mut [u32], d: usize) -> bool {
+        for i in 1..a.len() {
+            let v = a[i];
+            let mut j = i;
+            while j > 0 {
+                match self.rotation_less(v as usize, a[j - 1] as usize, d) {
+                    Some(true) => {
+                        a[j] = a[j - 1];
+                        j -= 1;
+                    }
+                    Some(false) => break,
+                    None => {
+                        a[j] = v;
+                        return false;
+                    }
+                }
+            }
+            a[j] = v;
+        }
+        true
+    }
+
+    /// Whether the rotation at `x` sorts before the one at `y` (equal on
+    /// their first `d` bytes); `None` if they are equal up to
+    /// [`DEPTH_CAP`].
+    #[inline(always)]
+    fn rotation_less(&mut self, x: usize, y: usize, mut d: usize) -> Option<bool> {
+        while d < DEPTH_CAP {
+            let (a, b) = (chunk(self.cyc, self.n, x, d), chunk(self.cyc, self.n, y, d));
+            if a != b {
+                return Some(a < b);
+            }
+            self.budget -= 1;
+            d += 8;
+        }
+        None
+    }
+
+    /// Sort the deep groups by rank doubling (see [`sort_lms_direct`]).
+    /// `false` if the budget ran out.
+    fn resolve_deep(&mut self, ty: &Types, sa: &mut [u32], n1: usize) -> bool {
+        let n = self.n;
+        // `rank[p / 2]` for each LMS position `p` (two apart at least);
+        // `sa[n1..]` has room: `n - n1 >= n / 2 > (n - 1) / 2`.
+        let (head, rank) = sa.split_at_mut(n1);
+        for (i, &p) in head.iter().enumerate() {
+            rank[p as usize >> 1] = i as u32;
+        }
+        // Depth of each tied group, at the group's end.
+        let mut depth = vec![0u32; n1];
+        let mut groups = core::mem::take(&mut self.deep);
+        for &(lo, hi, d) in &groups {
+            for &p in &head[lo as usize..hi as usize] {
+                rank[p as usize >> 1] = hi - 1;
+            }
+            depth[hi as usize - 1] = d;
+        }
+        let mut next = Vec::new();
+        while !groups.is_empty() {
+            for &(lo, hi, d) in &groups {
+                let (lo, hi, d) = (lo as usize, hi as usize, d as usize);
+                self.budget -= (hi - lo) as isize;
+                if self.budget < 0 {
+                    return false;
+                }
+                let members = &mut head[lo..hi];
+                let shift = find_shift(ty, members, d, n, &mut self.budget);
+                match shift {
+                    Some(h) => {
+                        let rank = &*rank;
+                        self.fill_keys(members, |p| {
+                            let q = p as usize + h;
+                            let q = if q >= n { q - n } else { q };
+                            u64::from(rank[q >> 1])
+                        });
+                    }
+                    None => {
+                        // No common LMS shift: one more step on bytes.
+                        let cyc = self.cyc;
+                        self.fill_keys(members, |p| chunk(cyc, n, p as usize, d));
+                    }
+                }
+                for (slot, k) in members.iter_mut().zip(&self.keys) {
+                    *slot = k.1;
+                }
+                // New ranks and depths. The keys were all read first: a
+                // key in this group is its end, which only the last
+                // subgroup rewrites, after reading it.
+                let mut a = 0usize;
+                while a < self.keys.len() {
+                    let key = self.keys[a].0;
+                    let mut b = a + 1;
+                    while b < self.keys.len() && self.keys[b].0 == key {
+                        b += 1;
+                    }
+                    let (ga, gb) = (lo + a, lo + b);
+                    if gb - ga == 1 {
+                        rank[head[ga] as usize >> 1] = ga as u32;
+                    } else {
+                        let nd = match shift {
+                            Some(h) => (h + depth[key as usize] as usize).max(d).min(1 << 31),
+                            None => d + 8,
+                        };
+                        for &p in &head[ga..gb] {
+                            rank[p as usize >> 1] = gb as u32 - 1;
+                        }
+                        depth[gb - 1] = nd as u32;
+                        next.push((ga as u32, gb as u32, nd as u32));
+                    }
+                    a = b;
+                }
+            }
+            core::mem::swap(&mut groups, &mut next);
+            next.clear();
+        }
+        true
+    }
+}
+
+/// Write the positions of the sorted `keys` to `out` and call `f(a, b,
+/// key)` for each run `out[a..b]` of two or more equal keys.
+#[inline(always)]
+fn split_runs(keys: &[(u64, u32)], out: &mut [u32], mut f: impl FnMut(usize, usize, u64)) {
+    let m = keys.len();
+    let mut run = 0usize;
+    for i in 0..m {
+        out[i] = keys[i].1;
+        if i + 1 == m || keys[i + 1].0 != keys[i].0 {
+            if i > run {
+                f(run, i + 1, keys[i].0);
+            }
+            run = i + 1;
+        }
+    }
+}
+
+/// A shift `h` in `1..=d` taking every member of a group (rotations
+/// equal on `d` bytes) to an LMS position, preferring the largest; the
+/// largest few LMS positions in reach of the first member are tried.
+/// The work done is taken off `budget`.
+fn find_shift(
+    ty: &Types,
+    members: &[u32],
+    d: usize,
+    n: usize,
+    budget: &mut isize,
+) -> Option<usize> {
+    let p0 = members[0] as usize;
+    let mut x = (p0 + d).min(n - 1);
+    for _ in 0..4 {
+        let q = prev_lms(ty, x, p0 + 1, budget)?;
+        let h = q - p0;
+        *budget -= members.len() as isize;
+        if members.iter().all(|&p| {
+            let r = p as usize + h;
+            ty.lms(if r >= n { r - n } else { r })
+        }) {
+            return Some(h);
+        }
+        x = q - 1;
+    }
+    None
+}
+
+/// The largest LMS position in `lo..=x`, taking the words scanned off
+/// `budget`.
+fn prev_lms(ty: &Types, x: usize, lo: usize, budget: &mut isize) -> Option<usize> {
+    if x < lo {
+        return None;
+    }
+    let mut w = x >> 6;
+    let mut mask = ty.lms_word(w) & (u64::MAX >> (63 - (x & 63)));
+    loop {
+        if mask != 0 {
+            let q = w << 6 | (63 - mask.leading_zeros() as usize);
+            return (q >= lo).then_some(q);
+        }
+        if w << 6 <= lo {
+            return None;
+        }
+        *budget -= 1;
+        w -= 1;
+        mask = ty.lms_word(w);
+    }
 }
 
 fn bucket_starts(counts: &[u32], bkt: &mut [u32]) {
@@ -410,8 +882,15 @@ mod tests {
 
     fn check(b: &[u8]) {
         let mut sa = vec![0u32; b.len()];
-        sais(b, &mut sa, 256);
+        sais(b, &mut sa, 256, None);
         assert_eq!(sa, naive_sa(b), "suffix array of {b:?}");
+        // The direct LMS sort, on a block's least rotation.
+        let m = least_rotation(b);
+        let w = cyclic_from(b, m);
+        let n = b.len();
+        let mut sa = vec![0u32; n];
+        sais(&w[..n], &mut sa, 256, Some((&w[..], 100)));
+        assert_eq!(sa, naive_sa(&w[..n]), "suffix array of {:?}", &w[..n]);
         let p = smallest_period(b);
         match sort_rotations(b) {
             Ok(order) => {
@@ -419,6 +898,39 @@ mod tests {
                 assert_eq!(order, naive_rotations(b), "rotations of {b:?}");
             }
             Err(q) => assert_eq!(q, p, "period of {b:?}"),
+        }
+    }
+
+    /// `SAIS_PROBE=file1:file2 cargo test --release probe -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn probe() {
+        extern crate std;
+        use std::println;
+        let files = std::env::var("SAIS_PROBE").unwrap();
+        let bs: usize = std::env::var("SAIS_BS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(900_000);
+        for f in files.split(':') {
+            let data = std::fs::read(f).unwrap();
+            for blk in data.chunks(bs).take(4) {
+                let n = blk.len();
+                let m = least_rotation(blk);
+                let w = cyclic_from(blk, m);
+                let mut sa = vec![0u32; n];
+                let share: usize = std::env::var("SAIS_SHARE")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(DEEP_PCT);
+                let t0 = std::time::Instant::now();
+                sais(&w[..n], &mut sa, 256, Some((&w[..], share)));
+                let t1 = t0.elapsed();
+                let t0 = std::time::Instant::now();
+                sais(&w[..n], &mut sa, 256, None);
+                let t2 = t0.elapsed();
+                println!("{f} n={n} direct={t1:?} sais={t2:?}");
+            }
         }
     }
 
@@ -443,6 +955,63 @@ mod tests {
         ];
         for c in cases {
             check(c);
+        }
+    }
+
+    /// Direct LMS sort (with the doubling step) against plain SA-IS on
+    /// larger, repetitive blocks.
+    #[test]
+    fn direct_matches_sais() {
+        let mut s = 0x9e37_79b9u32;
+        let mut rnd = |m: u32| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 8) % m
+        };
+        let mut blocks: Vec<Vec<u8>> = Vec::new();
+        // Fibonacci string.
+        let (mut a, mut b) = (b"a".to_vec(), b"ab".to_vec());
+        while b.len() < 30_000 {
+            let c = [b.clone(), a].concat();
+            (a, b) = (b, c);
+        }
+        blocks.push(b.clone());
+        blocks.push(b[..b.len() - 1].to_vec());
+        // Near-periodic: a period with sparse mutations, and runs.
+        for period in [1usize, 2, 3, 7, 64, 100, 1000] {
+            let unit: Vec<u8> = (0..period).map(|_| rnd(4) as u8 + b'a').collect();
+            let mut v: Vec<u8> = unit.iter().cycle().take(40_000).copied().collect();
+            for _ in 0..3 {
+                let at = rnd(40_000) as usize;
+                v[at] = v[at].wrapping_add(1);
+            }
+            blocks.push(v);
+        }
+        // Random text with repeated pieces pasted in.
+        for alpha in [2u32, 4, 26, 256] {
+            let mut v: Vec<u8> = (0..30_000).map(|_| rnd(alpha) as u8).collect();
+            for _ in 0..20 {
+                let len = 1 + rnd(2000) as usize;
+                let from = rnd((v.len() - len) as u32) as usize;
+                let to = rnd((v.len() - len) as u32) as usize;
+                let piece = v[from..from + len].to_vec();
+                v[to..to + len].copy_from_slice(&piece);
+            }
+            blocks.push(v);
+        }
+        // Runs of one byte, with a few others.
+        let mut v = vec![0u8; 50_000];
+        for i in (0..v.len()).step_by(997) {
+            v[i] = 1;
+        }
+        blocks.push(v);
+        for blk in &blocks {
+            let n = blk.len();
+            let w = cyclic_from(blk, least_rotation(blk));
+            let mut want = vec![0u32; n];
+            sais(&w[..n], &mut want, 256, None);
+            let mut got = vec![0u32; n];
+            sais(&w[..n], &mut got, 256, Some((&w[..], 100)));
+            assert!(want == got, "direct sort differs, block of {n}");
         }
     }
 
