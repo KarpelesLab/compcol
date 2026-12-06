@@ -20,11 +20,53 @@ const NIL: u32 = u32::MAX;
 pub const PREV_SIZE: usize = WINDOW_SIZE;
 const PREV_MASK: usize = PREV_SIZE - 1;
 
-/// Hash function over three bytes. Same rotated-XOR shape as deflate's
-/// match finder, widened to a 16-bit table for the larger window.
+/// Multiplicative hash of three bytes, spread over the top `HASH_BITS`
+/// bits (like the deflate match finder's).
 #[inline(always)]
 fn hash3(b0: u8, b1: u8, b2: u8) -> u32 {
-    ((b0 as u32) << 11) ^ ((b1 as u32) << 6) ^ ((b2 as u32) << 1)
+    let v = (b0 as u32) | (b1 as u32) << 8 | (b2 as u32) << 16;
+    (v << 8).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)
+}
+
+/// Length of the common prefix of `a` and `b`, eight bytes at a time.
+#[inline(always)]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut len = 0usize;
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < n && a[len] == b[len] {
+        len += 1;
+    }
+    len
+}
+
+/// Offset and mask of the quick-reject window for a current best of
+/// `best_len` bytes: the four bytes ending at offset `best_len`, or the
+/// first three while nothing has been found yet.
+#[inline(always)]
+fn scan_window(best_len: usize) -> (usize, u32) {
+    if best_len >= 3 {
+        (best_len - 3, u32::MAX)
+    } else {
+        (0, 0x00FF_FFFF)
+    }
+}
+
+/// Little-endian `u32` at `s[i..i + 4]`, or 0 past the end (callers mask
+/// such reads away).
+#[inline(always)]
+fn load4(s: &[u8], i: usize) -> u32 {
+    match s.get(i..i + 4) {
+        Some(b) => u32::from_le_bytes(b.try_into().unwrap()),
+        None => 0,
+    }
 }
 
 pub struct MatchFinder {
@@ -57,6 +99,24 @@ impl MatchFinder {
         self.head[idx] = abs_pos;
     }
 
+    /// Insert every position in `window[from..to]` that has three bytes
+    /// available; `abs_base` is the absolute position of `window[0]`. The
+    /// same as calling [`insert`](Self::insert) for each in turn.
+    #[inline]
+    pub fn insert_range(&mut self, window: &[u8], from: usize, to: usize, abs_base: u64) {
+        let to = to.min(window.len().saturating_sub(2));
+        if from >= to {
+            return;
+        }
+        let mut abs = (abs_base + from as u64) as u32;
+        for w in window[from..to + 2].windows(3) {
+            let idx = (hash3(w[0], w[1], w[2]) as usize) & (HASH_SIZE - 1);
+            self.prev[(abs as usize) & PREV_MASK] = self.head[idx];
+            self.head[idx] = abs;
+            abs = abs.wrapping_add(1);
+        }
+    }
+
     /// Find the longest prior match for `window[rel..]`. Returns
     /// `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
     /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
@@ -76,79 +136,63 @@ impl MatchFinder {
         let h = hash3(window[rel], window[rel + 1], window[rel + 2]);
         let idx = (h as usize) & (HASH_SIZE - 1);
 
-        let max_dist = WINDOW_SIZE.min(abs_pos as usize);
+        // The window keeps the full history behind `rel` the finder can
+        // reach, so `rel` bounds the distance as well.
+        let max_dist = WINDOW_SIZE.min(abs_pos as usize).min(rel) as u32;
         let max_len = MAX_MATCH.min(window.len() - rel);
         if max_len < MIN_MATCH {
             return None;
         }
+        let nice = nice_match.min(max_len);
+        let cur_bytes = &window[rel..rel + max_len];
 
-        let mut best_len: usize = 0;
+        let mut best_len: usize = MIN_MATCH - 1;
         let mut best_dist: usize = 0;
-        let mut cur = self.head[idx];
+        let mut cand = self.head[idx];
+        if cand == abs_pos {
+            // The caller inserted this position already.
+            cand = self.prev[abs_pos as usize & PREV_MASK];
+        }
         let mut chain_left = if have_good { max_chain / 4 } else { max_chain };
-        let mut tail_pair: [u8; 2] = [0, 0];
+        // Quick reject: a candidate can only beat the current best if the
+        // four bytes ending at offset `best_len` match too (the first
+        // three while nothing has been found; a window too short for a
+        // fourth byte compares nothing).
+        let (mut scan_off, mut scan_mask) = scan_window(best_len);
+        if max_len < 4 {
+            scan_mask = 0;
+        }
+        let mut scan_end = load4(window, rel + scan_off) & scan_mask;
 
-        while cur != NIL && chain_left > 0 {
-            let cur_abs = cur as usize;
-            if cur_abs >= abs_pos as usize {
-                cur = self.prev[cur_abs & PREV_MASK];
-                chain_left -= 1;
-                continue;
-            }
-            let dist = abs_pos as usize - cur_abs;
-            if dist > max_dist {
+        while chain_left > 0 {
+            // NIL and not-yet-behind-us entries give a distance of 0 or one
+            // beyond `max_dist`, ending the walk like a too-far one.
+            let dist = abs_pos.wrapping_sub(cand);
+            if dist.wrapping_sub(1) >= max_dist {
                 break;
             }
-            let cur_rel = rel - dist;
-
-            if best_len >= MIN_MATCH && best_len < max_len {
-                let cand_pair: [u8; 2] =
-                    [window[cur_rel + best_len - 1], window[cur_rel + best_len]];
-                if cand_pair != tail_pair {
-                    cur = self.prev[cur_abs & PREV_MASK];
-                    chain_left -= 1;
-                    continue;
+            let next = self.prev[cand as usize & PREV_MASK];
+            let cpos = rel - dist as usize;
+            if load4(window, cpos + scan_off) & scan_mask == scan_end {
+                let len = common_prefix(&window[cpos..cpos + max_len], cur_bytes);
+                if len > best_len {
+                    best_len = len;
+                    best_dist = dist as usize;
+                    if len >= nice {
+                        break;
+                    }
+                    (scan_off, scan_mask) = scan_window(best_len);
+                    if best_len >= max_len {
+                        break;
+                    }
+                    scan_end = load4(window, rel + scan_off) & scan_mask;
                 }
             }
-
-            let mut len = 0usize;
-            while len + 8 <= max_len {
-                let a: [u8; 8] = window[cur_rel + len..cur_rel + len + 8].try_into().unwrap();
-                let b: [u8; 8] = window[rel + len..rel + len + 8].try_into().unwrap();
-                let av = u64::from_ne_bytes(a);
-                let bv = u64::from_ne_bytes(b);
-                let diff = av ^ bv;
-                if diff == 0 {
-                    len += 8;
-                } else {
-                    #[cfg(target_endian = "little")]
-                    let add = (diff.trailing_zeros() / 8) as usize;
-                    #[cfg(target_endian = "big")]
-                    let add = (diff.leading_zeros() / 8) as usize;
-                    len += add;
-                    break;
-                }
-            }
-            while len < max_len && window[cur_rel + len] == window[rel + len] {
-                len += 1;
-            }
-
-            if len >= MIN_MATCH && len > best_len {
-                best_len = len;
-                best_dist = dist;
-                if best_len >= nice_match {
-                    break;
-                }
-                if best_len < max_len {
-                    tail_pair = [window[rel + best_len - 1], window[rel + best_len]];
-                }
-            }
-
-            cur = self.prev[cur_abs & PREV_MASK];
             chain_left -= 1;
+            cand = next;
         }
 
-        if best_len >= MIN_MATCH {
+        if best_dist != 0 {
             Some((best_len as u32, best_dist as u32))
         } else {
             None

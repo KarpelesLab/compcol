@@ -15,6 +15,7 @@
 
 #![cfg_attr(docsrs, doc(cfg(feature = "deflate64")))]
 
+mod inftable;
 mod tables;
 
 pub mod decoder;

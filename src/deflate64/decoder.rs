@@ -17,10 +17,26 @@ use crate::error::Error;
 use crate::huffman::CanonicalDecoder;
 use crate::traits::{RawDecoder, RawProgress};
 
-use super::tables::{
-    CODE_LENGTH_ORDER, DIST_BASE, DIST_EXTRA, END_OF_BLOCK, FIXED_DIST_LENGTHS, FIXED_LIT_LENGTHS,
-    LENGTH_BASE, LENGTH_EXTRA, NUM_DIST_SYMBOLS, NUM_LITLEN_SYMBOLS, WINDOW_SIZE,
-};
+use super::inftable::{self, Alphabet, EXC, K_BAD, K_EOB, LIT, Table};
+use super::tables::{CODE_LENGTH_ORDER, FIXED_DIST_LENGTHS, FIXED_LIT_LENGTHS, WINDOW_SIZE};
+
+/// Root-table widths. 11 bits resolves nearly every literal/length code in
+/// one lookup; distance codes are fewer, so 8 bits does the same for them.
+const LIT_TABLE: usize = 1 << 11;
+const DIST_TABLE: usize = 1 << 8;
+
+/// The fast loop runs while at least this much output room is left: two
+/// literals and a deflate-sized match, plus the up-to-15-byte overrun of
+/// the chunked match copy. Longer matches (deflate64 allows 65538 bytes)
+/// are checked against the room left one by one.
+const FAST_OUT_MARGIN: usize = 2 + 258 + 16;
+/// The overrun of the fast loop's chunked match copy.
+const COPY_SLOP: usize = 16;
+/// ... and at least this much input: two 8-byte refills per iteration.
+const FAST_IN_MARGIN: usize = 16;
+/// Bytes past the end of the history ring, there only so that the fast
+/// loop's 16-byte chunked copies out of the window may over-read.
+const WINDOW_SLACK: usize = 16;
 
 /// Configuration for the deflate64 decoder.
 ///
@@ -37,9 +53,9 @@ pub struct DecoderConfig {
 
 struct DynamicLensWork {
     cl_dec: CanonicalDecoder<19>,
-    hlit_count: u16,
-    hdist_count: u8,
-    lengths: [u8; 320],
+    hlit_count: u16,    // HLIT + 257; number of literal/length code lengths
+    hdist_count: u8,    // HDIST + 1; number of distance code lengths
+    lengths: [u8; 320], // capacity for max HLIT(286) + max HDIST(30) + slack
     pos: u16,
     prev_len: u8,
     sub: DynLenSub,
@@ -47,37 +63,42 @@ struct DynamicLensWork {
 
 #[derive(Debug, Clone, Copy)]
 enum DynLenSub {
+    /// Waiting to decode the next code-length-code symbol.
     Symbol,
+    /// Symbol 16 read; need 2 extra bits then emit `prev_len` repeated 3..=6 times.
     RepeatPrev,
+    /// Symbol 17 read; need 3 extra bits then emit 0 repeated 3..=10 times.
     RepeatZeroShort,
+    /// Symbol 18 read; need 7 extra bits then emit 0 repeated 11..=138 times.
     RepeatZeroLong,
 }
 
-/// The literal/length and distance decoders of one Huffman block.
+/// The current block's Huffman tables, allocated once per decoder.
 struct Tables {
-    lit: CanonicalDecoder<288>,
-    dist: CanonicalDecoder<32>,
+    lit: Table<LIT_TABLE>,
+    dist: Table<DIST_TABLE>,
+    /// The tables hold the fixed code (so a run of fixed blocks builds it once).
+    fixed: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 enum HuffmanPhase {
+    /// About to decode the next literal/length symbol.
     NextSymbol,
-    LengthExtra {
-        base_length: u32,
-        extra_bits: u8,
-    },
-    DistanceSymbol {
-        length: u32,
-    },
+    /// Read a length code; need its extra bits.
+    LengthExtra { base_length: u32, extra_bits: u8 },
+    /// Have a length; need to decode the distance symbol.
+    DistanceSymbol { length: u32 },
+    /// Read a distance code; need its extra bits.
     DistanceExtra {
         length: u32,
         base_dist: u32,
         extra_bits: u8,
     },
-    EmittingMatch {
-        distance: u32,
-        remaining: u32,
-    },
+    /// Copying a match into the output.
+    EmittingMatch { distance: u32, remaining: u32 },
+    /// A literal decoded with no output room for it.
+    PendingLiteral(u8),
 }
 
 enum DecState {
@@ -88,6 +109,8 @@ enum DecState {
         remaining: u32,
     },
     DynamicHeader,
+    /// Reading the HCLEN+4 code-length-code lengths (3 bits each), permuted
+    /// by `CODE_LENGTH_ORDER`.
     DynamicHCLENLengths {
         hlit: u8,
         hdist: u8,
@@ -96,33 +119,40 @@ enum DecState {
         cl_lens: [u8; 19],
     },
     DynamicCodeLengthsData(Box<DynamicLensWork>),
-    /// Inside a Huffman block; `fixed` selects which of the decoder's two
-    /// table sets it reads.
-    HuffmanBlock {
-        fixed: bool,
-        phase: HuffmanPhase,
-    },
+    HuffmanBlock(HuffmanPhase),
     Done,
+}
+
+/// How the fast loop stopped.
+enum FastExit {
+    /// Too little input or output room left; carry on symbol by symbol.
+    Margin,
+    /// The block's end-of-block code was decoded.
+    EndOfBlock,
+    /// A valid match too long for the output room left; copy it exactly.
+    Match { distance: u32, length: u32 },
 }
 
 pub struct Decoder {
     bit_reader: BitReader,
-    window: Box<[u8; WINDOW_SIZE]>,
+    /// Circular history buffer of `win_cap` (64 KiB) bytes, plus
+    /// [`WINDOW_SLACK`]. It holds the output of earlier calls: within a
+    /// call, matches read the bytes written so far straight from the
+    /// caller's output, and the window is brought up to date as the call
+    /// returns.
+    window: Box<[u8]>,
+    /// Ring capacity = the sliding-window size = the maximum legal match
+    /// distance (always `WINDOW_SIZE`).
+    win_cap: usize,
     window_pos: usize,
-    window_size: usize,
+    window_size: usize, // 0..=win_cap; how many valid bytes lie behind window_pos
+    tables: Box<Tables>,
     state: DecState,
     last_block: bool,
     poisoned: bool,
     /// The configured preset dictionary (its last 64 KiB), kept so that
     /// `reset` can seed the window with it again.
     dictionary: Box<[u8]>,
-    /// The fixed-Huffman tables, built on the first fixed block and kept
-    /// for the decoder's lifetime (they never change): a run of empty fixed
-    /// blocks costs 10 bits each and must not cost a table build each.
-    fixed_tables: Option<Box<Tables>>,
-    /// The current dynamic block's tables; the allocation is reused from
-    /// block to block.
-    dynamic_tables: Option<Box<Tables>>,
     /// How many times the fixed-Huffman tables were built (test hook).
     #[cfg(test)]
     fixed_builds: u32,
@@ -154,17 +184,29 @@ impl Decoder {
     }
 
     pub fn new() -> Self {
+        Self::with_window_capacity(WINDOW_SIZE)
+    }
+
+    /// Build a decoder whose sliding window holds `cap` bytes (clamped to
+    /// `1..=WINDOW_SIZE`). `cap` is both the history size and the maximum
+    /// legal back-reference distance.
+    fn with_window_capacity(cap: usize) -> Self {
+        let cap = cap.clamp(1, WINDOW_SIZE);
         Self {
             bit_reader: BitReader::new(),
-            window: Box::new([0u8; WINDOW_SIZE]),
+            window: alloc::vec![0u8; cap + WINDOW_SLACK].into_boxed_slice(),
+            win_cap: cap,
             window_pos: 0,
             window_size: 0,
+            tables: Box::new(Tables {
+                lit: Table::new(),
+                dist: Table::new(),
+                fixed: false,
+            }),
             state: DecState::BlockHeader,
             last_block: false,
             poisoned: false,
             dictionary: Box::default(),
-            fixed_tables: None,
-            dynamic_tables: None,
             #[cfg(test)]
             fixed_builds: 0,
         }
@@ -173,7 +215,7 @@ impl Decoder {
     /// Build a decoder with the given [`DecoderConfig`].
     pub fn with_config(config: DecoderConfig) -> Self {
         let mut d = Self::new();
-        let start = config.dictionary.len().saturating_sub(WINDOW_SIZE);
+        let start = config.dictionary.len().saturating_sub(d.win_cap);
         let dictionary: Box<[u8]> = config.dictionary[start..].into();
         d.load_dictionary(&dictionary);
         d.dictionary = dictionary;
@@ -183,18 +225,9 @@ impl Decoder {
     /// Seed the sliding window with `dict`. If `dict` is longer than
     /// 64 KiB only its trailing 64 KiB is kept.
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) {
-        let take = dict.len().min(WINDOW_SIZE);
-        let start = dict.len() - take;
-        let bytes = &dict[start..];
         self.window_pos = 0;
         self.window_size = 0;
-        for &b in bytes {
-            self.window[self.window_pos] = b;
-            self.window_pos = (self.window_pos + 1) % WINDOW_SIZE;
-            if self.window_size < WINDOW_SIZE {
-                self.window_size += 1;
-            }
-        }
+        self.push_history(dict);
     }
 
     /// Reset the bit reader and block-decode state but keep the 64 KiB
@@ -207,6 +240,9 @@ impl Decoder {
         self.poisoned = false;
     }
 
+    /// Pull bytes from `input[*consumed..]` into the bit reader, stopping
+    /// at either the end of input or once the reader can't hold another
+    /// byte without risking overflow.
     fn refill(&mut self, input: &[u8], consumed: &mut usize) {
         while *consumed < input.len() && self.bit_reader.bits_available() <= 56 {
             self.bit_reader.feed(input[*consumed]);
@@ -214,17 +250,63 @@ impl Decoder {
         }
     }
 
-    fn emit_byte(&mut self, byte: u8, output: &mut [u8], written: &mut usize) {
-        debug_assert!(*written < output.len());
-        output[*written] = byte;
-        *written += 1;
-        self.window[self.window_pos] = byte;
-        self.window_pos = (self.window_pos + 1) % WINDOW_SIZE;
-        if self.window_size < WINDOW_SIZE {
-            self.window_size += 1;
+    /// Append `data` to the history ring, keeping its last `win_cap` bytes.
+    fn push_history(&mut self, data: &[u8]) {
+        let cap = self.win_cap;
+        let data = &data[data.len().saturating_sub(cap)..];
+        let n = data.len();
+        if n == 0 {
+            return;
         }
+        let first = n.min(cap - self.window_pos);
+        self.window[self.window_pos..self.window_pos + first].copy_from_slice(&data[..first]);
+        self.window[..n - first].copy_from_slice(&data[first..]);
+        self.window_pos += n;
+        if self.window_pos >= cap {
+            self.window_pos -= cap;
+        }
+        self.window_size = (self.window_size + n).min(cap);
     }
 
+    /// Copy up to `len` bytes of the match at `distance` into
+    /// `output[*written..]` (as many as fit); returns how many. `distance`
+    /// must be within the history: the window plus `output[..*written]`.
+    fn copy_match(
+        &self,
+        output: &mut [u8],
+        written: &mut usize,
+        distance: usize,
+        len: usize,
+    ) -> usize {
+        let n = len.min(output.len() - *written);
+        let mut done = 0;
+        if distance > *written {
+            // The start of the match lies in the window, `back` bytes
+            // before its end.
+            let back = distance - *written;
+            let take = back.min(n);
+            let mut src = if self.window_pos >= back {
+                self.window_pos - back
+            } else {
+                self.window_pos + self.win_cap - back
+            };
+            while done < take {
+                let span = (take - done).min(self.win_cap - src);
+                output[*written + done..*written + done + span]
+                    .copy_from_slice(&self.window[src..src + span]);
+                done += span;
+                src += span;
+                if src == self.win_cap {
+                    src = 0;
+                }
+            }
+        }
+        copy_overlapping(output, *written + done, distance, n - done);
+        *written += n;
+        n
+    }
+
+    /// Mark the decoder as poisoned and return the given error.
     fn poison(&mut self, e: Error) -> Error {
         self.poisoned = true;
         e
@@ -248,15 +330,14 @@ impl Decoder {
     /// bits that all belong to the pending field, which was short of them,
     /// so those are used up before anything else.
     fn unfeed(&mut self, consumed: &mut usize) {
-        let blocked_on_output = matches!(
-            self.state,
-            DecState::Done
-                | DecState::Stored { .. }
-                | DecState::HuffmanBlock {
-                    phase: HuffmanPhase::EmittingMatch { .. },
-                    ..
-                }
-        );
+        let blocked_on_output = match &self.state {
+            DecState::Done | DecState::Stored { .. } => true,
+            DecState::HuffmanBlock(phase) => matches!(
+                phase,
+                HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
+            ),
+            _ => false,
+        };
         // Only bytes fed in this call can be handed back. Should the reader
         // ever hold more than that, they stay where they are: `consumed`
         // is then not exact, but no input is lost.
@@ -264,6 +345,120 @@ impl Decoder {
         if blocked_on_output && held <= *consumed {
             let n = self.bit_reader.unfeed_whole_bytes() as usize;
             *consumed -= n;
+        }
+    }
+}
+
+/// Copy `n` bytes to `out[dst..]` from `distance` bytes back, byte by byte
+/// in effect (the source may overlap the destination). Exact: writes
+/// nothing past `dst + n`.
+fn copy_overlapping(out: &mut [u8], dst: usize, distance: usize, n: usize) {
+    if n == 0 {
+        return;
+    }
+    let src = dst - distance;
+    if distance >= n {
+        out.copy_within(src..src + n, dst);
+    } else if distance == 1 {
+        let b = out[src];
+        out[dst..dst + n].fill(b);
+    } else {
+        // `[src, dst + done)` repeats with period `distance`, so its start
+        // can be copied forward a growing span at a time.
+        let mut done = 0;
+        while done < n {
+            let span = (distance + done).min(n - done);
+            out.copy_within(src..src + span, dst + done);
+            done += span;
+        }
+    }
+}
+
+/// The fast loop's match copy: like [`copy_overlapping`] but it copies in
+/// whole chunks, so it may write up to 32 bytes from `dst` for a short
+/// match and up to 15 bytes past `dst + n` for a long one; the caller
+/// guarantees that room.
+#[inline(always)]
+fn copy_match_fast(out: &mut [u8], dst: usize, distance: usize, n: usize) {
+    if n > 258 {
+        // A deflate64 long match: whole-span copies (memmove, fill or a
+        // doubling copy) beat the chunk loop on runs this long.
+        copy_overlapping(out, dst, distance, n);
+        return;
+    }
+    let mut s = dst - distance;
+    let mut d = dst;
+    let end = dst + n;
+    if distance >= 16 {
+        // Most matches are short: 16 bytes, then another 16, unrolled so
+        // their lengths do not cost a loop exit; then a loop.
+        let chunk: [u8; 16] = out[s..s + 16].try_into().unwrap();
+        out[d..d + 16].copy_from_slice(&chunk);
+        if n > 16 {
+            let chunk: [u8; 16] = out[s + 16..s + 32].try_into().unwrap();
+            out[d + 16..d + 32].copy_from_slice(&chunk);
+        }
+        if n > 32 {
+            s += 32;
+            d += 32;
+            loop {
+                let chunk: [u8; 16] = out[s..s + 16].try_into().unwrap();
+                out[d..d + 16].copy_from_slice(&chunk);
+                s += 16;
+                d += 16;
+                if d >= end {
+                    break;
+                }
+            }
+        }
+    } else if distance >= 8 {
+        let chunk: [u8; 8] = out[s..s + 8].try_into().unwrap();
+        out[d..d + 8].copy_from_slice(&chunk);
+        if n > 8 {
+            let chunk: [u8; 8] = out[s + 8..s + 16].try_into().unwrap();
+            out[d + 8..d + 16].copy_from_slice(&chunk);
+        }
+        if n > 16 {
+            s += 16;
+            d += 16;
+            loop {
+                let chunk: [u8; 8] = out[s..s + 8].try_into().unwrap();
+                out[d..d + 8].copy_from_slice(&chunk);
+                s += 8;
+                d += 8;
+                if d >= end {
+                    break;
+                }
+            }
+        }
+    } else if distance == 1 {
+        let chunk = [out[s]; 16];
+        loop {
+            out[d..d + 16].copy_from_slice(&chunk);
+            d += 16;
+            if d >= end {
+                break;
+            }
+        }
+    } else {
+        // Short period: lay down the first 8 bytes one at a time, then copy
+        // 8 at a time from a multiple of the period that is at least 8 back.
+        for i in 0..8 {
+            out[d + i] = out[s + i];
+        }
+        if n > 8 {
+            let period = distance * 8usize.div_ceil(distance);
+            d += 8;
+            s = d - period;
+            loop {
+                let chunk: [u8; 8] = out[s..s + 8].try_into().unwrap();
+                out[d..d + 8].copy_from_slice(&chunk);
+                s += 8;
+                d += 8;
+                if d >= end {
+                    break;
+                }
+            }
         }
     }
 }
@@ -283,8 +478,7 @@ impl RawDecoder for Decoder {
         let mut written = 0usize;
 
         loop {
-            // Past the final block nothing more is read: what follows the
-            // stream is not this decoder's.
+            // Reached Done? Caller should now call finish(); return whatever progress we made.
             if matches!(self.state, DecState::Done) {
                 break;
             }
@@ -295,17 +489,21 @@ impl RawDecoder for Decoder {
 
             let made_progress = self.step(input, &mut consumed, output, &mut written)?;
 
+            // If nothing changed, we're blocked on more input, more output, or both.
             if !made_progress && consumed == initial_consumed && written == initial_written {
                 break;
             }
         }
         self.unfeed(&mut consumed);
+        self.push_history(&output[..written]);
 
         Ok(RawProgress {
-            // See the matching note in `deflate`: reporting `false` after the
-            // BFINAL block leaves a trailing-garbage stream stuck returning
-            // `OutputFull` with no progress, spinning any loop that waits for
-            // `Status::StreamEnd`.
+            // Report completion so the bridge maps this to `Status::StreamEnd`.
+            // Reporting `false` here once the BFINAL block has been consumed
+            // leaves a stream with trailing bytes returning `OutputFull` with
+            // nothing consumed and nothing written, and a caller that loops
+            // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
+            // forever on unchanged state.
             done: matches!(self.state, DecState::Done),
             consumed,
             written,
@@ -321,16 +519,14 @@ impl RawDecoder for Decoder {
         // hand that out first. Only a stream that stops short with nothing
         // left to give is truncated.
         let p = self.raw_decode(&[], output)?;
-        // A match or a literal (kept as an `EmittingMatch` too) waiting for
-        // room is output still owed, not a truncated stream, even if this
-        // call had no room to take any of it: the caller comes back with
-        // a buffer.
+        // A match or a literal waiting for room is output still owed, not a
+        // truncated stream, even if this call had no room to take any of it:
+        // the caller comes back with a buffer.
         let owes_output = matches!(
             self.state,
-            DecState::HuffmanBlock {
-                phase: HuffmanPhase::EmittingMatch { .. },
-                ..
-            }
+            DecState::HuffmanBlock(
+                HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
+            )
         );
         if matches!(self.state, DecState::Done) || p.written > 0 || owes_output {
             return Ok(RawProgress {
@@ -356,6 +552,193 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
+    /// Decode literal/length/distance codes straight from `input` while at
+    /// least [`FAST_IN_MARGIN`] input bytes and [`FAST_OUT_MARGIN`] output
+    /// bytes remain, with no per-field bookkeeping: the bit buffer is
+    /// refilled 8 bytes at a time and every field of a match is decoded in
+    /// one go. Decodes exactly what the symbol-by-symbol path would.
+    #[inline(never)]
+    fn fast_huffman(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<FastExit, Error> {
+        let (mut acc, mut nbits) = self.bit_reader.parts();
+        let mut ip = *consumed;
+        let mut op = *written;
+        let lit = &self.tables.lit;
+        let dist_t = &self.tables.dist;
+        let history = self.window_size;
+        let win_cap = self.win_cap;
+        let mut exit = FastExit::Margin;
+        let mut err = None;
+
+        // Refill to at least 56 bits. Bytes are taken whole; the bits of the
+        // next byte that also land in `acc` above `nbits` are the same ones
+        // the following refill ORs in, so they do no harm, and are cleared
+        // by `set_parts` on the way out.
+        macro_rules! refill {
+            () => {
+                if nbits < 56 {
+                    let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
+                    acc |= w << nbits;
+                    ip += ((63 - nbits) >> 3) as usize;
+                    nbits |= 56;
+                }
+            };
+        }
+        macro_rules! consume {
+            ($n:expr) => {{
+                let n = $n;
+                acc >>= n;
+                nbits -= n;
+            }};
+        }
+
+        // `e` is always the entry for the bits at the bottom of `acc`,
+        // looked up as soon as the previous field is dropped so the table
+        // load overlaps the work in between (a match copy, say). It is
+        // only acted on once the loop has checked its margins, and dropped
+        // unused when the loop ends, so the slow path decodes it again.
+        if input.len() - ip < FAST_IN_MARGIN || output.len() - op < FAST_OUT_MARGIN {
+            return Ok(exit);
+        }
+        refill!();
+        let mut e = lit.lookup(acc);
+        let in_end = input.len() - FAST_IN_MARGIN;
+        let out_end = output.len() - FAST_OUT_MARGIN;
+        while ip <= in_end && op <= out_end {
+            refill!();
+            let mut saved = acc;
+            // Up to two literals per refill (15 bits each at most); the
+            // lookup after them sees at least 26 bits, enough for any code.
+            if e & LIT != 0 {
+                consume!(inftable::total_len(e));
+                let byte = inftable::value(e) as u8;
+                saved = acc;
+                e = lit.lookup(acc);
+                output[op] = byte;
+                op += 1;
+                if e & LIT != 0 {
+                    consume!(inftable::total_len(e));
+                    let byte = inftable::value(e) as u8;
+                    e = lit.lookup(acc);
+                    output[op] = byte;
+                    op += 1;
+                    continue;
+                }
+            }
+            if e & EXC != 0 {
+                // At least 41 bits are left, more than any code, so an
+                // unmatched code is an error now, as on the slow path.
+                let k = inftable::kind(e);
+                if k == K_EOB {
+                    consume!(inftable::total_len(e));
+                    exit = FastExit::EndOfBlock;
+                } else if k == K_BAD {
+                    err = Some(Error::Corrupt);
+                } else {
+                    err = Some(Error::InvalidHuffmanTree);
+                }
+                break;
+            }
+            // Length: code plus up to 16 extra bits (31 at most) from at
+            // least 41, so refill before looking up the distance code.
+            consume!(inftable::total_len(e));
+            let length = (inftable::value(e) + inftable::extra_value(e, saved)) as usize;
+            refill!();
+            let de = dist_t.lookup(acc);
+            if de & EXC != 0 {
+                err = Some(if inftable::kind(de) == K_BAD {
+                    Error::Corrupt
+                } else {
+                    Error::InvalidHuffmanTree
+                });
+                break;
+            }
+            // Distance: code plus up to 14 extra bits (29 at most), leaving
+            // at least 27 for the next lookup.
+            saved = acc;
+            consume!(inftable::total_len(de));
+            let distance = (inftable::value(de) + inftable::extra_value(de, saved)) as usize;
+            e = lit.lookup(acc);
+            if distance > history + op || distance > win_cap {
+                err = Some(Error::InvalidDistance);
+                break;
+            }
+            if length > output.len() - op - COPY_SLOP {
+                // Only a deflate64 long match (code 285) can get here.
+                exit = FastExit::Match {
+                    distance: distance as u32,
+                    length: length as u32,
+                };
+                break;
+            }
+            if distance <= op {
+                copy_match_fast(output, op, distance, length);
+                op += length;
+            } else {
+                op = self.copy_from_window(output, op, distance, length);
+            }
+        }
+        if let Some(e) = err {
+            return Err(self.poison(e));
+        }
+        self.bit_reader.set_parts(acc, nbits);
+        *consumed = ip;
+        *written = op;
+        if let FastExit::EndOfBlock = exit {
+            self.transition_after_block();
+        }
+        Ok(exit)
+    }
+
+    /// The fast loop's copy of a match that starts in the window (the
+    /// output of earlier calls), out of line to keep the loop tight.
+    /// Returns the new output position.
+    #[inline(never)]
+    fn copy_from_window(
+        &self,
+        output: &mut [u8],
+        op: usize,
+        distance: usize,
+        length: usize,
+    ) -> usize {
+        let win_cap = self.win_cap;
+        // The match starts `back` bytes before the end of the window.
+        let back = distance - op;
+        let src = if back <= self.window_pos {
+            self.window_pos - back
+        } else {
+            self.window_pos + win_cap - back
+        };
+        if length <= back && src + length <= win_cap {
+            // Wholly inside the window and not wrapping: chunked,
+            // over-reading into the window's slack.
+            let mut s = src;
+            let mut d = op;
+            let end = op + length;
+            loop {
+                let chunk: [u8; 16] = self.window[s..s + 16].try_into().unwrap();
+                output[d..d + 16].copy_from_slice(&chunk);
+                s += 16;
+                d += 16;
+                if d >= end {
+                    break;
+                }
+            }
+            end
+        } else {
+            let mut w = op;
+            self.copy_match(output, &mut w, distance, length);
+            w
+        }
+    }
+
+    /// Advance the state machine by one substep. Returns `Ok(true)` if forward
+    /// progress was made (state advanced), `Ok(false)` if blocked.
     fn step(
         &mut self,
         input: &[u8],
@@ -364,11 +747,13 @@ impl Decoder {
         written: &mut usize,
     ) -> Result<bool, Error> {
         match core::mem::replace(&mut self.state, DecState::Done) {
+            // ── Done is the absorbing state ──────────────────────────────
             DecState::Done => {
                 self.state = DecState::Done;
                 Ok(false)
             }
 
+            // ── 3-bit block header (BFINAL + BTYPE) ─────────────────────
             DecState::BlockHeader => {
                 if self.bit_reader.bits_available() < 3 {
                     self.state = DecState::BlockHeader;
@@ -382,21 +767,19 @@ impl Decoder {
                 match btype {
                     0 => self.state = DecState::StoredAlign,
                     1 => {
-                        if self.fixed_tables.is_none() {
+                        // Fixed-Huffman block: the static tables, built once
+                        // for a run of fixed blocks.
+                        if !self.tables.fixed {
                             #[cfg(test)]
                             {
                                 self.fixed_builds += 1;
                             }
-                            let lit = CanonicalDecoder::<288>::from_lengths(&FIXED_LIT_LENGTHS)
-                                .map_err(|e| self.poison(e))?;
-                            let dist = CanonicalDecoder::<32>::from_lengths(&FIXED_DIST_LENGTHS)
-                                .map_err(|e| self.poison(e))?;
-                            self.fixed_tables = Some(Box::new(Tables { lit, dist }));
+                            let t = &mut *self.tables;
+                            t.lit.build(&FIXED_LIT_LENGTHS, Alphabet::LitLen)?;
+                            t.dist.build(&FIXED_DIST_LENGTHS, Alphabet::Dist)?;
+                            t.fixed = true;
                         }
-                        self.state = DecState::HuffmanBlock {
-                            fixed: true,
-                            phase: HuffmanPhase::NextSymbol,
-                        };
+                        self.state = DecState::HuffmanBlock(HuffmanPhase::NextSymbol);
                     }
                     2 => self.state = DecState::DynamicHeader,
                     _ => return Err(self.poison(Error::InvalidBlockType)),
@@ -429,33 +812,37 @@ impl Decoder {
             }
 
             DecState::Stored { mut remaining } => {
+                // First drain any buffered bytes still in the bit reader.
                 let mut progress = false;
                 while remaining > 0
                     && self.bit_reader.bits_available() >= 8
                     && *written < output.len()
                 {
-                    let b = self.bit_reader.peek(8) as u8;
+                    output[*written] = self.bit_reader.peek(8) as u8;
+                    *written += 1;
                     self.bit_reader.drop_bits(8);
-                    self.emit_byte(b, output, written);
                     remaining -= 1;
                     progress = true;
                 }
-                while remaining > 0 && *consumed < input.len() && *written < output.len() {
-                    let b = input[*consumed];
-                    *consumed += 1;
-                    self.emit_byte(b, output, written);
-                    remaining -= 1;
+                // Then copy raw input bytes directly.
+                let n = (remaining as usize)
+                    .min(input.len() - *consumed)
+                    .min(output.len() - *written);
+                if n > 0 {
+                    output[*written..*written + n]
+                        .copy_from_slice(&input[*consumed..*consumed + n]);
+                    *written += n;
+                    *consumed += n;
+                    remaining -= n as u32;
                     progress = true;
                 }
                 if remaining == 0 {
-                    // Leaving the block is progress even when it was empty
-                    // and no byte moved: the caller's loop must go on to the
-                    // next block header with the bits already held, not
-                    // stop and leave them for the next call.
+                    // Ending the block is progress too, even an empty one.
                     self.transition_after_block();
-                    return Ok(true);
+                    progress = true;
+                } else {
+                    self.state = DecState::Stored { remaining };
                 }
-                self.state = DecState::Stored { remaining };
                 Ok(progress)
             }
 
@@ -540,24 +927,30 @@ impl Decoder {
                         break;
                     }
                     match work.sub {
-                        DynLenSub::Symbol => match work.cl_dec.decode(&mut self.bit_reader) {
-                            Ok(Some(sym)) => {
-                                progress = true;
-                                match sym {
-                                    0..=15 => {
-                                        work.lengths[work.pos as usize] = sym as u8;
-                                        work.prev_len = sym as u8;
-                                        work.pos += 1;
+                        DynLenSub::Symbol => {
+                            match work.cl_dec.decode(&mut self.bit_reader) {
+                                Ok(Some(sym)) => {
+                                    progress = true;
+                                    match sym {
+                                        0..=15 => {
+                                            work.lengths[work.pos as usize] = sym as u8;
+                                            work.prev_len = sym as u8;
+                                            work.pos += 1;
+                                        }
+                                        16 => work.sub = DynLenSub::RepeatPrev,
+                                        17 => work.sub = DynLenSub::RepeatZeroShort,
+                                        18 => work.sub = DynLenSub::RepeatZeroLong,
+                                        _ => {
+                                            return Err(self.poison(Error::Corrupt));
+                                        }
                                     }
-                                    16 => work.sub = DynLenSub::RepeatPrev,
-                                    17 => work.sub = DynLenSub::RepeatZeroShort,
-                                    18 => work.sub = DynLenSub::RepeatZeroLong,
-                                    _ => return Err(self.poison(Error::Corrupt)),
+                                }
+                                Ok(None) => break, // need more bits
+                                Err(e) => {
+                                    return Err(self.poison(e));
                                 }
                             }
-                            Ok(None) => break,
-                            Err(e) => return Err(self.poison(e)),
-                        },
+                        }
                         DynLenSub::RepeatPrev => {
                             if self.bit_reader.bits_available() < 2 {
                                 break;
@@ -568,10 +961,9 @@ impl Decoder {
                                 return Err(self.poison(Error::Corrupt));
                             }
                             let v = work.prev_len;
-                            for _ in 0..n {
-                                work.lengths[work.pos as usize] = v;
-                                work.pos += 1;
-                            }
+                            let p = work.pos as usize;
+                            work.lengths[p..p + n].fill(v);
+                            work.pos += n as u16;
                             work.sub = DynLenSub::Symbol;
                             progress = true;
                         }
@@ -584,10 +976,9 @@ impl Decoder {
                             if work.pos as usize + n > total {
                                 return Err(self.poison(Error::Corrupt));
                             }
-                            for _ in 0..n {
-                                work.lengths[work.pos as usize] = 0;
-                                work.pos += 1;
-                            }
+                            let p = work.pos as usize;
+                            work.lengths[p..p + n].fill(0);
+                            work.pos += n as u16;
                             work.prev_len = 0;
                             work.sub = DynLenSub::Symbol;
                             progress = true;
@@ -601,10 +992,9 @@ impl Decoder {
                             if work.pos as usize + n > total {
                                 return Err(self.poison(Error::Corrupt));
                             }
-                            for _ in 0..n {
-                                work.lengths[work.pos as usize] = 0;
-                                work.pos += 1;
-                            }
+                            let p = work.pos as usize;
+                            work.lengths[p..p + n].fill(0);
+                            work.pos += n as u16;
                             work.prev_len = 0;
                             work.sub = DynLenSub::Symbol;
                             progress = true;
@@ -617,269 +1007,174 @@ impl Decoder {
                     return Ok(progress);
                 }
 
-                let mut lit_lens = [0u8; 288];
-                lit_lens[..work.hlit_count as usize]
-                    .copy_from_slice(&work.lengths[..work.hlit_count as usize]);
-
-                let mut dist_lens = [0u8; 32];
-                let dist_src_start = work.hlit_count as usize;
-                let dist_src_end = dist_src_start + work.hdist_count as usize;
-                dist_lens[..work.hdist_count as usize]
-                    .copy_from_slice(&work.lengths[dist_src_start..dist_src_end]);
-
-                let lit =
-                    CanonicalDecoder::<288>::from_lengths(&lit_lens).map_err(|e| self.poison(e))?;
-                let dist =
-                    CanonicalDecoder::<32>::from_lengths(&dist_lens).map_err(|e| self.poison(e))?;
-                match &mut self.dynamic_tables {
-                    Some(t) => {
-                        t.lit = lit;
-                        t.dist = dist;
-                    }
-                    None => self.dynamic_tables = Some(Box::new(Tables { lit, dist })),
-                }
-                self.state = DecState::HuffmanBlock {
-                    fixed: false,
-                    phase: HuffmanPhase::NextSymbol,
-                };
+                // Both length arrays are filled; build the two block tables.
+                let hlit = work.hlit_count as usize;
+                let hdist = work.hdist_count as usize;
+                let t = &mut *self.tables;
+                t.fixed = false;
+                let r = t
+                    .lit
+                    .build(&work.lengths[..hlit], Alphabet::LitLen)
+                    .and_then(|()| {
+                        t.dist
+                            .build(&work.lengths[hlit..hlit + hdist], Alphabet::Dist)
+                    });
+                r.map_err(|e| self.poison(e))?;
+                self.state = DecState::HuffmanBlock(HuffmanPhase::NextSymbol);
                 Ok(true)
             }
 
-            DecState::HuffmanBlock { fixed, phase } => {
-                // Lend the block's tables out of `self` for the duration of
-                // the call, so the block loop can borrow the rest freely.
-                let slot = if fixed {
-                    &mut self.fixed_tables
-                } else {
-                    &mut self.dynamic_tables
-                };
-                let Some(tables) = slot.take() else {
-                    return Err(self.poison(Error::Corrupt));
-                };
-                let r = self.huffman_block(&tables, fixed, phase, output, written);
-                if fixed {
-                    self.fixed_tables = Some(tables);
-                } else {
-                    self.dynamic_tables = Some(tables);
-                }
-                r
-            }
-        }
-    }
-
-    /// Decode symbols of the current Huffman block until it ends or the
-    /// input or output runs out, then store the state to resume from.
-    fn huffman_block(
-        &mut self,
-        tables: &Tables,
-        fixed: bool,
-        mut phase: HuffmanPhase,
-        output: &mut [u8],
-        written: &mut usize,
-    ) -> Result<bool, Error> {
-        let mut progress = false;
-        loop {
-            match phase {
-                HuffmanPhase::NextSymbol => match tables.lit.decode(&mut self.bit_reader) {
-                    Ok(Some(sym)) => {
-                        progress = true;
-                        if sym < END_OF_BLOCK {
-                            if *written >= output.len() {
-                                // Stash literal in the "pending literal"
-                                // sentinel slot — same trick deflate uses.
-                                phase = HuffmanPhase::EmittingMatch {
-                                    distance: u32::MAX,
-                                    remaining: sym as u32,
-                                };
-                                self.state = DecState::HuffmanBlock { fixed, phase };
-                                return Ok(progress);
+            DecState::HuffmanBlock(mut phase) => {
+                let mut progress = false;
+                loop {
+                    match phase {
+                        HuffmanPhase::NextSymbol => {
+                            if input.len() - *consumed >= FAST_IN_MARGIN
+                                && output.len() - *written >= FAST_OUT_MARGIN
+                            {
+                                let before = (*consumed, *written, self.bit_reader.parts());
+                                let exit = self.fast_huffman(input, consumed, output, written)?;
+                                if before != (*consumed, *written, self.bit_reader.parts()) {
+                                    progress = true;
+                                }
+                                match exit {
+                                    FastExit::EndOfBlock => return Ok(true),
+                                    FastExit::Match { distance, length } => {
+                                        phase = HuffmanPhase::EmittingMatch {
+                                            distance,
+                                            remaining: length,
+                                        };
+                                        continue;
+                                    }
+                                    FastExit::Margin => {}
+                                }
                             }
-                            self.emit_byte(sym as u8, output, written);
-                        } else if sym == END_OF_BLOCK {
-                            self.transition_after_block();
-                            return Ok(true);
-                        } else if (sym as usize) < NUM_LITLEN_SYMBOLS {
-                            let idx = (sym - 257) as usize;
-                            let base_length = LENGTH_BASE[idx];
-                            let extra_bits = LENGTH_EXTRA[idx];
-                            phase = HuffmanPhase::LengthExtra {
-                                base_length,
-                                extra_bits,
+                            let (bits, avail) = self.bit_reader.parts();
+                            let e = match self.tables.lit.decode_short(bits, avail) {
+                                Ok(Some(e)) => e,
+                                Ok(None) => break,
+                                Err(e) => return Err(self.poison(e)),
                             };
-                        } else {
-                            return Err(self.poison(Error::Corrupt));
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => return Err(self.poison(e)),
-                },
-                HuffmanPhase::LengthExtra {
-                    base_length,
-                    extra_bits,
-                } => {
-                    if self.bit_reader.bits_available() < extra_bits as u32 {
-                        break;
-                    }
-                    let extra = if extra_bits == 0 {
-                        0u32
-                    } else {
-                        self.bit_reader.peek(extra_bits as u32) as u32
-                    };
-                    self.bit_reader.drop_bits(extra_bits as u32);
-                    let length = base_length + extra;
-                    phase = HuffmanPhase::DistanceSymbol { length };
-                    progress = true;
-                }
-                HuffmanPhase::DistanceSymbol { length } => {
-                    match tables.dist.decode(&mut self.bit_reader) {
-                        Ok(Some(sym)) => {
+                            self.bit_reader.drop_bits(inftable::code_len(e));
                             progress = true;
-                            if (sym as usize) >= NUM_DIST_SYMBOLS {
+                            if e & LIT != 0 {
+                                let byte = inftable::value(e) as u8;
+                                if *written >= output.len() {
+                                    // No room: hold the literal until the
+                                    // next call.
+                                    phase = HuffmanPhase::PendingLiteral(byte);
+                                    break;
+                                }
+                                output[*written] = byte;
+                                *written += 1;
+                            } else if e & EXC == 0 {
+                                phase = HuffmanPhase::LengthExtra {
+                                    base_length: inftable::value(e),
+                                    extra_bits: inftable::extra_bits(e) as u8,
+                                };
+                            } else if inftable::kind(e) == K_EOB {
+                                self.transition_after_block();
+                                return Ok(true);
+                            } else {
                                 return Err(self.poison(Error::Corrupt));
                             }
-                            let idx = sym as usize;
-                            let base_dist = DIST_BASE[idx];
-                            let extra_bits = DIST_EXTRA[idx];
+                        }
+                        HuffmanPhase::LengthExtra {
+                            base_length,
+                            extra_bits,
+                        } => {
+                            if self.bit_reader.bits_available() < extra_bits as u32 {
+                                break;
+                            }
+                            let extra = self.bit_reader.peek(extra_bits as u32) as u32;
+                            self.bit_reader.drop_bits(extra_bits as u32);
+                            let length = base_length + extra;
+                            phase = HuffmanPhase::DistanceSymbol { length };
+                            progress = true;
+                        }
+                        HuffmanPhase::DistanceSymbol { length } => {
+                            let (bits, avail) = self.bit_reader.parts();
+                            let e = match self.tables.dist.decode_short(bits, avail) {
+                                Ok(Some(e)) => e,
+                                Ok(None) => break,
+                                Err(e) => return Err(self.poison(e)),
+                            };
+                            self.bit_reader.drop_bits(inftable::code_len(e));
+                            progress = true;
+                            if e & EXC != 0 {
+                                return Err(self.poison(Error::Corrupt));
+                            }
                             phase = HuffmanPhase::DistanceExtra {
                                 length,
-                                base_dist,
-                                extra_bits,
+                                base_dist: inftable::value(e),
+                                extra_bits: inftable::extra_bits(e) as u8,
                             };
                         }
-                        Ok(None) => break,
-                        Err(e) => return Err(self.poison(e)),
-                    }
-                }
-                HuffmanPhase::DistanceExtra {
-                    length,
-                    base_dist,
-                    extra_bits,
-                } => {
-                    if self.bit_reader.bits_available() < extra_bits as u32 {
-                        break;
-                    }
-                    let extra = if extra_bits == 0 {
-                        0u32
-                    } else {
-                        self.bit_reader.peek(extra_bits as u32) as u32
-                    };
-                    self.bit_reader.drop_bits(extra_bits as u32);
-                    let distance = base_dist + extra;
-                    if distance == 0 || (distance as usize) > self.window_size {
-                        return Err(self.poison(Error::InvalidDistance));
-                    }
-                    phase = HuffmanPhase::EmittingMatch {
-                        distance,
-                        remaining: length,
-                    };
-                    progress = true;
-                }
-                HuffmanPhase::EmittingMatch {
-                    distance,
-                    mut remaining,
-                } => {
-                    // Sentinel: distance == u32::MAX means we're emitting a
-                    // single pending literal whose value is `remaining` (0..=255).
-                    if distance == u32::MAX {
-                        if *written >= output.len() {
+                        HuffmanPhase::DistanceExtra {
+                            length,
+                            base_dist,
+                            extra_bits,
+                        } => {
+                            if self.bit_reader.bits_available() < extra_bits as u32 {
+                                break;
+                            }
+                            let extra = self.bit_reader.peek(extra_bits as u32) as u32;
+                            self.bit_reader.drop_bits(extra_bits as u32);
+                            let distance = base_dist + extra;
+                            // Reject distances reaching before the start of
+                            // the output (the window plus what this call has
+                            // written).
+                            if distance == 0
+                                || (distance as usize) > self.window_size + *written
+                                || (distance as usize) > self.win_cap
+                            {
+                                return Err(self.poison(Error::InvalidDistance));
+                            }
                             phase = HuffmanPhase::EmittingMatch {
                                 distance,
-                                remaining,
+                                remaining: length,
                             };
-                            break;
+                            progress = true;
                         }
-                        let byte = remaining as u8;
-                        self.emit_byte(byte, output, written);
-                        progress = true;
-                        phase = HuffmanPhase::NextSymbol;
-                        continue;
-                    }
-                    // Copy the match run in contiguous, non-wrapping
-                    // spans. Non-overlapping spans use a single
-                    // copy_within + copy_from_slice; overlapping spans
-                    // (distance < remaining) replicate the d-byte
-                    // pattern with an expanding doubling copy instead
-                    // of one byte at a time.
-                    let d = distance as usize;
-                    while remaining > 0 && *written < output.len() {
-                        let out_room = output.len() - *written;
-                        let src = if self.window_pos >= d {
-                            self.window_pos - d
-                        } else {
-                            self.window_pos + WINDOW_SIZE - d
-                        };
-                        let dst_room = WINDOW_SIZE - self.window_pos;
-                        let src_room = WINDOW_SIZE - src;
-                        let span = (remaining as usize)
-                            .min(out_room)
-                            .min(dst_room)
-                            .min(src_room);
-                        if span == 0 {
-                            break;
-                        }
-
-                        if d >= span {
-                            let wp = self.window_pos;
-                            self.window.copy_within(src..src + span, wp);
-                            output[*written..*written + span]
-                                .copy_from_slice(&self.window[wp..wp + span]);
-                            *written += span;
-                            self.window_pos = wp + span;
-                        } else if src + d == self.window_pos {
-                            let start = self.window_pos; // == src + d
-                            let mut produced = 0usize;
-                            while produced < span {
-                                let copy = d.min(span - produced);
-                                self.window.copy_within(
-                                    src + produced..src + produced + copy,
-                                    start + produced,
-                                );
-                                produced += copy;
-                            }
-                            output[*written..*written + span]
-                                .copy_from_slice(&self.window[start..start + span]);
-                            *written += span;
-                            self.window_pos = start + span;
-                        } else {
-                            // Rare: overlapping source wraps the ring.
-                            let start = self.window_pos;
-                            for i in 0..span {
-                                let s = if start + i >= d {
-                                    start + i - d
-                                } else {
-                                    start + i + WINDOW_SIZE - d
-                                };
-                                let b = self.window[s];
-                                self.window[start + i] = b;
-                                output[*written] = b;
-                                *written += 1;
-                            }
-                            self.window_pos = start + span;
-                        }
-
-                        if self.window_pos == WINDOW_SIZE {
-                            self.window_pos = 0;
-                        }
-                        if self.window_size < WINDOW_SIZE {
-                            self.window_size = (self.window_size + span).min(WINDOW_SIZE);
-                        }
-                        remaining -= span as u32;
-                        progress = true;
-                    }
-                    if remaining == 0 {
-                        phase = HuffmanPhase::NextSymbol;
-                    } else {
-                        phase = HuffmanPhase::EmittingMatch {
+                        HuffmanPhase::EmittingMatch {
                             distance,
                             remaining,
-                        };
-                        break;
+                        } => {
+                            let n = self.copy_match(
+                                output,
+                                written,
+                                distance as usize,
+                                remaining as usize,
+                            );
+                            if n > 0 {
+                                progress = true;
+                            }
+                            let remaining = remaining - n as u32;
+                            if remaining == 0 {
+                                phase = HuffmanPhase::NextSymbol;
+                            } else {
+                                phase = HuffmanPhase::EmittingMatch {
+                                    distance,
+                                    remaining,
+                                };
+                                break;
+                            }
+                        }
+                        HuffmanPhase::PendingLiteral(byte) => {
+                            if *written >= output.len() {
+                                break;
+                            }
+                            output[*written] = byte;
+                            *written += 1;
+                            progress = true;
+                            phase = HuffmanPhase::NextSymbol;
+                        }
                     }
                 }
+                self.state = DecState::HuffmanBlock(phase);
+                Ok(progress)
             }
         }
-        self.state = DecState::HuffmanBlock { fixed, phase };
-        Ok(progress)
     }
 }
 

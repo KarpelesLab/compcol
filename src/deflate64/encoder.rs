@@ -449,19 +449,8 @@ impl Encoder {
                     let match_end = prev_match_start + prev_match_len as usize;
                     self.block_bytes
                         .extend_from_slice(&self.window[prev_match_start..match_end]);
-                    let mut k = pos + 1;
-                    while k < match_end {
-                        if k + 3 <= self.window.len() {
-                            let abs = abs_base + k as u64;
-                            self.match_finder.insert(
-                                abs as u32,
-                                self.window[k],
-                                self.window[k + 1],
-                                self.window[k + 2],
-                            );
-                        }
-                        k += 1;
-                    }
+                    self.match_finder
+                        .insert_range(&self.window, pos + 1, match_end, abs_base);
                     pos = match_end;
                     have_pending = false;
                 }
@@ -474,19 +463,8 @@ impl Encoder {
                     let match_end = pos + cl as usize;
                     self.block_bytes
                         .extend_from_slice(&self.window[pos..match_end]);
-                    let mut k = pos + 1;
-                    while k < match_end {
-                        if k + 3 <= self.window.len() {
-                            let abs = abs_base + k as u64;
-                            self.match_finder.insert(
-                                abs as u32,
-                                self.window[k],
-                                self.window[k + 1],
-                                self.window[k + 2],
-                            );
-                        }
-                        k += 1;
-                    }
+                    self.match_finder
+                        .insert_range(&self.window, pos + 1, match_end, abs_base);
                     pos = match_end;
                 } else {
                     prev_match_len = cl;
@@ -501,19 +479,8 @@ impl Encoder {
                         let match_end = pos + cl as usize;
                         self.block_bytes
                             .extend_from_slice(&self.window[pos..match_end]);
-                        let mut k = pos + 1;
-                        while k < match_end {
-                            if k + 3 <= self.window.len() {
-                                let abs = abs_base + k as u64;
-                                self.match_finder.insert(
-                                    abs as u32,
-                                    self.window[k],
-                                    self.window[k + 1],
-                                    self.window[k + 2],
-                                );
-                            }
-                            k += 1;
-                        }
+                        self.match_finder
+                            .insert_range(&self.window, pos + 1, match_end, abs_base);
                         pos = match_end;
                         have_pending = false;
                     } else {
@@ -536,19 +503,8 @@ impl Encoder {
             let match_end = prev_match_start + prev_match_len as usize;
             self.block_bytes
                 .extend_from_slice(&self.window[prev_match_start..match_end]);
-            let mut k = end;
-            while k < match_end {
-                if k + 3 <= self.window.len() {
-                    let abs = abs_base + k as u64;
-                    self.match_finder.insert(
-                        abs as u32,
-                        self.window[k],
-                        self.window[k + 1],
-                        self.window[k + 2],
-                    );
-                }
-                k += 1;
-            }
+            self.match_finder
+                .insert_range(&self.window, end, match_end, abs_base);
             pos = match_end;
         }
 
