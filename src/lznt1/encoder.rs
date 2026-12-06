@@ -304,10 +304,12 @@ fn compress_chunk_body(chunk: &[u8], base: usize, table: &mut [usize], out: &mut
             // input the separate tests each mispredict often.
             let p = if prev > base { prev - base - 1 } else { i };
             let dist = i - p;
-            let miss = (read3(chunk, p) ^ v)
-                | (((dist == 0) as u32) << 24)
-                | (((dist > max_offset) as u32) << 25);
-            if miss == 0 {
+            // `dist - 1` has no bit at or above `max_offset`'s (a power of
+            // two) exactly when `1 <= dist <= max_offset`. Pure bit
+            // arithmetic keeps the compiler from splitting this back into
+            // separate branches.
+            let out_of_window = dist.wrapping_sub(1) & !(max_offset - 1);
+            if (read3(chunk, p) ^ v) as usize | out_of_window == 0 {
                 // LZNT1 allows self-overlap (length > offset): the
                 // decoder copies from its own output, which repeats the
                 // `dist`-byte source, and so does comparing against the

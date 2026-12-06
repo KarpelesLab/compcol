@@ -214,10 +214,13 @@ fn encode_payload(input: &[u8], bw: &mut BitWriter) {
             let p = (prev as usize).min(i);
             let dist = i - p;
             let head = |k: usize| u16::from_le_bytes([input[k], input[k + 1]]);
-            let miss = (head(p) ^ head(i)) as u32
-                | (((dist == 0) as u32) << 16)
-                | (((dist > MAX_DISTANCE) as u32) << 17);
-            if miss == 0 {
+            // Nonzero unless `1 <= dist <= 2047`: `dist - 1` then has no bit
+            // above the low 11, and `dist` lacks bit 11 (so 2048 is out).
+            // Pure bit arithmetic keeps the compiler from splitting this
+            // back into separate branches.
+            const _: () = assert!(MAX_DISTANCE == 2047);
+            let out_of_window = (dist.wrapping_sub(1) & !2047) | (dist & 2048);
+            if (head(p) ^ head(i)) as usize | out_of_window == 0 {
                 // Extend, 8 bytes at a time.
                 best_len = match_forward(input, i, p, i + remaining);
                 best_dist = dist;
