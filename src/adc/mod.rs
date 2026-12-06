@@ -428,26 +428,6 @@ impl Decoder {
         }
     }
 
-    /// Emit a single byte: write to output and append to window.
-    fn emit_byte(&mut self, b: u8, output: &mut [u8], written: &mut usize) {
-        output[*written] = b;
-        *written += 1;
-        self.window[self.window_pos] = b;
-        self.window_pos = (self.window_pos + 1) % WINDOW_SIZE;
-        self.emitted += 1;
-    }
-
-    /// Read the byte that sits `distance` positions before the current
-    /// output cursor, from the sliding window.
-    fn window_lookback(&self, distance: u32) -> u8 {
-        // window_pos is the *next* write slot; the byte at offset 1 is
-        // window[(window_pos - 1) mod N], etc.
-        let d = distance as usize;
-        // d ≥ 1, d ≤ WINDOW_SIZE
-        let idx = (self.window_pos + WINDOW_SIZE - d) % WINDOW_SIZE;
-        self.window[idx]
-    }
-
     /// Bulk-emit `n` literal bytes from `src` into output and the sliding
     /// window. Caller guarantees `n` bytes of output room and `n` bytes
     /// of input. Splits the window write at the wrap boundary.
@@ -469,6 +449,133 @@ impl Decoder {
     /// Bulk-copy `n` bytes from `distance` back. Caller must have
     /// verified `n <= distance` (non-overlapping) and `n` bytes of output
     /// room. Splits the read AND write at the wrap boundary.
+    /// Copy the `out.len()` bytes starting `back` bytes before the window's
+    /// write position (`out.len() <= back <= WINDOW_SIZE`) into `out`.
+    fn read_window(&self, back: usize, out: &mut [u8]) {
+        let src = (self.window_pos + WINDOW_SIZE - back) % WINDOW_SIZE;
+        let a = out.len().min(WINDOW_SIZE - src);
+        let (head, tail) = out.split_at_mut(a);
+        head.copy_from_slice(&self.window[src..src + a]);
+        tail.copy_from_slice(&self.window[..tail.len()]);
+    }
+
+    /// Append freshly decoded bytes (already in the caller's output) to the
+    /// window; only the last [`WINDOW_SIZE`] can still be referenced.
+    fn push_window(&mut self, mut data: &[u8]) {
+        self.emitted += data.len() as u64;
+        if data.len() > WINDOW_SIZE {
+            let skip = data.len() - WINDOW_SIZE;
+            self.window_pos = (self.window_pos + skip) % WINDOW_SIZE;
+            data = &data[skip..];
+        }
+        while !data.is_empty() {
+            let n = data.len().min(WINDOW_SIZE - self.window_pos);
+            self.window[self.window_pos..self.window_pos + n].copy_from_slice(&data[..n]);
+            self.window_pos = (self.window_pos + n) % WINDOW_SIZE;
+            data = &data[n..];
+        }
+    }
+
+    /// Decode whole tokens straight into `output` while every token is sure
+    /// to fit in both buffers, then fold what was written into the window.
+    /// Only called between tokens; leaves the rest to the byte-wise path.
+    fn decode_fast(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<(), Error> {
+        let base = *written;
+        let mut i = *consumed;
+        let mut o = base;
+        let mut res = Ok(());
+        // A token reads at most 1 + MAX_LITERAL_RUN input bytes and writes
+        // at most MAX_LITERAL_RUN; the extra 16 output bytes let copies run
+        // in fixed-size chunks that may spill past the token's end.
+        while input.len() - i > MAX_LITERAL_RUN && output.len() - o >= MAX_LITERAL_RUN + 16 {
+            // (A match is at most MAX_LONG_MATCH < MAX_LITERAL_RUN long, so
+            // its 16-byte moves stay within that room too.)
+            let tag = input[i];
+            if tag & 0x80 != 0 {
+                let n = (tag & 0x7F) as usize + 1;
+                output[o..o + MAX_LITERAL_RUN]
+                    .copy_from_slice(&input[i + 1..i + 1 + MAX_LITERAL_RUN]);
+                i += 1 + n;
+                o += n;
+                continue;
+            }
+            let (len, dist, size) = if tag & 0x40 != 0 {
+                let off = (input[i + 1] as usize) << 8 | input[i + 2] as usize;
+                ((tag & 0x3F) as usize + 4, off + 1, 3)
+            } else {
+                let off = ((tag & 0x03) as usize) << 8 | input[i + 1] as usize;
+                (((tag & 0x3C) >> 2) as usize + 3, off + 1, 2)
+            };
+            let back = o - base;
+            if dist as u64 > self.emitted + back as u64 {
+                res = Err(Error::InvalidDistance);
+                break;
+            }
+            if dist > back {
+                // The source starts in the window, before this call.
+                let r = (dist - back).min(len);
+                self.read_window(dist - back, &mut output[o..o + r]);
+                lz_copy(output, o + r, dist, len - r);
+            } else if dist >= 16 {
+                // Fixed 16-byte moves beat a call to a variable-length copy
+                // for these short matches. Each reads only bytes already
+                // final (`dist >= 16`); the last may spill past the match
+                // into bytes not decoded yet.
+                let mut k = 0;
+                while k < len {
+                    output.copy_within(o - dist + k..o - dist + k + 16, o + k);
+                    k += 16;
+                }
+            } else {
+                // A short period: lay a 16-byte image of the repeating
+                // pattern down every `step` bytes, a multiple of `dist` so
+                // each copy starts in phase (the last may spill, as above).
+                // The `dist` pattern bytes (the load's other bytes are
+                // masked off), times a constant with a 1 every `dist` bytes.
+                let mut word = [0u8; 16];
+                word.copy_from_slice(&output[o - dist..o - dist + 16]);
+                let pat = u128::from_le_bytes(word) & ((1u128 << (8 * dist)) - 1);
+                let pat = pat.wrapping_mul(REPEAT[dist]).to_le_bytes();
+                let step = 16 - 16 % dist;
+                let mut k = 0;
+                while k < len {
+                    output[o + k..o + k + 16].copy_from_slice(&pat);
+                    k += step;
+                }
+            }
+            i += size;
+            o += len;
+        }
+        self.push_window(&output[base..o]);
+        *consumed = i;
+        *written = o;
+        res
+    }
+
+    /// Emit `n` bytes of a match `distance` back into `output[*written..]`
+    /// and the window.
+    fn copy_chunk(&mut self, distance: u32, n: usize, output: &mut [u8], written: &mut usize) {
+        let d = distance as usize;
+        if n == 0 {
+        } else if d >= n {
+            self.copy_match_bulk(distance, n, output, written);
+        } else {
+            // Overlapping: the first `d` bytes come from the window, the
+            // rest repeat them.
+            let out = &mut output[*written..*written + n];
+            self.read_window(d, &mut out[..d]);
+            lz_copy(out, d, d, n - d);
+            self.push_window(out);
+            *written += n;
+        }
+    }
+
     fn copy_match_bulk(&mut self, distance: u32, n: usize, output: &mut [u8], written: &mut usize) {
         let d = distance as usize;
         let src_idx = (self.window_pos + WINDOW_SIZE - d) % WINDOW_SIZE;
@@ -497,6 +604,49 @@ impl Decoder {
     }
 }
 
+/// `REPEAT[d]` has a 1 in the low bit of every `d`-th byte (`d` in
+/// `1..16`): multiplying a `d`-byte value by it repeats the value across
+/// a 16-byte word (the partial copy at the top is cut off).
+const REPEAT: [u128; 16] = {
+    let mut t = [0u128; 16];
+    let mut d = 1;
+    while d < 16 {
+        let mut j = 0;
+        while j < 16 {
+            t[d] |= 1 << (8 * j);
+            j += d;
+        }
+        d += 1;
+    }
+    t
+};
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst` unless `len == 0`), where the source may overlap
+/// what is being written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
+        }
+    }
+}
+
 impl Default for Decoder {
     fn default() -> Self {
         Self::new()
@@ -518,29 +668,19 @@ impl RawDecoder for Decoder {
                 remaining,
             } = self.phase
             {
-                let mut rem = remaining;
-                let out_room = output.len() - written;
-                let chunk = (rem as usize).min(out_room);
-                if chunk > 0 && (distance as usize) >= chunk {
-                    // Non-overlapping: bulk-copy.
-                    self.copy_match_bulk(distance, chunk, output, &mut written);
-                    rem -= chunk as u16;
-                }
-                while rem > 0 {
-                    if written == output.len() {
-                        self.phase = DecPhase::Copying {
-                            distance,
-                            remaining: rem,
-                        };
-                        return Ok(RawProgress {
-                            consumed,
-                            written,
-                            done: false,
-                        });
-                    }
-                    let b = self.window_lookback(distance);
-                    self.emit_byte(b, output, &mut written);
-                    rem -= 1;
+                let chunk = (remaining as usize).min(output.len() - written);
+                self.copy_chunk(distance, chunk, output, &mut written);
+                let rem = remaining - chunk as u16;
+                if rem > 0 {
+                    self.phase = DecPhase::Copying {
+                        distance,
+                        remaining: rem,
+                    };
+                    return Ok(RawProgress {
+                        consumed,
+                        written,
+                        done: false,
+                    });
                 }
                 self.phase = DecPhase::Tag;
                 continue;
@@ -577,6 +717,20 @@ impl RawDecoder for Decoder {
                     written,
                     done: false,
                 });
+            }
+
+            if self.phase == DecPhase::Tag {
+                if let Err(e) = self.decode_fast(input, &mut consumed, output, &mut written) {
+                    self.poisoned = true;
+                    return Err(e);
+                }
+                if consumed == input.len() {
+                    return Ok(RawProgress {
+                        consumed,
+                        written,
+                        done: false,
+                    });
+                }
             }
 
             match self.phase {
@@ -650,28 +804,19 @@ impl RawDecoder for Decoder {
             remaining,
         } = self.phase
         {
-            let mut rem = remaining;
-            let out_room = output.len() - written;
-            let chunk = (rem as usize).min(out_room);
-            if chunk > 0 && (distance as usize) >= chunk {
-                self.copy_match_bulk(distance, chunk, output, &mut written);
-                rem -= chunk as u16;
-            }
-            while rem > 0 {
-                if written == output.len() {
-                    self.phase = DecPhase::Copying {
-                        distance,
-                        remaining: rem,
-                    };
-                    return Ok(RawProgress {
-                        consumed: 0,
-                        written,
-                        done: false,
-                    });
-                }
-                let b = self.window_lookback(distance);
-                self.emit_byte(b, output, &mut written);
-                rem -= 1;
+            let chunk = (remaining as usize).min(output.len() - written);
+            self.copy_chunk(distance, chunk, output, &mut written);
+            let rem = remaining - chunk as u16;
+            if rem > 0 {
+                self.phase = DecPhase::Copying {
+                    distance,
+                    remaining: rem,
+                };
+                return Ok(RawProgress {
+                    consumed: 0,
+                    written,
+                    done: false,
+                });
             }
             self.phase = DecPhase::Tag;
         }
