@@ -74,7 +74,22 @@ impl BitReader {
     /// Refill the accumulator with up to 7 input bytes (56 bits) so the next
     /// `peek` / `read` of up to 32 bits is guaranteed to succeed if there are
     /// enough source bytes left.
+    #[inline]
     fn refill(&mut self) {
+        // Fast path: with 8 bytes in the buffer, take in one load the whole
+        // bytes the byte loop below would (`(64 - nbits) / 8` of them, which
+        // leaves `nbits` in 57..=64), keeping the bits below them zero.
+        if self.nbits <= 56
+            && let Some(b) = self.buf.get(self.byte_pos..self.byte_pos + 8)
+        {
+            let w = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            let take = (64 - self.nbits) / 8;
+            let bits = 8 * take;
+            self.acc |= (w >> (64 - bits)) << (64 - bits - self.nbits);
+            self.byte_pos += take as usize;
+            self.nbits += bits;
+            return;
+        }
         while self.nbits <= 56 && self.byte_pos < self.buf.len() {
             let b = self.buf[self.byte_pos] as u64;
             self.byte_pos += 1;
@@ -88,6 +103,7 @@ impl BitReader {
     /// Returns `Ok(value)` with the bits right-justified. Returns
     /// `Err(UnexpectedEnd)` when the stream is exhausted; the caller can
     /// then surface more input and retry.
+    #[inline]
     pub fn peek(&mut self, n: u32) -> Result<u32, Error> {
         debug_assert!(n <= 32);
         if n == 0 {
