@@ -1022,7 +1022,7 @@ impl LzmaCore {
     /// window.
     ///
     /// Used by the [`crate::xz`] decoder; dead under an lzma2-only build.
-    #[cfg_attr(not(any(feature = "xz", test)), allow(dead_code))]
+    #[cfg_attr(not(feature = "xz"), allow(dead_code))]
     pub fn release_window(&mut self) {
         if self.win.dict.capacity() != 0 {
             self.win.dict = Vec::new();
@@ -1032,7 +1032,7 @@ impl LzmaCore {
     }
 
     /// How many bytes of sliding window are allocated right now.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "xz"))]
     pub(crate) fn window_allocated(&self) -> usize {
         self.win.dict.capacity()
     }
@@ -1246,7 +1246,7 @@ impl LzmaCore {
     /// waiting, or enough compressed bytes are there for another packet.
     ///
     /// Used by the [`crate::xz`] decoder; dead under an lzma2-only build.
-    #[cfg_attr(not(any(feature = "xz", test)), allow(dead_code))]
+    #[cfg_attr(not(feature = "xz"), allow(dead_code))]
     pub fn can_continue(&self, buf: &[u8], margin: usize) -> bool {
         self.model.pending_len != 0 || buf.len().saturating_sub(self.model.range.pos) >= margin
     }
@@ -1500,6 +1500,7 @@ impl Model {
 /// the range by at most ~6.05 bits, plus 26 direct bits of 1 bit each, so
 /// 159 bits; the range coder reads one byte per 8 bits of shrink, plus
 /// one.
+#[cfg_attr(not(feature = "xz"), allow(dead_code))]
 pub const IN_REQUIRED: usize = 21;
 
 /// Decode the LZMA2 dictionary-size byte from the xz filter properties.
