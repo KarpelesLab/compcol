@@ -46,6 +46,10 @@ const MIN_WINDOW_SIZE: u64 = 1024;
 /// Format-wide ceiling on `Block_Maximum_Size` (RFC 8878 §3.1.1.2.4): 128 KiB.
 const MAX_BLOCK_SIZE: u64 = 128 * 1024;
 
+/// Upper bound on the history's first allocation (see
+/// [`Decoder::reserve_history`]).
+const INITIAL_HISTORY: usize = 2 * 1024 * 1024;
+
 /// Decoder tunables.
 ///
 /// The decoder keeps at most `Window_Size` bytes of decoded history (plus a
@@ -505,6 +509,9 @@ impl Decoder {
         if block_size as u64 > self.block_max_size() {
             return Err(self.poison(Error::Corrupt));
         }
+        if block_type != 3 {
+            self.reserve_history();
+        }
 
         match block_type {
             0 => {
@@ -544,6 +551,24 @@ impl Decoder {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// Give the history its first allocation in one go, before the first
+    /// block lands in it: the frame's window, its declared content size and
+    /// [`INITIAL_HISTORY`], whichever is smallest. Growing it from nothing a
+    /// block at a time instead costs a chain of reallocations, and a stream
+    /// of RLE or raw blocks — which do little else — ran several times
+    /// slower for it. Contiguous mode keeps no history.
+    fn reserve_history(&mut self) {
+        if self.mode == Mode::Contiguous || self.history.capacity() != 0 {
+            return;
+        }
+        let window = usize::try_from(self.window_size).unwrap_or(usize::MAX);
+        let content = self
+            .frame_content_size
+            .map_or(usize::MAX, |n| usize::try_from(n).unwrap_or(usize::MAX));
+        self.history
+            .reserve(window.min(content).min(INITIAL_HISTORY));
     }
 
     /// `Block_Maximum_Size` of the current frame (RFC 8878 §3.1.1.2.4):
