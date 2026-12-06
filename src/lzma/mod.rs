@@ -361,6 +361,25 @@ impl RangeDecoder {
         }
     }
 
+    /// [`decode_bit`](Self::decode_bit) without a branch on the decoded
+    /// bit: both outcomes are computed and the right one selected with a
+    /// mask. For literals, whose bits are close to random on incompressible
+    /// data, this saves a mispredicted branch per bit.
+    #[inline(always)]
+    fn decode_bit_select(&mut self, prob: &mut u16, buf: &[u8]) -> Result<u32, Error> {
+        self.normalize(buf)?;
+        let p = *prob as u32;
+        let bound = (self.range >> RC_BIT_MODEL_TOTAL_BITS) * p;
+        let bit = (self.code >= bound) as u32;
+        let mask = bit.wrapping_neg();
+        self.range = (bound & !mask) | (self.range.wrapping_sub(bound) & mask);
+        self.code = self.code.wrapping_sub(bound & mask);
+        let up = p + ((RC_BIT_MODEL_TOTAL - p) >> RC_MOVE_BITS);
+        let down = p - (p >> RC_MOVE_BITS);
+        *prob = ((up & !mask) | (down & mask)) as u16;
+        Ok(bit)
+    }
+
     /// End-of-stream check: normalise once more so the stream's
     /// last byte is read, then report whether `code == 0`, as a cleanly
     /// flushed encoder leaves it. `None` means that byte has not arrived.
@@ -508,7 +527,7 @@ fn literal_bits(
                 match_byte <<= 1;
                 let match_bit = match_byte & 0x100;
                 let idx = (0x100 + match_bit + symbol) as usize;
-                let bit = rd.decode_bit(&mut probs[idx], buf)?;
+                let bit = rd.decode_bit_select(&mut probs[idx], buf)?;
                 symbol = (symbol << 1) | bit;
                 if match_bit >> 8 != bit {
                     mismatched = true;
@@ -517,14 +536,14 @@ fn literal_bits(
             }
             if mismatched {
                 while symbol < 0x100 {
-                    let bit = rd.decode_bit(&mut probs[symbol as usize], buf)?;
+                    let bit = rd.decode_bit_select(&mut probs[symbol as usize], buf)?;
                     symbol = (symbol << 1) | bit;
                 }
             }
         }
         None => {
             while symbol < 0x100 {
-                let bit = rd.decode_bit(&mut probs[symbol as usize], buf)?;
+                let bit = rd.decode_bit_select(&mut probs[symbol as usize], buf)?;
                 symbol = (symbol << 1) | bit;
             }
         }
