@@ -95,169 +95,132 @@ pub(crate) const CODES: [(u32, u8); 257] = [
 #[cfg(test)]
 const MAX_LEN: usize = 30;
 
-// ─── nibble FSA fast decoder ─────────────────────────────────────────────
+// ─── table-driven decoder ────────────────────────────────────────────────
 //
-// Bit-at-a-time canonical decoding is correct but slow (one table probe per
-// input bit). Instead we precompute a finite-state machine over the code's
-// binary trie whose transitions each consume four input bits: a Huffman
-// string then costs two table lookups per input byte.
+// Every codeword but EOS is a run of `k` one bits, a zero, then at most
+// five more bits (checked when the tables are built), so `k` and the five
+// bits after the zero name the symbol: [`LONG`] maps them to the symbol and
+// its length, whatever the length (5..=28). EOS is the only codeword of 30
+// ones. On top of that, [`ROOT`] resolves the next 12 bits at once — one or
+// two whole short codewords, which is what text is made of.
 //
-// The states are the trie's 256 internal nodes (257 leaves ⇒ 256 internal
-// nodes), so a state fits a `u8`, and because the shortest codeword is five
-// bits a nibble completes at most one symbol. The whole machine is therefore
-// 256 × 16 three-byte entries (12 KiB) and is built by a `const fn` into a
-// `static`: decoding a string allocates and initialises nothing but its own
-// output. (An earlier byte-wide machine was ~1.5 MB and was rebuilt on every
-// `decode` call, which made each string — however short — cost the better
-// part of a millisecond; a header block of thousands of empty Huffman strings
-// was a cheap CPU-exhaustion vector.)
+// Both tables are built by `const fn`s into `static`s (2 KiB and 16 KiB):
+// decoding a string allocates and initialises nothing but its output, so a
+// header block of thousands of tiny Huffman strings stays cheap. (An
+// earlier byte-wide machine was ~1.5 MB and was rebuilt on every `decode`
+// call: a cheap CPU-exhaustion vector.)
 //
-// The byte-for-byte output and every RFC 7541 §5.2 rejection (EOS symbol,
-// over-long padding, non-`1` padding) are identical to the bit-at-a-time
-// path — the FSA is just a faster way to walk the same trie.
+// Every RFC 7541 §5.2 rejection (EOS symbol, over-long padding, non-`1`
+// padding) is kept, and the output is that of a bit-at-a-time walk of the
+// code (see the reference decoder in the tests).
 
-/// Number of FSA states = internal nodes of the code trie.
-const N_STATES: usize = 256;
-/// Total trie nodes: 257 leaves + 256 internal nodes.
-const N_NODES: usize = 2 * CODES.len() - 1;
+/// Bits after the run of ones and its terminating zero that [`LONG`] looks
+/// at.
+const LONG_BITS: u32 = 5;
+/// Leading-ones counts that start a codeword other than EOS (whose 30 ones
+/// are handled apart).
+const LONG_RUNS: usize = 30;
+/// [`LONG`] entry: symbol in bits 0..8, code length in bits 8..13.
+static LONG: [[u16; 1 << LONG_BITS]; LONG_RUNS] = build_long();
 
-/// [`Nib::flags`] bit: this transition completes the symbol in [`Nib::sym`].
-const NIB_EMIT: u8 = 1;
-/// [`Nib::flags`] bit: this transition completes the EOS symbol (→ Corrupt).
-const NIB_EOS: u8 = 2;
-
-/// One nibble transition: where to go and what (if anything) to emit.
-#[derive(Clone, Copy)]
-struct Nib {
-    /// State reached after consuming this nibble's 4 bits.
-    next: u8,
-    /// `NIB_EMIT` / `NIB_EOS`.
-    flags: u8,
-    /// The emitted byte (meaningful only with `NIB_EMIT`).
-    sym: u8,
-}
-
-/// Nibble FSA. State 0 is the trie root, the only clean symbol boundary.
-struct Fsa {
-    /// `trans[state][nibble]`.
-    trans: [[Nib; 16]; N_STATES],
-    /// Whether the input may end in this state: the partial path from the
-    /// root is fewer than 8 bits and all `1`s (the RFC 7541 §5.2 EOS-prefix
-    /// padding rule; the root itself is the zero-padding case).
-    accept: [bool; N_STATES],
-}
-
-/// The decode machine, evaluated at compile time.
-static FSA: Fsa = build_fsa();
-
-const fn build_fsa() -> Fsa {
-    /// `leaf[node]` value for a node that is not a leaf.
-    const INTERNAL: u16 = u16::MAX;
-
-    // Binary trie of the code. Node 0 is the root; `child[node][bit]` is the
-    // next node index (0 = unset, since the root is never a child) and
-    // `leaf[node]` the symbol of a leaf.
-    let mut child = [[0u16; 2]; N_NODES];
-    let mut leaf = [INTERNAL; N_NODES];
-    let mut n_nodes = 1usize;
+const fn build_long() -> [[u16; 1 << LONG_BITS]; LONG_RUNS] {
+    let mut t = [[0u16; 1 << LONG_BITS]; LONG_RUNS];
     let mut sym = 0usize;
-    while sym < CODES.len() {
+    while sym < EOS as usize {
         let (code, len) = CODES[sym];
-        let mut node = 0usize;
-        let mut i = len as u32;
-        while i > 0 {
-            i -= 1;
-            let bit = ((code >> i) & 1) as usize;
-            // A codeword may not extend another one (prefix-free code).
-            assert!(leaf[node] == INTERNAL);
-            if child[node][bit] == 0 {
-                child[node][bit] = n_nodes as u16;
-                n_nodes += 1;
-            }
-            node = child[node][bit] as usize;
+        let len = len as u32;
+        // Left-align the codeword in 32 bits.
+        let v = code << (32 - len);
+        let k = v.leading_ones();
+        assert!(k < LONG_RUNS as u32);
+        let rest_len = len - k - 1;
+        assert!(rest_len <= LONG_BITS);
+        let rest = if rest_len == 0 {
+            0
+        } else {
+            code & ((1 << rest_len) - 1)
+        };
+        let base = (rest << (LONG_BITS - rest_len)) as usize;
+        let mut fill = 0usize;
+        while fill < (1 << (LONG_BITS - rest_len)) {
+            assert!(t[k as usize][base + fill] == 0);
+            t[k as usize][base + fill] = sym as u16 | (len as u16) << 8;
+            fill += 1;
         }
-        // … nor be a prefix of (or equal to) an earlier one.
-        assert!(leaf[node] == INTERNAL && child[node][0] == 0 && child[node][1] == 0);
-        leaf[node] = sym as u16;
         sym += 1;
     }
-    assert!(n_nodes == N_NODES);
-
-    // Number the internal nodes densely (root → state 0) and record, for each
-    // node, its depth and whether its path from the root is all `1` bits.
-    // Children are always created after their parent, so one forward pass in
-    // creation order sees every parent before its children.
-    let mut state_of = [0u8; N_NODES];
-    let mut depth = [0u8; N_NODES];
-    let mut ones = [true; N_NODES];
-    let mut accept = [false; N_STATES];
-    let mut n_states = 0usize;
-    let mut node = 0usize;
-    while node < N_NODES {
-        if leaf[node] == INTERNAL {
-            // The code is complete: every internal node has both children.
-            assert!(child[node][0] != 0 && child[node][1] != 0);
-            assert!(n_states < N_STATES);
-            state_of[node] = n_states as u8;
-            accept[n_states] = depth[node] < 8 && ones[node];
-            n_states += 1;
-            let mut bit = 0usize;
-            while bit < 2 {
-                let c = child[node][bit] as usize;
-                depth[c] = depth[node] + 1;
-                ones[c] = ones[node] && bit == 1;
-                bit += 1;
-            }
+    // The code is complete: every slot names a codeword (so no lookup ever
+    // yields a zero length).
+    let mut k = 0usize;
+    while k < LONG_RUNS {
+        let mut i = 0usize;
+        while i < (1 << LONG_BITS) {
+            assert!(t[k][i] >> 8 != 0);
+            i += 1;
         }
-        node += 1;
+        k += 1;
     }
-    assert!(n_states == N_STATES);
+    t
+}
 
-    let mut trans = [[Nib {
-        next: 0,
-        flags: 0,
-        sym: 0,
-    }; 16]; N_STATES];
-    let mut start = 0usize;
-    while start < N_NODES {
-        if leaf[start] == INTERNAL {
-            let mut nibble = 0usize;
-            while nibble < 16 {
-                let mut node = start;
-                let mut flags = 0u8;
-                let mut out = 0u8;
-                let mut i = 4u32;
-                while i > 0 {
-                    i -= 1;
-                    node = child[node][(nibble >> i) & 1] as usize;
-                    if leaf[node] != INTERNAL {
-                        if leaf[node] == EOS {
-                            flags |= NIB_EOS;
-                        } else {
-                            // Shortest codeword is 5 bits: one symbol at most.
-                            assert!(flags & NIB_EMIT == 0);
-                            flags |= NIB_EMIT;
-                            out = leaf[node] as u8;
-                        }
-                        node = 0;
-                    }
-                }
-                trans[state_of[start] as usize][nibble] = Nib {
-                    next: state_of[node],
-                    flags,
-                    sym: out,
-                };
-                nibble += 1;
+/// The symbol and code length of the codeword at the top of `v` (left
+/// aligned), or `None` if `v` starts with 30 ones (EOS). Bits beyond the
+/// codeword are ignored.
+#[inline(always)]
+fn long_lookup(v: u64) -> Option<(u8, u32)> {
+    let k = v.leading_ones();
+    if k >= LONG_RUNS as u32 {
+        return None;
+    }
+    let idx = ((v << (k + 1)) >> (64 - LONG_BITS)) as usize;
+    let e = LONG[k as usize][idx];
+    Some((e as u8, (e >> 8) as u32))
+}
+
+/// Width of the [`ROOT`] index.
+const ROOT_BITS: u32 = 12;
+/// [`ROOT`] entry: first symbol in bits 0..8, second in 8..16, bits used
+/// in 16..21, number of symbols (0..=2) in 24..26. Zero symbols: the first
+/// codeword is longer than [`ROOT_BITS`].
+static ROOT: [u32; 1 << ROOT_BITS] = build_root();
+
+const fn build_root() -> [u32; 1 << ROOT_BITS] {
+    let long = build_long();
+    let mut t = [0u32; 1 << ROOT_BITS];
+    let mut i = 0usize;
+    while i < (1 << ROOT_BITS) {
+        // The index's bits, left-aligned, zeros after them.
+        let mut v = (i as u64) << (64 - ROOT_BITS);
+        let mut used = 0u32;
+        let mut n = 0u32;
+        let mut syms = 0u32;
+        while n < 2 {
+            let k = v.leading_ones();
+            if k >= ROOT_BITS - used {
+                break;
             }
+            let idx = ((v << (k + 1)) >> (64 - LONG_BITS)) as usize;
+            let e = long[k as usize][idx];
+            let len = (e >> 8) as u32;
+            // A codeword within the known bits is read correctly: the zeros
+            // padding the index change neither the run of ones nor the bits
+            // after its zero that a codeword this short spans.
+            if used + len > ROOT_BITS {
+                break;
+            }
+            syms |= ((e & 0xff) as u32) << (8 * n);
+            used += len;
+            v <<= len;
+            n += 1;
         }
-        start += 1;
+        t[i] = syms | used << 16 | n << 24;
+        i += 1;
     }
-
-    Fsa { trans, accept }
+    t
 }
 
 /// Canonical decode tables reconstructed from [`CODES`], retained only for
-/// the canonicality self-test (which also underpins the FSA's correctness).
+/// the canonicality self-test (which also underpins the decode tables' correctness).
 #[cfg(test)]
 struct DecodeTable {
     /// `first_code[len]` = numeric value of the first codeword of length
@@ -301,16 +264,21 @@ impl DecodeTable {
 /// final byte padded with EOS-prefix `1` bits.
 pub fn encode(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len());
+    // Pending bits, right-aligned in `acc`; fewer than 32 between symbols.
     let mut acc: u64 = 0;
     let mut nbits: u32 = 0;
     for &b in data {
         let (code, len) = CODES[b as usize];
         acc = (acc << len) | code as u64;
         nbits += len as u32;
-        while nbits >= 8 {
-            nbits -= 8;
-            out.push((acc >> nbits) as u8);
+        if nbits >= 32 {
+            nbits -= 32;
+            out.extend_from_slice(&((acc >> nbits) as u32).to_be_bytes());
         }
+    }
+    while nbits >= 8 {
+        nbits -= 8;
+        out.push((acc >> nbits) as u8);
     }
     if nbits > 0 {
         // Pad the low (8 - nbits) bits with 1s (the MSBs of EOS).
@@ -332,29 +300,85 @@ pub fn encoded_len(data: &[u8]) -> usize {
 /// bits, padding not consisting of EOS-prefix `1`s, and any appearance of
 /// the EOS symbol — all as [`Error::Corrupt`].
 pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
-    let fsa = &FSA;
-    let mut out = Vec::with_capacity(data.len() * 2);
-    // Current state (internal trie node). State 0 = root = symbol boundary.
-    let mut state = 0u8;
-    for &byte in data {
-        let hi = fsa.trans[state as usize][(byte >> 4) as usize];
-        if hi.flags & NIB_EMIT != 0 {
-            out.push(hi.sym);
+    // At most one symbol per 5 bits (the shortest codeword), plus a slot so
+    // a two-symbol table entry can always store both bytes.
+    let cap = data.len() * 8 / 5 + 2;
+    let mut out = alloc::vec![0u8; cap];
+    let mut o = 0usize;
+    // Bits not decoded yet, left-aligned in `acc`: `nbits` of them. Bits
+    // below are zero or the stream's next bits, which a later refill ORs in
+    // again.
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut pos = 0usize;
+
+    // Bulk: refill a word at a time while eight input bytes remain, and
+    // decode while at least 30 bits (the longest codeword) are buffered.
+    while pos + 8 <= data.len() {
+        let w = u64::from_be_bytes(data[pos..pos + 8].try_into().unwrap());
+        acc |= w >> nbits;
+        let take = (63 - nbits) >> 3;
+        pos += take as usize;
+        nbits += take * 8;
+        while nbits >= 30 {
+            let e = ROOT[(acc >> (64 - ROOT_BITS)) as usize];
+            let n = e >> 24;
+            if n != 0 {
+                let used = (e >> 16) & 0x1f;
+                out[o] = e as u8;
+                out[o + 1] = (e >> 8) as u8;
+                o += n as usize;
+                acc <<= used;
+                nbits -= used;
+            } else {
+                let Some((sym, len)) = long_lookup(acc) else {
+                    // 30 ones, all of them input: the EOS symbol.
+                    return Err(Error::Corrupt);
+                };
+                out[o] = sym;
+                o += 1;
+                acc <<= len;
+                nbits -= len;
+            }
         }
-        let lo = fsa.trans[hi.next as usize][(byte & 0x0f) as usize];
-        if lo.flags & NIB_EMIT != 0 {
-            out.push(lo.sym);
-        }
-        if (hi.flags | lo.flags) & NIB_EOS != 0 {
-            return Err(Error::Corrupt);
-        }
-        state = lo.next;
     }
-    // Trailing bits are padding: must be < 8 bits, all 1s. A prefix-free code
-    // guarantees these EOS-prefix 1s cannot complete a real symbol above.
-    if !fsa.accept[state as usize] {
+
+    // Tail: the last bytes one at a time, one codeword per step, each taken
+    // only if it lies wholly within the input. Bits past the end read as
+    // `1`s, so a codeword that would need them is a prefix of the padding.
+    loop {
+        while nbits <= 56 && pos < data.len() {
+            acc |= (data[pos] as u64) << (56 - nbits);
+            pos += 1;
+            nbits += 8;
+        }
+        if nbits == 0 {
+            break;
+        }
+        let v = if pos == data.len() {
+            acc | u64::MAX.checked_shr(nbits).unwrap_or(0)
+        } else {
+            acc
+        };
+        match long_lookup(v) {
+            Some((sym, len)) if len <= nbits => {
+                out[o] = sym;
+                o += 1;
+                acc <<= len;
+                nbits -= len;
+            }
+            // 30 ones, all of them input: the EOS symbol.
+            None if nbits >= 30 => return Err(Error::Corrupt),
+            // The rest is shorter than the codeword it starts (with input
+            // left, `nbits > 56` and any codeword fits): padding.
+            _ => break,
+        }
+    }
+    // What is left is padding: fewer than 8 bits, all of them `1`.
+    if nbits >= 8 || (nbits > 0 && (!acc) >> (64 - nbits) != 0) {
         return Err(Error::Corrupt);
     }
+    out.truncate(o);
     Ok(out)
 }
 
@@ -648,7 +672,12 @@ mod tests {
             seed
         };
         for round in 0..300 {
-            let n = (next() % 24) as usize;
+            // Some long enough for the word-at-a-time bulk path.
+            let n = if round % 3 == 0 {
+                (next() % 300) as usize
+            } else {
+                (next() % 24) as usize
+            };
             let plain: Vec<u8> = (0..n)
                 .map(|_| {
                     let r = next();
@@ -681,8 +710,12 @@ mod tests {
 
         // Arbitrary bytes, biased towards 0xff so the long codes, EOS and the
         // all-ones padding paths are exercised.
-        for _ in 0..20_000 {
-            let n = (next() % 40) as usize;
+        for i in 0..20_000 {
+            let n = if i % 10 == 0 {
+                (next() % 200) as usize
+            } else {
+                (next() % 40) as usize
+            };
             let data: Vec<u8> = (0..n)
                 .map(|_| {
                     let r = next();
