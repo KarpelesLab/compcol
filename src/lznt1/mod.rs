@@ -92,10 +92,12 @@ pub(crate) const CHUNK_SIZE: usize = 4096;
 /// | 2049..       | 12          | 4           |
 #[inline]
 pub(crate) fn split_for_pos(pos: usize) -> (u32, u32) {
-    let mut offset_bits = 4;
-    while offset_bits < 12 && (1usize << offset_bits) < pos {
-        offset_bits += 1;
-    }
+    // The smallest `M` with `pos <= 2^M` is the bit length of `pos - 1`.
+    let offset_bits = if pos <= 16 {
+        4
+    } else {
+        (usize::BITS - (pos - 1).leading_zeros()).min(12)
+    };
     (offset_bits, 16 - offset_bits)
 }
 

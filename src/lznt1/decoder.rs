@@ -47,8 +47,10 @@ enum Phase {
 pub struct Decoder {
     /// Buffer holding the compressed body of the chunk being read in.
     chunk_buf: Vec<u8>,
-    /// Buffer holding decoded chunk bytes ready to drain to the caller.
+    /// Buffer holding decoded chunk bytes ready to drain to the caller:
+    /// `out_buf[out_idx..out_len]` (always [`CHUNK_SIZE`] long).
     out_buf: Vec<u8>,
+    out_len: usize,
     out_idx: usize,
     phase: Phase,
     poisoned: bool,
@@ -58,7 +60,8 @@ impl Decoder {
     pub fn new() -> Self {
         Self {
             chunk_buf: Vec::with_capacity(MAX_CHUNK_BODY),
-            out_buf: Vec::with_capacity(MAX_CHUNK_BODY),
+            out_buf: Vec::new(),
+            out_len: 0,
             out_idx: 0,
             phase: Phase::HeaderLow,
             poisoned: false,
@@ -69,7 +72,7 @@ impl Decoder {
     /// bytes copied. When the drain empties `out_buf`, transitions to
     /// `HeaderLow` to start the next chunk.
     fn drain(&mut self, output: &mut [u8], written: &mut usize) {
-        let avail = self.out_buf.len() - self.out_idx;
+        let avail = self.out_len - self.out_idx;
         let room = output.len() - *written;
         let n = avail.min(room);
         if n > 0 {
@@ -78,99 +81,168 @@ impl Decoder {
             self.out_idx += n;
             *written += n;
         }
-        if self.out_idx == self.out_buf.len() {
-            self.out_buf.clear();
+        if self.out_idx == self.out_len {
+            self.out_len = 0;
             self.out_idx = 0;
             self.phase = Phase::HeaderLow;
         }
     }
 
-    /// Decode `chunk_buf` (a compressed chunk body) into `out_buf`.
-    ///
-    /// `body_size` is the size declared in the chunk header; on entry
-    /// `chunk_buf.len() == body_size`. The decoded output is appended to
-    /// `out_buf` (which is empty on entry).
-    fn decode_compressed_chunk(&mut self) -> Result<(), Error> {
-        let body = &self.chunk_buf[..];
-        let mut i = 0usize;
-        let mut out: Vec<u8> = Vec::with_capacity(CHUNK_SIZE);
-
-        while i < body.len() {
-            let flag = body[i];
-            i += 1;
-            // Walk the 8 tokens LSB-first. The loop terminates early if
-            // the chunk body runs out before all 8 tokens are read; this
-            // is legal at the very end of a chunk where the encoder
-            // emitted fewer than 8 tokens in the final flag group.
-            for bit in 0..8 {
-                if i >= body.len() {
-                    break;
-                }
-                let is_match = (flag >> bit) & 1 != 0;
-                if !is_match {
-                    // Literal byte.
-                    out.push(body[i]);
-                    i += 1;
-                    if out.len() > CHUNK_SIZE {
-                        return Err(Error::Corrupt);
-                    }
-                } else {
-                    // 2-byte little-endian match token.
-                    if i + 2 > body.len() {
-                        return Err(Error::Corrupt);
-                    }
-                    let token = u16::from_le_bytes([body[i], body[i + 1]]);
-                    i += 2;
-                    // A match token requires that at least one byte has
-                    // been emitted in this chunk so that the split can
-                    // be computed.
-                    let pos = out.len();
-                    if pos == 0 {
-                        return Err(Error::Corrupt);
-                    }
-                    let (_off_bits, length_bits) = split_for_pos(pos);
-                    let length_mask: u16 = (1u16 << length_bits) - 1;
-                    let length = ((token & length_mask) as usize) + 3;
-                    let offset = ((token >> length_bits) as usize) + 1;
-                    if offset > pos {
-                        return Err(Error::InvalidDistance);
-                    }
-                    if out.len() + length > CHUNK_SIZE {
-                        return Err(Error::Corrupt);
-                    }
-                    let src_start = pos - offset;
-                    if offset >= length {
-                        // Non-overlapping: the source range is fully
-                        // populated already, so grow the buffer and bulk
-                        // copy in one shot instead of byte-by-byte.
-                        out.resize(pos + length, 0);
-                        out.copy_within(src_start..src_start + length, pos);
-                    } else {
-                        // Self-overlapping run (offset < length): each
-                        // emitted byte feeds the next, so copy one at a time.
-                        for k in 0..length {
-                            let b = out[src_start + k];
-                            out.push(b);
-                        }
-                    }
-                }
-            }
+    /// Decode a complete chunk body (`compressed` or stored) into
+    /// `out_buf`, ready to drain.
+    fn decode_into_buf(&mut self, body: Option<&[u8]>, compressed: bool) -> Result<(), Error> {
+        if self.out_buf.is_empty() {
+            self.out_buf.resize(CHUNK_SIZE, 0);
         }
-        self.out_buf = out;
+        let body = body.unwrap_or(&self.chunk_buf);
+        self.out_len = decode_chunk(body, compressed, &mut self.out_buf)?;
         self.out_idx = 0;
         Ok(())
     }
 
-    /// Decode an uncompressed chunk: copy `chunk_buf` straight to
-    /// `out_buf`.
-    fn decode_uncompressed_chunk(&mut self) -> Result<(), Error> {
+    /// With the whole next chunk in `input[*consumed..]`, decode it
+    /// without staging the body in `chunk_buf`: straight into `output`
+    /// when a full chunk's worth of room is left there, else into
+    /// `out_buf` for draining. Returns `Ok(false)` (consuming nothing)
+    /// when the next chunk is not plain and complete; the header-by-
+    /// header path then handles it exactly as before.
+    fn decode_direct(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<bool, Error> {
+        let rest = &input[*consumed..];
+        let Some(&[lo, hi]) = rest.get(..2) else {
+            return Ok(false);
+        };
+        let header = u16::from_le_bytes([lo, hi]);
+        if header == 0 || (header >> 12) & 0x7 != 0b011 {
+            return Ok(false);
+        }
+        let compressed = header & 0x8000 != 0;
+        let body_size = (header & 0x0FFF) as usize + 1;
+        let Some(body) = rest.get(2..2 + body_size) else {
+            return Ok(false);
+        };
+        *consumed += 2 + body_size;
+        let room = output.len() - *written;
+        if room >= CHUNK_SIZE {
+            let out = &mut output[*written..*written + CHUNK_SIZE];
+            *written += decode_chunk(body, compressed, out)?;
+            // Still `HeaderLow`: nothing is left over from this chunk.
+        } else {
+            self.decode_into_buf(Some(body), compressed)?;
+            if self.out_len > 0 {
+                self.phase = Phase::Draining;
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Decode one chunk body into `out` (at least [`CHUNK_SIZE`] long),
+/// returning the number of bytes it decodes to. A stored body is copied
+/// as is.
+fn decode_chunk(body: &[u8], compressed: bool, out: &mut [u8]) -> Result<usize, Error> {
+    if !compressed {
         // An uncompressed chunk is just literal bytes; MS-XCA fixes the
         // body length at 4096 except possibly at end-of-stream where the
         // chunk may be short. We accept any length 1..=4096.
-        self.out_buf.clear();
-        self.out_buf.extend_from_slice(&self.chunk_buf);
-        self.out_idx = 0;
-        Ok(())
+        out[..body.len()].copy_from_slice(body);
+        return Ok(body.len());
+    }
+    let out = &mut out[..CHUNK_SIZE];
+    let mut i = 0usize;
+    let mut pos = 0usize;
+    while i < body.len() {
+        let flag = body[i];
+        i += 1;
+        if flag == 0 && i + 8 <= body.len() && pos + 8 <= CHUNK_SIZE {
+            // Eight literals.
+            out[pos..pos + 8].copy_from_slice(&body[i..i + 8]);
+            i += 8;
+            pos += 8;
+            continue;
+        }
+        // Walk the 8 tokens LSB-first. The loop terminates early if
+        // the chunk body runs out before all 8 tokens are read; this
+        // is legal at the very end of a chunk where the encoder
+        // emitted fewer than 8 tokens in the final flag group.
+        for bit in 0..8 {
+            if i >= body.len() {
+                break;
+            }
+            let is_match = (flag >> bit) & 1 != 0;
+            if !is_match {
+                // Literal byte.
+                if pos == CHUNK_SIZE {
+                    return Err(Error::Corrupt);
+                }
+                out[pos] = body[i];
+                pos += 1;
+                i += 1;
+            } else {
+                // 2-byte little-endian match token.
+                if i + 2 > body.len() {
+                    return Err(Error::Corrupt);
+                }
+                let token = u16::from_le_bytes([body[i], body[i + 1]]);
+                i += 2;
+                // A match token requires that at least one byte has
+                // been emitted in this chunk so that the split can
+                // be computed.
+                if pos == 0 {
+                    return Err(Error::Corrupt);
+                }
+                let (_off_bits, length_bits) = split_for_pos(pos);
+                let length_mask: u16 = (1u16 << length_bits) - 1;
+                let length = ((token & length_mask) as usize) + 3;
+                let offset = ((token >> length_bits) as usize) + 1;
+                if offset > pos {
+                    return Err(Error::InvalidDistance);
+                }
+                if pos + length > CHUNK_SIZE {
+                    return Err(Error::Corrupt);
+                }
+                if length <= 8 && offset >= 8 && pos + 8 <= CHUNK_SIZE {
+                    // Short matches dominate: one fixed 8-byte move beats
+                    // a call to a variable-length copy. It may spill
+                    // past the match into bytes not decoded yet.
+                    out.copy_within(pos - offset..pos - offset + 8, pos);
+                } else if length <= 16 && offset >= 16 && pos + 16 <= CHUNK_SIZE {
+                    out.copy_within(pos - offset..pos - offset + 16, pos);
+                } else {
+                    lz_copy(out, pos, offset, length);
+                }
+                pos += length;
+            }
+        }
+    }
+    Ok(pos)
+}
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst`), where the source may overlap what is being
+/// written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
+        }
     }
 }
 
@@ -220,6 +292,17 @@ impl RawDecoder for Decoder {
                     written,
                     done: false,
                 });
+            }
+
+            if self.phase == Phase::HeaderLow {
+                match self.decode_direct(input, &mut consumed, output, &mut written) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        self.poisoned = true;
+                        return Err(e);
+                    }
+                }
             }
 
             match self.phase {
@@ -278,16 +361,11 @@ impl RawDecoder for Decoder {
                     body_remaining -= take as u16;
                     if body_remaining == 0 {
                         // Whole body in chunk_buf — decode it.
-                        let res = if compressed {
-                            self.decode_compressed_chunk()
-                        } else {
-                            self.decode_uncompressed_chunk()
-                        };
-                        if let Err(e) = res {
+                        if let Err(e) = self.decode_into_buf(None, compressed) {
                             self.poisoned = true;
                             return Err(e);
                         }
-                        self.phase = if self.out_buf.is_empty() {
+                        self.phase = if self.out_len == 0 {
                             // Empty chunk produces no output; loop to
                             // read the next header.
                             Phase::HeaderLow
@@ -350,7 +428,7 @@ impl RawDecoder for Decoder {
 
     fn raw_reset(&mut self) {
         self.chunk_buf.clear();
-        self.out_buf.clear();
+        self.out_len = 0;
         self.out_idx = 0;
         self.phase = Phase::HeaderLow;
         self.poisoned = false;

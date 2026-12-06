@@ -32,12 +32,38 @@ const MIN_MATCH: usize = 3;
 /// cache-friendly.
 const HASH_LOG: u32 = 12;
 const HASH_TABLE_SIZE: usize = 1 << HASH_LOG;
-const HASH_EMPTY: i32 = -1;
 
+/// The 3 bytes at `buf[pos..pos + 3]`, little-endian.
 #[inline]
-fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
-    let v = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16);
+fn read3(buf: &[u8], pos: usize) -> u32 {
+    let b = &buf[pos..pos + 3];
+    (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16)
+}
+
+/// Hash-table slot for the 3 bytes `v` (see [`read3`]).
+#[inline]
+fn hash3(v: u32) -> usize {
     ((v.wrapping_mul(2_654_435_761)) >> (32 - HASH_LOG)) as usize
+}
+
+/// Length of the common run of `buf[a..]` and `buf[b..]`, capped at `max`
+/// (`a < b`, `b + max <= buf.len()`). Compares 8 bytes at a time.
+#[inline]
+fn match_len(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
+    let mut n = 0;
+    while n + 8 <= max {
+        let x = u64::from_le_bytes(buf[a + n..a + n + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(buf[b + n..b + n + 8].try_into().unwrap());
+        let d = x ^ y;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && buf[a + n] == buf[b + n] {
+        n += 1;
+    }
+    n
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,10 +119,13 @@ impl Encoder {
         // the same allocation when done (it would be cleared on reset
         // anyway).
         let buf = core::mem::take(&mut self.input);
+        // Shared by every chunk; see `compress_chunk_body`.
+        let mut table = vec![0usize; HASH_TABLE_SIZE];
+        let mut body = Vec::with_capacity(CHUNK_SIZE + 32);
         while i < buf.len() {
             let end = (i + CHUNK_SIZE).min(buf.len());
             let chunk = &buf[i..end];
-            self.emit_chunk(chunk);
+            self.emit_chunk(chunk, i, &mut table, &mut body);
             i = end;
         }
         // Per MS-XCA the stream is terminated by either end-of-input or
@@ -110,10 +139,15 @@ impl Encoder {
     /// Emit one chunk's header + body. Tries the compressed body first;
     /// if the compressed body would be no smaller than the raw bytes,
     /// falls back to an uncompressed chunk.
-    fn emit_chunk(&mut self, chunk: &[u8]) {
+    fn emit_chunk(
+        &mut self,
+        chunk: &[u8],
+        base: usize,
+        table: &mut [usize],
+        compressed_body: &mut Vec<u8>,
+    ) {
         // Compressed body candidate.
-        let mut compressed_body: Vec<u8> = Vec::with_capacity(chunk.len() + 16);
-        let compressible = compress_chunk_body(chunk, &mut compressed_body);
+        let compressible = compress_chunk_body(chunk, base, table, compressed_body);
         // Only accept the compressed form if it actually shrinks the
         // chunk. Uncompressed body is `chunk.len()` bytes; compressed
         // is `compressed_body.len()` bytes.
@@ -125,7 +159,7 @@ impl Encoder {
             let hdr: u16 = 0xB000 | ((body_size as u16) - 1);
             self.encoded.push((hdr & 0xFF) as u8);
             self.encoded.push((hdr >> 8) as u8);
-            self.encoded.extend_from_slice(&compressed_body);
+            self.encoded.extend_from_slice(compressed_body);
         } else {
             // Uncompressed: signature 0b011, compressed flag 0, size =
             // chunk.len() - 1.
@@ -231,30 +265,23 @@ impl RawEncoder for Encoder {
 ///
 /// On `false` return `out` may contain partial data; the caller is
 /// expected to discard it.
-fn compress_chunk_body(chunk: &[u8], out: &mut Vec<u8>) -> bool {
+///
+/// `table` maps a 3-byte-prefix hash to `1 +` the position (in the whole
+/// input; the chunk starts at `base`) last seen with it. Entries from
+/// earlier chunks read as empty, so it need not be cleared per chunk.
+fn compress_chunk_body(chunk: &[u8], base: usize, table: &mut [usize], out: &mut Vec<u8>) -> bool {
     out.clear();
     if chunk.is_empty() {
         return true;
     }
 
-    // Hash table mapping 3-byte-prefix hash → last position seen.
-    // Sentinel HASH_EMPTY = -1.
-    let mut hash_table: Vec<i32> = vec![HASH_EMPTY; HASH_TABLE_SIZE];
     let n = chunk.len();
 
-    // Buffer tokens for one flag group (up to 8); flag byte is written
-    // first, then the tokens.
-    let mut group: Vec<u8> = Vec::with_capacity(8 * 2 + 1);
+    // Tokens go straight into `out`, after a placeholder for their
+    // group's flag byte (at `flag_pos`), filled in when the group ends.
     let mut flag: u8 = 0;
     let mut group_count: u32 = 0;
-
-    // Helper that finalises the current 8-token group and writes it
-    // into `out`. Returns false if the body would no longer fit.
-    let flush_group = |out: &mut Vec<u8>, flag: u8, group: &[u8]| -> bool {
-        out.push(flag);
-        out.extend_from_slice(group);
-        out.len() <= CHUNK_SIZE
-    };
+    let mut flag_pos = 0;
 
     let mut i: usize = 0;
 
@@ -268,33 +295,34 @@ fn compress_chunk_body(chunk: &[u8], out: &mut Vec<u8>) -> bool {
             let (off_bits, length_bits) = split_for_pos(pos_for_split);
             let max_offset: usize = 1 << off_bits;
             let max_length: usize = (1usize << length_bits) + 2; // 3 + (2^L - 1)
-            let h = hash3(chunk[i], chunk[i + 1], chunk[i + 2]);
-            let prev = hash_table[h];
-            if prev >= 0 {
-                let prev_pos = prev as usize;
-                if prev_pos < i {
-                    let dist = i - prev_pos;
-                    if dist >= 1 && dist <= max_offset && dist <= i {
-                        // LZNT1 allows self-overlap (length > offset);
-                        // the decoder copies byte-by-byte from the
-                        // emitted output so we model that by indexing
-                        // `prev_pos + (len % dist)` in the source.
-                        let real_limit = (n - i).min(max_length);
-                        let mut len = 0usize;
-                        while len < real_limit && chunk[i + len] == chunk[prev_pos + (len % dist)] {
-                            len += 1;
-                        }
-                        if len >= MIN_MATCH {
-                            best_len = len;
-                            best_off = dist;
-                        }
-                    }
-                }
+            let v = read3(chunk, i);
+            let h = hash3(v);
+            let prev = table[h];
+            table[h] = base + i + 1;
+            // A usable candidate is in range and starts with the same 3
+            // bytes. Test all of that with one branch: on incompressible
+            // input the separate tests each mispredict often.
+            let p = if prev > base { prev - base - 1 } else { i };
+            let dist = i - p;
+            let miss = (read3(chunk, p) ^ v)
+                | (((dist == 0) as u32) << 24)
+                | (((dist > max_offset) as u32) << 25);
+            if miss == 0 {
+                // LZNT1 allows self-overlap (length > offset): the
+                // decoder copies from its own output, which repeats the
+                // `dist`-byte source, and so does comparing against the
+                // input `dist` bytes back.
+                let real_limit = (n - i).min(max_length);
+                best_len = MIN_MATCH
+                    + match_len(chunk, p + MIN_MATCH, i + MIN_MATCH, real_limit - MIN_MATCH);
+                best_off = dist;
             }
-            // Update hash table with current position regardless.
-            hash_table[h] = i as i32;
         }
 
+        if group_count == 0 {
+            flag_pos = out.len();
+            out.push(0);
+        }
         if best_len >= MIN_MATCH {
             // Match token: 2 bytes little-endian. Use the same `pos`
             // the decoder will compute (bytes emitted before this
@@ -304,8 +332,7 @@ fn compress_chunk_body(chunk: &[u8], out: &mut Vec<u8>) -> bool {
             let off_code = (best_off - 1) as u16;
             let len_code = (best_len - MIN_MATCH) as u16;
             let token: u16 = (off_code << length_bits) | len_code;
-            group.push((token & 0xFF) as u8);
-            group.push((token >> 8) as u8);
+            out.extend_from_slice(&token.to_le_bytes());
             flag |= 1u8 << group_count;
             group_count += 1;
             // Insert hash entries for the bytes we skipped over (so
@@ -313,32 +340,33 @@ fn compress_chunk_body(chunk: &[u8], out: &mut Vec<u8>) -> bool {
             let match_end = i + best_len;
             let mut j = i + 1;
             while j + MIN_MATCH <= match_end && j + MIN_MATCH <= n {
-                let h2 = hash3(chunk[j], chunk[j + 1], chunk[j + 2]);
-                hash_table[h2] = j as i32;
+                let h2 = hash3(read3(chunk, j));
+                table[h2] = base + j + 1;
                 j += 1;
             }
             i = match_end;
         } else {
             // Literal: bit stays 0 in the flag byte; just append the
             // raw byte to the current group.
-            group.push(chunk[i]);
+            out.push(chunk[i]);
             group_count += 1;
             i += 1;
         }
 
         if group_count == 8 {
-            if !flush_group(out, flag, &group) {
+            // The body would no longer fit: give up.
+            out[flag_pos] = flag;
+            if out.len() > CHUNK_SIZE {
                 return false;
             }
             flag = 0;
             group_count = 0;
-            group.clear();
         }
     }
 
     // Flush the final partial group (if any).
-    if group_count > 0 && !flush_group(out, flag, &group) {
-        return false;
+    if group_count > 0 {
+        out[flag_pos] = flag;
     }
 
     out.len() <= CHUNK_SIZE
