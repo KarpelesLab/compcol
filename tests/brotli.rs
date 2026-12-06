@@ -1170,3 +1170,64 @@ fn unflushed_stream_is_unchanged() {
     flush_finish(&mut enc, 4096, &mut wire);
     assert_eq!(wire, whole);
 }
+
+// ─── stored (uncompressed) meta-blocks ──────────────────────────────────
+
+/// Bytes from a fixed LCG: incompressible to brotli.
+fn lcg_noise(n: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed;
+    (0..n)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 24) as u8
+        })
+        .collect()
+}
+
+/// Incompressible input is stored, not expanded: at most the 3-byte
+/// stored meta-block header per 64 KiB block, plus the stream header and
+/// the empty last meta-block.
+#[test]
+fn incompressible_input_is_stored_not_expanded() {
+    for &n in &[1usize, 2, 100, 4096, 65_535, 65_536, 65_537, 200_000] {
+        let input = lcg_noise(n, 0x5EED_0000 ^ n as u32);
+        for q in [0u8, 1, 4, 6, 9, 11] {
+            let encoded = encode_at_quality(&input, q);
+            let blocks = n.div_ceil(65_536);
+            assert!(
+                encoded.len() <= n + 3 * blocks + 2,
+                "q{q} n={n}: {} bytes",
+                encoded.len()
+            );
+            for (in_chunk, out_chunk) in [(1 << 20, 1 << 20), (7, 13), (1, 1)] {
+                if n > 70_000 && in_chunk == 1 {
+                    continue;
+                }
+                let decoded = decode_chunked(&encoded, in_chunk, out_chunk).unwrap();
+                assert!(decoded == input, "q{q} n={n} chunks {in_chunk}/{out_chunk}");
+            }
+        }
+    }
+}
+
+/// Stored and compressed meta-blocks interleave: compressed blocks after
+/// a stored one see the right literal context (the stored bytes) and
+/// the right output count for dictionary distances.
+#[test]
+fn stored_and_compressed_blocks_interleave() {
+    let text = mixed_corpus();
+    let mut input = Vec::new();
+    for i in 0..3u32 {
+        input.extend_from_slice(&lcg_noise(70_000, i));
+        input.extend_from_slice(&text);
+        input.extend_from_slice(b"The time of the people, and the world. ");
+    }
+    for q in [0u8, 4, 6, 9] {
+        let encoded = encode_at_quality(&input, q);
+        assert!(encoded.len() < input.len(), "q{q}");
+        let decoded = decode_chunked(&encoded, 1 << 20, 1 << 20).unwrap();
+        assert!(decoded == input, "q{q}");
+        let decoded = decode_chunked(&encoded, 997, 4096).unwrap();
+        assert!(decoded == input, "q{q} chunked");
+    }
+}

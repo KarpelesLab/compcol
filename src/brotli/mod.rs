@@ -504,6 +504,10 @@ impl Encoder {
         let block = &self.pending[start..start + mlen];
         let prev_out1 = self.prev_out1;
         let prev_out2 = self.prev_out2;
+        // Where the block starts, to fall back to a stored block below.
+        let start_bytes = self.out.len();
+        let start_bw = self.bw.clone();
+        let start_ring = self.ring;
         encode_meta_block(
             &mut self.bw,
             &mut self.out,
@@ -518,6 +522,24 @@ impl Encoder {
             self.params,
             scratch,
         );
+        // Incompressible data (random, already-compressed) comes out of
+        // the compressed path slightly larger than it went in; store it
+        // instead when that is strictly smaller. A stored meta-block
+        // leaves the distance ring alone, so the ring goes back to its
+        // state at the block start.
+        let start_bit = start_bytes as u64 * 8 + start_bw.pending_bits() as u64;
+        let compressed_end = self.out.len() as u64 * 8 + self.bw.pending_bits() as u64;
+        if stored_block_end(start_bit, mlen, is_last) < compressed_end {
+            self.out.truncate(start_bytes);
+            self.bw = start_bw;
+            self.ring = start_ring;
+            write_stored_block(
+                &mut self.bw,
+                &mut self.out,
+                &self.pending[start..start + mlen],
+                is_last,
+            );
+        }
         // Carry the last two output bytes of this block into the next
         // block's literal-context state (mirrors the decoder's p1/p2).
         let end = start + mlen;
@@ -1315,6 +1337,42 @@ fn plan_commands(
         emitted == mlen,
         "command emission ({emitted}) does not match mlen ({mlen})"
     );
+}
+
+/// Bit position at which [`write_stored_block`] would end if it started
+/// at bit `start_bit` of the stream.
+fn stored_block_end(start_bit: u64, mlen: usize, is_last: bool) -> u64 {
+    // ISLAST, MNIBBLES, MLEN-1, ISUNCOMPRESSED; zero bits to the byte
+    // boundary; the bytes.
+    let mut end = (start_bit + 20).next_multiple_of(8) + mlen as u64 * 8;
+    if is_last {
+        // ISLAST, ISLASTEMPTY, padding.
+        end = (end + 2).next_multiple_of(8);
+    }
+    end
+}
+
+/// Write `payload` (1..=MAX_BLOCK bytes) as an uncompressed meta-block
+/// (RFC 7932 §9.2: ISUNCOMPRESSED = 1, padding to a byte boundary, then
+/// the bytes). A stored meta-block cannot carry ISLAST, so when `is_last`
+/// an empty last meta-block (ISLAST = 1, ISLASTEMPTY = 1) follows it.
+fn write_stored_block(bw: &mut BitWriter, out: &mut Vec<u8>, payload: &[u8], is_last: bool) {
+    debug_assert!((1..=MAX_BLOCK).contains(&payload.len()));
+    // ISLAST = 0
+    bw.write(0, 1, out);
+    // MNIBBLES = 0 → 4 nibbles
+    bw.write(0, 2, out);
+    // MLEN - 1 in 16 bits
+    bw.write(payload.len() as u32 - 1, 16, out);
+    // ISUNCOMPRESSED = 1
+    bw.write(1, 1, out);
+    bw.align(out);
+    out.extend_from_slice(payload);
+    if is_last {
+        // ISLAST = 1, ISLASTEMPTY = 1
+        bw.write(0b11, 2, out);
+        bw.align(out);
+    }
 }
 
 /// Build the meta-block header bits *up to but not including* the
