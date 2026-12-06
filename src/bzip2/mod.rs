@@ -72,11 +72,15 @@ mod encoder;
 mod huffman;
 mod mtf;
 // The MTF list operations are shared with the standalone `mtf` codec.
+// Included by path rather than `use`d so bzip2 builds without `mtf`.
 #[path = "../mtf/ops.rs"]
+#[allow(clippy::duplicate_mod)]
 mod mtf_ops;
 mod rle;
-// The rotation sort is shared with the standalone `bwt` codec.
+// The rotation sort is shared with the standalone `bwt` codec, and
+// included by path so bzip2 builds without `bwt`.
 #[path = "../bwt/sais.rs"]
+#[allow(clippy::duplicate_mod)]
 mod sais;
 
 // Silence "unused" if a downstream branch ever decouples; the public

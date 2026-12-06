@@ -189,9 +189,9 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
     sa.fill(0);
     bucket_ends(&counts, &mut bkt);
     let mut n1 = 0usize;
-    for i in 1..n {
+    for (i, c) in t.iter().enumerate().skip(1) {
         if ty.lms(i) {
-            let c = t[i].ix();
+            let c = c.ix();
             bkt[c] -= 1;
             sa[bkt[c] as usize] = i as u32;
             n1 += 1;
@@ -404,7 +404,7 @@ mod tests {
     fn smallest_period(b: &[u8]) -> usize {
         let n = b.len();
         (1..=n)
-            .find(|&p| n % p == 0 && (p..n).all(|i| b[i] == b[i - p]))
+            .find(|&p| n.is_multiple_of(p) && (p..n).all(|i| b[i] == b[i - p]))
             .unwrap()
     }
 

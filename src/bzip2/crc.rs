@@ -83,8 +83,8 @@ impl Crc32 {
     /// Feed a slice of bytes through the register.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         let mut s = self.state;
-        let mut chunks = bytes.chunks_exact(8);
-        for c in &mut chunks {
+        let (chunks, rest) = bytes.as_chunks::<8>();
+        for c in chunks {
             let w = s ^ u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
             s = TABLES[7][(w >> 24) as usize]
                 ^ TABLES[6][((w >> 16) & 0xFF) as usize]
@@ -95,7 +95,7 @@ impl Crc32 {
                 ^ TABLES[1][c[6] as usize]
                 ^ TABLES[0][c[7] as usize];
         }
-        for &b in chunks.remainder() {
+        for &b in rest {
             // Non-reflected (MSB-first) byte-at-a-time update.
             let idx = ((s >> 24) ^ b as u32) & 0xFF;
             s = (s << 8) ^ TABLE[idx as usize];
