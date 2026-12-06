@@ -274,6 +274,13 @@ pub trait Encoder {
 /// without an intervening [`reset`](Decoder::reset) are unspecified and may
 /// return further errors. Some decoders (deflate, zlib, gzip, …) explicitly
 /// track a poison flag and return [`Error::Corrupt`] until reset.
+///
+/// ## Output buffer contents
+///
+/// Only `output[..written]` holds decoded bytes after a call. A decoder
+/// may use the rest of `output` as scratch space (fast copy paths write
+/// whole words and can overshoot by a few bytes), so do not keep data you
+/// need in the part of the buffer beyond `written`.
 pub trait Decoder {
     fn decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<(Progress, Status), Error>;
     fn finish(&mut self, output: &mut [u8]) -> Result<(Progress, Status), Error>;
