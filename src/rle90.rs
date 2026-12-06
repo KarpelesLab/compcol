@@ -183,6 +183,26 @@ impl Encoder {
     }
 }
 
+/// How many of the first `max` bytes of `data` equal `b`, in a row.
+#[inline]
+fn equal_prefix(data: &[u8], b: u8, max: usize) -> usize {
+    let max = max.min(data.len());
+    let splat = u64::from(b) * 0x0101_0101_0101_0101;
+    let mut n = 0;
+    while n + 8 <= max {
+        let w = u64::from_le_bytes(data[n..n + 8].try_into().unwrap_or([0; 8]));
+        let d = w ^ splat;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && data[n] == b {
+        n += 1;
+    }
+    n
+}
+
 impl RawEncoder for Encoder {
     fn raw_encode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let mut consumed = 0usize;
@@ -193,25 +213,44 @@ impl RawEncoder for Encoder {
             written += self.drain_pending(&mut output[written..]);
         }
 
-        while consumed < input.len() {
-            // Bound how much `pending` grows per call: if the queue is
-            // already as long as the remaining output room, stop feeding
-            // and let the caller drain.
-            if self.pending.len().saturating_sub(self.head) >= output.len().saturating_sub(written)
-            {
-                if written < output.len() {
-                    written += self.drain_pending(&mut output[written..]);
+        // Feed until what this call has produced overflows `output` (so the
+        // queue left behind is bounded by one input byte's expansion), and
+        // only then copy it out, rather than draining after every byte.
+        let room = output.len() - written;
+        while consumed < input.len() && self.pending.len() - self.head <= room {
+            let b = input[consumed];
+            match self.run {
+                Some((byte, count)) if byte == b && count < MAX_RUN => {
+                    // Extending a run queues nothing, so take every equal
+                    // byte it can still absorb at once.
+                    let more = equal_prefix(&input[consumed..], b, MAX_RUN - count);
+                    self.run = Some((byte, count + more));
+                    consumed += more;
                 }
-                if self.head < self.pending.len() {
-                    break;
+                Some((byte, 1)) if byte != b && byte != FLAG => {
+                    // A stretch where every byte differs from the next: each
+                    // feed would flush the previous byte as a plain literal
+                    // and start a new 1-byte run. Do the whole stretch, up to
+                    // where the queue check above would stop feeding.
+                    let queued = self.pending.len() - self.head;
+                    let max = (room + 1 - queued).min(input.len() - consumed);
+                    let rest = &input[consumed..consumed + max];
+                    let mut prev = byte;
+                    let mut m = 0;
+                    while m < max && rest[m] != prev && prev != FLAG {
+                        prev = rest[m];
+                        m += 1;
+                    }
+                    // Literals flushed: `byte`, then all but the last fed.
+                    self.pending.push(byte);
+                    self.pending.extend_from_slice(&rest[..m - 1]);
+                    self.run = Some((prev, 1));
+                    consumed += m;
                 }
-            }
-
-            self.feed(input[consumed]);
-            consumed += 1;
-
-            if self.head < self.pending.len() && written < output.len() {
-                written += self.drain_pending(&mut output[written..]);
+                _ => {
+                    self.feed(b);
+                    consumed += 1;
+                }
             }
         }
 
