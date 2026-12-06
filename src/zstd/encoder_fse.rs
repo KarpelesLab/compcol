@@ -170,18 +170,22 @@ impl FseEncoder {
     /// One FSE encoding step. Returns the new state.
     #[inline(always)]
     pub fn encode_symbol(&self, state: u16, symbol: usize, writer: &mut RevBitWriter) -> u16 {
+        let (next, bits, nb) = self.step(state, symbol);
+        writer.write_bits(bits, nb);
+        next
+    }
+
+    /// One FSE encoding step without writing: `(new_state, bits, bit_count)`,
+    /// with `bits < 1 << bit_count` and `bit_count <= accuracy_log`.
+    #[inline(always)]
+    pub fn step(&self, state: u16, symbol: usize) -> (u16, u64, u32) {
         let tt = self.symbol_tt[symbol];
         // Reference algorithm operates on states in [table_size, 2*table_size).
         let s_enc = state as i32 + (1i32 << self.accuracy_log);
         let nb_bits_out = ((s_enc + tt.delta_nb_bits) >> 16) as u32;
-        let to_write = if nb_bits_out == 0 {
-            0
-        } else {
-            (s_enc as u64) & ((1u64 << nb_bits_out) - 1)
-        };
-        writer.write_bits(to_write, nb_bits_out);
+        let bits = (s_enc as u64) & ((1u64 << nb_bits_out) - 1);
         let idx = ((s_enc >> nb_bits_out) + tt.delta_find_state) as usize;
-        self.state_table[idx]
+        (self.state_table[idx], bits, nb_bits_out)
     }
 
     /// Write out the final state as `accuracy_log` bits. The decoder will

@@ -50,10 +50,20 @@ impl RevBitWriter {
         self.n_bits += n;
     }
 
+    /// Add the `n` bits of `value` (`value < 1 << n`) without flushing:
+    /// the caller keeps the pending total at 64 bits or less between
+    /// [`Self::flush`] calls.
+    #[inline(always)]
+    pub fn add_bits(&mut self, value: u64, n: u32) {
+        debug_assert!(self.n_bits + n <= 64 && (n == 64 || value >> n == 0));
+        self.acc |= value.wrapping_shl(self.n_bits);
+        self.n_bits += n;
+    }
+
     /// Move the whole bytes of the accumulator to the buffer (at most 7
     /// bits stay pending).
     #[inline(always)]
-    fn flush(&mut self) {
+    pub fn flush(&mut self) {
         let nb = (self.n_bits >> 3) as usize;
         let len = self.buf.len();
         // One fixed-size copy, then keep only the whole bytes.

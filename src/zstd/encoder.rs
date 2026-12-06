@@ -828,18 +828,29 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
         let (lc, le_bits, le_val) = ll_code(s.literal_length);
         let (mc, me_bits, me_val) = ml_code(s.match_length);
         let (oc, oe_bits, oe_val) = of_code(s.offset_value);
+        // At most 7 bits are pending here. The state transitions take at
+        // most 9 + 9 + 8 bits and the LL and ML extra bits at most 16 + 15
+        // (matches stop at 65535 bytes): 64 in all, then a flush; the offset
+        // extra bits (under 25: distances stay below 16 MiB) after it.
         if i != n_seq - 1 {
-            of_state = of_enc.encode_symbol(of_state, oc as usize, &mut writer);
-            ml_state = ml_enc.encode_symbol(ml_state, mc as usize, &mut writer);
-            ll_state = ll_enc.encode_symbol(ll_state, lc as usize, &mut writer);
+            let (s, b, n) = of_enc.step(of_state, oc as usize);
+            of_state = s;
+            writer.add_bits(b, n);
+            let (s, b, n) = ml_enc.step(ml_state, mc as usize);
+            ml_state = s;
+            writer.add_bits(b, n);
+            let (s, b, n) = ll_enc.step(ll_state, lc as usize);
+            ll_state = s;
+            writer.add_bits(b, n);
         }
-        // Extras: decoder reads OF, ML, LL — write LL, ML, OF (the first two
-        // in one go: at most 16 + 16 bits).
-        writer.write_bits(
+        // Extras: decoder reads OF, ML, LL — write LL, ML, OF.
+        writer.add_bits(
             u64::from(le_val) | u64::from(me_val) << le_bits,
             le_bits + me_bits,
         );
-        writer.write_bits(u64::from(oe_val), oe_bits);
+        writer.flush();
+        writer.add_bits(u64::from(oe_val), oe_bits);
+        writer.flush();
     }
 
     // Write final FSE states (decoder reads these via init in order
