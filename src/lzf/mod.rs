@@ -85,11 +85,37 @@ const CHUNK: usize = 32 * 1024;
 /// sliding (and rebasing the hash table) happens once per this many bytes.
 const SLIDE: usize = 64 * 1024;
 
-/// Hash of the 3 bytes at `buf[pos..pos + 3]`.
+/// The 3 bytes at `buf[pos..pos + 3]`, little-endian.
 #[inline]
-fn hash3(buf: &[u8], pos: usize) -> usize {
-    let v = (buf[pos] as u32) | ((buf[pos + 1] as u32) << 8) | ((buf[pos + 2] as u32) << 16);
+fn read3(buf: &[u8], pos: usize) -> u32 {
+    let b = &buf[pos..pos + 3];
+    (b[0] as u32) | ((b[1] as u32) << 8) | ((b[2] as u32) << 16)
+}
+
+/// Hash-table slot for the 3 bytes `v` (see [`read3`]).
+#[inline]
+fn hash(v: u32) -> usize {
     (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
+}
+
+/// Length of the common run of `buf[a..]` and `buf[b..]`, capped at `max`
+/// (`b + max <= buf.len()`, `a < b`). Compares 8 bytes at a time.
+#[inline]
+fn match_len(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
+    let mut n = 0;
+    while n + 8 <= max {
+        let x = u64::from_le_bytes(buf[a + n..a + n + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(buf[b + n..b + n + 8].try_into().unwrap());
+        let d = x ^ y;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && buf[a + n] == buf[b + n] {
+        n += 1;
+    }
+    n
 }
 
 /// Streaming LZF encoder.
@@ -167,7 +193,7 @@ impl Encoder {
         } else {
             end.saturating_sub(MAX_MATCH)
         };
-        let win = &self.win;
+        let win: &[u8] = &self.win;
         let table = &mut self.table;
         let out = &mut self.out;
         let mut ip = self.pos;
@@ -175,29 +201,34 @@ impl Encoder {
 
         while ip < limit {
             if ip + MIN_MATCH <= end {
-                let h = hash3(win, ip);
+                let v = read3(win, ip);
+                let h = hash(v);
                 let cand = table[h] as usize;
                 table[h] = ip as u32 + 1;
-                if cand != 0 {
-                    let r = cand - 1;
-                    let off = ip - r - 1;
-                    if off < WINDOW && win[r..r + MIN_MATCH] == win[ip..ip + MIN_MATCH] {
-                        let maxlen = MAX_MATCH.min(end - ip);
-                        let mut len = MIN_MATCH;
-                        while len < maxlen && win[r + len] == win[ip + len] {
-                            len += 1;
-                        }
-                        if lit < ip {
-                            emit_literal(&win[lit..ip], out);
-                        }
-                        emit_match(off, len, out);
-                        for p in ip + 1..(ip + len).min(end - (MIN_MATCH - 1)) {
-                            table[hash3(win, p)] = p as u32 + 1;
-                        }
-                        ip += len;
-                        lit = ip;
-                        continue;
+                // Branch once on "is this a match?" rather than on each of
+                // its conditions: on incompressible input the candidate is
+                // usually present and sometimes in range, but almost never
+                // equal, and the separate branches mispredict.
+                let r = cand.wrapping_sub(1);
+                let off = ip.wrapping_sub(cand);
+                // Zero only for a usable candidate whose 3 bytes match.
+                let miss = (read3(win, r.min(ip)) ^ v)
+                    | (((cand == 0) as u32) << 24)
+                    | (((off >= WINDOW) as u32) << 25);
+                if miss == 0 {
+                    let maxlen = MAX_MATCH.min(end - ip);
+                    let len = MIN_MATCH
+                        + match_len(win, r + MIN_MATCH, ip + MIN_MATCH, maxlen - MIN_MATCH);
+                    if lit < ip {
+                        emit_literal(&win[lit..ip], out);
                     }
+                    emit_match(off, len, out);
+                    for p in ip + 1..(ip + len).min(end - (MIN_MATCH - 1)) {
+                        table[hash(read3(win, p))] = p as u32 + 1;
+                    }
+                    ip += len;
+                    lit = ip;
+                    continue;
                 }
             }
             ip += 1;
@@ -340,9 +371,15 @@ impl Decoder {
         }
     }
 
-    /// Append `data` to the history ring.
+    /// Append `data` to the history ring. Only the last [`WINDOW`] bytes
+    /// can ever be referenced, so anything before them is skipped.
     fn push_hist(&mut self, mut data: &[u8]) {
         self.filled = (self.filled + data.len()).min(WINDOW);
+        if data.len() > WINDOW {
+            let skip = data.len() - WINDOW;
+            self.hpos = (self.hpos + skip) & (WINDOW - 1);
+            data = &data[skip..];
+        }
         while !data.is_empty() {
             let n = data.len().min(WINDOW - self.hpos);
             self.hist[self.hpos..self.hpos + n].copy_from_slice(&data[..n]);
@@ -351,27 +388,138 @@ impl Decoder {
         }
     }
 
+    /// Copy `out.len()` bytes that start `back` bytes before the ring's
+    /// write position (`out.len() <= back <= WINDOW`) into `out`, without
+    /// touching the ring.
+    fn read_hist(&self, back: usize, out: &mut [u8]) {
+        let src = (self.hpos + WINDOW - back) & (WINDOW - 1);
+        let a = out.len().min(WINDOW - src);
+        let (head, tail) = out.split_at_mut(a);
+        head.copy_from_slice(&self.hist[src..src + a]);
+        tail.copy_from_slice(&self.hist[..tail.len()]);
+    }
+
     /// Copy as much of the pending match as fits into `output`.
     fn copy_match(&mut self, output: &mut [u8]) -> usize {
-        let mut op = 0;
-        while self.mlen > 0 && op < output.len() {
-            let src = (self.hpos + WINDOW - self.mdist) & (WINDOW - 1);
-            // At most `mdist` bytes per step, so every byte read is already
-            // in the ring, and never across the ring's end on either side.
-            let n = self
-                .mlen
-                .min(output.len() - op)
-                .min(self.mdist)
-                .min(WINDOW - src)
-                .min(WINDOW - self.hpos);
-            output[op..op + n].copy_from_slice(&self.hist[src..src + n]);
-            self.hist.copy_within(src..src + n, self.hpos);
-            self.hpos = (self.hpos + n) & (WINDOW - 1);
-            self.mlen -= n;
-            op += n;
+        let total = self.mlen.min(output.len());
+        if total == 0 {
+            return 0;
         }
-        self.filled = (self.filled + op).min(WINDOW);
-        op
+        let out = &mut output[..total];
+        // The first `mdist` bytes come from the ring; the rest repeat them.
+        let first = total.min(self.mdist);
+        self.read_hist(self.mdist, &mut out[..first]);
+        lz_copy(out, first, self.mdist, total - first);
+        self.push_hist(out);
+        self.mlen -= total;
+        total
+    }
+
+    /// Decode whole tokens straight into `output` while every token is sure
+    /// to fit in both buffers, then fold what was written into the ring.
+    /// Only called with no token in progress.
+    fn decode_fast(
+        &mut self,
+        input: &[u8],
+        ip: &mut usize,
+        output: &mut [u8],
+        op: &mut usize,
+    ) -> Result<(), Error> {
+        let base = *op;
+        let mut i = *ip;
+        let mut o = *op;
+        let mut res = Ok(());
+        // A literal token is at most 1 + MAX_LITERAL bytes of input, a
+        // match at most 3; a token writes at most MAX_MATCH bytes.
+        // The extra [`SLACK`] lets copies run in fixed-size chunks that may
+        // spill past the token's end (into bytes a later token or the
+        // caller overwrites).
+        while input.len() - i > MAX_LITERAL && output.len() - o >= MAX_MATCH + SLACK {
+            let ctrl = input[i] as usize;
+            if ctrl < MAX_LITERAL {
+                let n = ctrl + 1;
+                output[o..o + MAX_LITERAL].copy_from_slice(&input[i + 1..i + 1 + MAX_LITERAL]);
+                i += 1 + n;
+                o += n;
+                continue;
+            }
+            let short = ctrl >> 5;
+            let (len, lo) = if short == 7 {
+                (7 + input[i + 1] as usize, input[i + 2])
+            } else {
+                (short, input[i + 1])
+            };
+            let dist = (((ctrl & 0x1F) << 8) | lo as usize) + 1;
+            let len = len + 2;
+            let back = o - base;
+            if dist > back {
+                // Part (or all) of the source is still in the ring.
+                let in_ring = dist - back;
+                if in_ring > self.filled {
+                    // Report it on this token, as the byte-wise path would.
+                    res = Err(Error::InvalidDistance);
+                    break;
+                }
+                let r = in_ring.min(len);
+                self.read_hist(in_ring, &mut output[o..o + r]);
+                lz_copy(output, o + r, dist, len - r);
+            } else {
+                lz_copy_slack(output, o, dist, len);
+            }
+            i += if short == 7 { 3 } else { 2 };
+            o += len;
+        }
+        self.push_hist(&output[base..o]);
+        *ip = i;
+        *op = o;
+        res
+    }
+}
+
+/// Bytes past a token's end that [`lz_copy_slack`] may overwrite.
+const SLACK: usize = 16;
+
+/// [`lz_copy`] for callers that leave [`SLACK`] spare bytes after the
+/// copy: with a distance of at least `SLACK`, copies whole `SLACK`-byte
+/// chunks (each reading only bytes already final), which beats a
+/// variable-length copy for the short matches that dominate.
+#[inline]
+fn lz_copy_slack(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if dist < SLACK || len > 2 * SLACK {
+        lz_copy(buf, dst, dist, len);
+        return;
+    }
+    let src = dst - dist;
+    let mut k = 0;
+    while k < len {
+        buf.copy_within(src + k..src + k + SLACK, dst + k);
+        k += SLACK;
+    }
+}
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst` unless `len == 0`), where the source may overlap what is being
+/// written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
+        }
     }
 }
 
@@ -402,6 +550,9 @@ impl RawDecoder for Decoder {
                 ip += n;
                 op += n;
                 continue;
+            }
+            if self.hdr_len == 0 {
+                self.decode_fast(input, &mut ip, output, &mut op)?;
             }
             if ip == input.len() {
                 break;
