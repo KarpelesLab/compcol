@@ -296,6 +296,71 @@ pub fn encoded_len(data: &[u8]) -> usize {
     bits.div_ceil(8)
 }
 
+/// The bulk decoding loop of [`decode`] checks every this many codewords
+/// longer than [`ROOT`] resolves whether to switch to [`decode_mixed`].
+const MIX_LONGS: usize = 16;
+/// [`decode_mixed`] checks every this many symbols whether to switch back.
+const MIX_SYMS: usize = 64;
+
+/// Whether `longs` long codewords among `syms` symbols are an even enough
+/// mix (between 1/2 and 7/8) for [`decode_mixed`].
+#[inline(always)]
+fn mixed(longs: usize, syms: usize) -> bool {
+    longs * 2 >= syms && longs * 8 <= syms * 7
+}
+
+/// The bulk loop of [`decode`] for stretches with an even mix of short and
+/// long codewords (binary data), where branching on whether a codeword
+/// fits [`ROOT`] mispredicts all the time: each step looks the codeword up
+/// both ways and picks one without branching. Decodes the same codewords
+/// as the branching loop; returns the updated `(acc, nbits, pos, o)` once
+/// input runs low or the mix tilts.
+#[inline(never)]
+fn decode_mixed(
+    data: &[u8],
+    out: &mut [u8],
+    mut acc: u64,
+    mut nbits: u32,
+    mut pos: usize,
+    mut o: usize,
+) -> Result<(u64, u32, usize, usize), Error> {
+    let mut mark = o;
+    let mut longs = 0usize;
+    while pos + 8 <= data.len() {
+        let w = u64::from_be_bytes(data[pos..pos + 8].try_into().unwrap());
+        acc |= w >> nbits;
+        let take = (63 - nbits) >> 3;
+        pos += take as usize;
+        nbits += take * 8;
+        while nbits >= 30 {
+            let e = ROOT[(acc >> (64 - ROOT_BITS)) as usize];
+            let Some((lsym, llen)) = long_lookup(acc) else {
+                // 30 ones, all of them input: the EOS symbol (no `ROOT`
+                // entry resolves 12 ones).
+                return Err(Error::Corrupt);
+            };
+            let n = e >> 24;
+            let short = n != 0;
+            let syms = if short { e } else { lsym as u32 };
+            let used = if short { (e >> 16) & 0x1f } else { llen };
+            out[o] = syms as u8;
+            out[o + 1] = (syms >> 8) as u8;
+            o += if short { n as usize } else { 1 };
+            acc <<= used;
+            nbits -= used;
+            longs += usize::from(!short);
+        }
+        if o - mark >= MIX_SYMS {
+            if !mixed(longs, o - mark) {
+                break;
+            }
+            mark = o;
+            longs = 0;
+        }
+    }
+    Ok((acc, nbits, pos, o))
+}
+
 /// Huffman-decode `data`. Rejects (RFC 7541 §5.2): padding longer than 7
 /// bits, padding not consisting of EOS-prefix `1`s, and any appearance of
 /// the EOS symbol — all as [`Error::Corrupt`].
@@ -314,6 +379,11 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
 
     // Bulk: refill a word at a time while eight input bytes remain, and
     // decode while at least 30 bits (the longest codeword) are buffered.
+    // Every `MIX_LONGS` codewords longer than [`ROOT`] resolves, check how
+    // many symbols they came among: on an even mix, switch to
+    // [`decode_mixed`] for a while.
+    let mut mark = 0usize;
+    let mut longs = 0usize;
     while pos + 8 <= data.len() {
         let w = u64::from_be_bytes(data[pos..pos + 8].try_into().unwrap());
         acc |= w >> nbits;
@@ -339,6 +409,14 @@ pub fn decode(data: &[u8]) -> Result<Vec<u8>, Error> {
                 o += 1;
                 acc <<= len;
                 nbits -= len;
+                longs += 1;
+                if longs == MIX_LONGS {
+                    if mixed(longs, o - mark) {
+                        (acc, nbits, pos, o) = decode_mixed(data, &mut out, acc, nbits, pos, o)?;
+                    }
+                    mark = o;
+                    longs = 0;
+                }
             }
         }
     }
@@ -622,6 +700,53 @@ mod tests {
             Ok(v) => Some(v),
             Err(Error::Corrupt) => None,
             Err(e) => panic!("unexpected error kind {e:?}"),
+        }
+    }
+
+    /// Long inputs whose short/long codeword mix keeps changing, so the
+    /// bulk loop switches in and out of [`decode_mixed`] at all sorts of
+    /// points; with damage near the end too.
+    #[test]
+    fn mixed_stretches_match_reference() {
+        let table = DecodeTable::build();
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..40 {
+            let mut plain = Vec::new();
+            for _ in 0..12 {
+                let n = (next() % 400) as usize;
+                let kind = next() % 4;
+                for _ in 0..n {
+                    let r = next();
+                    plain.push(match kind {
+                        0 => (r >> 8) as u8,
+                        1 => b"etaoin shrdlu"[(r % 13) as usize],
+                        2 => 0,
+                        _ if r % 2 == 0 => (r >> 8) as u8,
+                        _ => b'e',
+                    });
+                }
+            }
+            let enc = encode(&plain);
+            assert_eq!(decode(&enc).unwrap(), plain);
+            let mut bad = enc.clone();
+            for k in 1..=12.min(bad.len()) {
+                let i = bad.len() - k;
+                bad[i] ^= 1 << (next() % 8);
+                assert_eq!(
+                    outcome(decode(&bad)),
+                    outcome(decode_reference(&table, &bad))
+                );
+                assert_eq!(
+                    outcome(decode(&bad[..i])),
+                    outcome(decode_reference(&table, &bad[..i]))
+                );
+            }
         }
     }
 
