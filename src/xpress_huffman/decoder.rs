@@ -11,7 +11,7 @@
 //!
 //! Multi-block streams are handled inline: when 65,536 output bytes
 //! have been produced for the current block we hand the next 256
-//! bytes to [`super::huffman::build_decode_table`] and restart the
+//! bytes to [`super::huffman::build_decode_table_into`] and restart the
 //! 32-bit register from the bytes immediately following.
 
 extern crate alloc;
@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 use crate::error::Error;
 use crate::traits::{RawDecoder, RawProgress};
 
-use super::huffman::{DecodeTable, build_decode_table, unpack_lengths};
+use super::huffman::{DecodeTable, build_decode_table_into, unpack_lengths};
 
 const BLOCK_OUTPUT_BYTES: usize = 65536;
 /// Maximum back-reference distance. XPRESS-Huffman distances are bounded
@@ -42,6 +42,8 @@ const MIN_BLOCK_BYTES: usize = TABLE_BYTES + 4;
 /// distance bits (≤ 15) always come out of the register, which holds at
 /// least 16 valid bits before each of them.
 const MAX_SYMBOL_INPUT_BYTES: usize = 7;
+/// Code bits resolved by the first-level `fast_table`.
+const FAST_BITS: u32 = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -90,6 +92,13 @@ pub struct Decoder {
 
     // Per-block state, valid only while Phase::Decoding.
     table: Option<Box<DecodeTable>>,
+    /// A finished block's table, kept to be rebuilt for the next block.
+    spare_table: Option<Box<DecodeTable>>,
+    /// First-level lookup on the top [`FAST_BITS`] bits of the register:
+    /// the `table` entry for codes of at most that length (which own every
+    /// full-table slot under the prefix), or `(0, 0)` for "longer: look in
+    /// `table`". Small enough to stay in L1, unlike the 128 KiB `table`.
+    fast_table: Vec<(u16, u8)>,
     next_bits: u32,
     extra_bit_count: i32,
     block_end_emitted: u64,
@@ -123,6 +132,8 @@ impl Decoder {
             total_output: 0,
             output_emitted: 0,
             table: None,
+            spare_table: None,
+            fast_table: Vec::new(),
             next_bits: 0,
             extra_bit_count: 0,
             block_end_emitted: 0,
@@ -171,6 +182,28 @@ impl Decoder {
         self.output_emitted += 1;
     }
 
+    /// Emit `n` bytes copied from `dist` bytes back in `out_history`
+    /// (`1 <= dist <= out_history.len()`), which the copy may overlap:
+    /// the same bytes, in the same places, as `n` calls of
+    /// [`Self::emit_byte`].
+    fn copy_match(&mut self, dist: usize, n: usize) {
+        let h = &mut self.out_history;
+        let start = h.len();
+        let src = start - dist;
+        // `h[src..]` repeats with period `dist`, so each step can copy
+        // everything appended so far: the run doubles until done.
+        while h.len() - start < n {
+            let k = (n - (h.len() - start)).min(h.len() - src);
+            h.extend_from_within(src..src + k);
+        }
+        self.decoded.extend_from_slice(&h[start..]);
+        if h.len() >= 2 * MAX_DISTANCE {
+            let drop = h.len() - MAX_DISTANCE;
+            h.drain(0..drop);
+        }
+        self.output_emitted += n as u64;
+    }
+
     /// Try to start (or restart) a block by parsing the 256-byte length
     /// table and the initial two 16-bit words. Returns `Ok(true)` if the
     /// block was successfully primed, `Ok(false)` if more input is needed
@@ -188,7 +221,25 @@ impl Decoder {
         packed.copy_from_slice(&self.in_buf[self.in_pos..self.in_pos + TABLE_BYTES]);
         self.in_pos += TABLE_BYTES;
         let lengths = unpack_lengths(&packed);
-        self.table = Some(build_decode_table(&lengths)?);
+        // Reuse the previous block's table allocation (128 KiB) if any.
+        let mut table = self
+            .spare_table
+            .take()
+            .unwrap_or_else(|| Box::new([(0u16, 0u8); 1 << 15]));
+        build_decode_table_into(&lengths, &mut table)?;
+        // A code of length `L <= FAST_BITS` fills an aligned run of
+        // `2^(15 - L)` full-table slots, so the run's first slot under
+        // each prefix tells whether the prefix decides the code.
+        self.fast_table.clear();
+        self.fast_table.extend((0..1usize << FAST_BITS).map(|p| {
+            let e = table[p << (15 - FAST_BITS)];
+            if u32::from(e.1) <= FAST_BITS {
+                e
+            } else {
+                (0, 0)
+            }
+        }));
+        self.table = Some(table);
 
         // Prefill the 32-bit register with two 16-bit LE words.
         let lo_a = self.in_buf[self.in_pos] as u32;
@@ -309,7 +360,9 @@ impl Decoder {
             if self.output_emitted >= self.block_end_emitted {
                 // Block boundary: try to start the next block. If input
                 // isn't sufficient yet, exit and wait for more.
-                self.table = None;
+                if let Some(t) = self.table.take() {
+                    self.spare_table = Some(t);
+                }
                 if !self.try_start_block()? {
                     return Ok(Stop::NeedInput);
                 }
@@ -328,8 +381,12 @@ impl Decoder {
                 Some(t) => t,
                 None => return Err(Error::Corrupt),
             };
-            let idx = (self.next_bits >> (32 - 15)) as usize;
-            let (symbol, len) = table[idx];
+            let fast = self.fast_table[(self.next_bits >> (32 - FAST_BITS)) as usize];
+            let (symbol, len) = if fast.1 != 0 {
+                fast
+            } else {
+                table[(self.next_bits >> (32 - 15)) as usize]
+            };
             let len = len as u32;
 
             // Commit point. While more input may still arrive, only consume
@@ -403,14 +460,10 @@ impl Decoder {
             // §2.2.4 only tests `BlockEnd` before each symbol, so a match
             // may run past the block end; the next block's end is then
             // counted from where the match stopped.
-            for _ in 0..match_length {
-                let src = self.out_history.len() - match_offset as usize;
-                let b = self.out_history[src];
-                self.emit_byte(b);
-                if self.output_emitted == self.total_output {
-                    break;
-                }
-            }
+            //
+            // The copy stops early once the expected output is complete.
+            let n = (match_length as u64).min(self.total_output - self.output_emitted) as usize;
+            self.copy_match(match_offset as usize, n);
         }
     }
 }

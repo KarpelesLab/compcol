@@ -395,12 +395,16 @@ fn lz77_parse(data: &[u8], head: &mut [u32], prev: &mut Vec<u32>) -> Vec<Token> 
                 tries += 1;
                 continue;
             }
-            // Compute match length.
-            let mut l = 0usize;
             let max_possible = (data.len() - i).min(MAX_MATCH);
-            while l < max_possible && data[pos + l] == data[i + l] {
-                l += 1;
+            // Only a longer match can replace the best one, and that
+            // needs the byte at `best_len` to agree: check it first.
+            if best_len >= max_possible || data[pos + best_len] != data[i + best_len] {
+                cur = prev[pos];
+                tries += 1;
+                continue;
             }
+            // Compute match length.
+            let l = match_len(data, pos, i, max_possible);
             if l >= MIN_MATCH && l > best_len {
                 best_len = l;
                 best_dist = dist;
@@ -449,6 +453,26 @@ fn lz77_parse(data: &[u8], head: &mut [u32], prev: &mut Vec<u32>) -> Vec<Token> 
         i += 1;
     }
     tokens
+}
+
+/// Length of the common run of `buf[a..]` and `buf[b..]`, capped at `max`
+/// (`a < b`, `b + max <= buf.len()`). Compares 8 bytes at a time.
+#[inline]
+fn match_len(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
+    let mut n = 0;
+    while n + 8 <= max {
+        let x = u64::from_le_bytes(buf[a + n..a + n + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(buf[b + n..b + n + 8].try_into().unwrap());
+        let d = x ^ y;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && buf[a + n] == buf[b + n] {
+        n += 1;
+    }
+    n
 }
 
 fn high_bit_index(v: u32) -> u32 {

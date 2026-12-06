@@ -55,40 +55,55 @@ pub fn pack_lengths(lens: &[u8; NUM_SYMBOLS]) -> [u8; 256] {
 /// Returned table is a `Box<[(u16, u8); 1<<15]>` packed as `(symbol, len)`.
 /// A length of `0` for an entry would mean "no code claims these bits"
 /// — `build_decode_table` rejects such tables as malformed.
+#[cfg(test)]
 pub fn build_decode_table(
     lengths: &[u8; NUM_SYMBOLS],
 ) -> Result<alloc::boxed::Box<DecodeTable>, Error> {
-    // Validate lengths in range.
+    let mut table = alloc::boxed::Box::new([(0u16, 0u8); DECODE_TABLE_SIZE]);
+    build_decode_table_into(lengths, &mut table)?;
+    Ok(table)
+}
+
+/// [`build_decode_table`] into an existing table (so a decoder can reuse
+/// one allocation for every block). On error `table` holds garbage.
+pub fn build_decode_table_into(
+    lengths: &[u8; NUM_SYMBOLS],
+    table: &mut DecodeTable,
+) -> Result<(), Error> {
+    // Validate lengths in range, and that the codes fill the table
+    // exactly: MS-XCA requires `CurrentTableEntry == 2^15` at the end
+    // (so an all-zero length array, filling nothing, is invalid too).
+    let mut per_len = [0usize; MAX_CODE_LEN as usize + 1];
+    let mut filled = 0usize;
     for &l in lengths.iter() {
         if l as u32 > MAX_CODE_LEN {
             return Err(Error::InvalidHuffmanTree);
         }
-    }
-
-    // Empty alphabet: MS-XCA requires the table to be exactly full
-    // (CurrentTableEntry == 2^15) at the end. An all-zero length array
-    // would leave it at 0 → invalid.
-    let mut table = alloc::boxed::Box::new([(0u16, 0u8); DECODE_TABLE_SIZE]);
-    let mut entry: usize = 0;
-    for bit_length in 1..=MAX_CODE_LEN {
-        for symbol in 0..NUM_SYMBOLS as u16 {
-            if lengths[symbol as usize] as u32 == bit_length {
-                let count = 1usize << (MAX_CODE_LEN - bit_length);
-                if entry + count > DECODE_TABLE_SIZE {
-                    return Err(Error::InvalidHuffmanTree);
-                }
-                let value = (symbol, bit_length as u8);
-                for slot in &mut table[entry..entry + count] {
-                    *slot = value;
-                }
-                entry += count;
-            }
+        if l > 0 {
+            per_len[l as usize] += 1;
+            filled += 1 << (MAX_CODE_LEN - l as u32);
         }
     }
-    if entry != DECODE_TABLE_SIZE {
+    if filled != DECODE_TABLE_SIZE {
         return Err(Error::InvalidHuffmanTree);
     }
-    Ok(table)
+    // Entries go out in (length, symbol) order: find where each length's
+    // run of entries starts, then place symbols in ascending order.
+    let mut next = [0usize; MAX_CODE_LEN as usize + 1];
+    let mut entry = 0usize;
+    for bit_length in 1..=MAX_CODE_LEN as usize {
+        next[bit_length] = entry;
+        entry += per_len[bit_length] << (MAX_CODE_LEN as usize - bit_length);
+    }
+    for (symbol, &l) in lengths.iter().enumerate() {
+        if l > 0 {
+            let count = 1usize << (MAX_CODE_LEN - l as u32);
+            let at = next[l as usize];
+            table[at..at + count].fill((symbol as u16, l));
+            next[l as usize] = at + count;
+        }
+    }
+    Ok(())
 }
 
 pub type DecodeTable = [(u16, u8); DECODE_TABLE_SIZE];
@@ -161,84 +176,53 @@ pub fn length_limited_huffman(freqs: &[u32], max_length: u32) -> [u8; NUM_SYMBOL
     // symbol appears, which is its assigned code length.
 
     active.sort_by_key(|&(f, s)| (f, s));
-    let base: Vec<(u32, u32)> = active.iter().map(|&(f, s)| (f, s)).collect();
 
-    // `nodes[l]` is row l (l from 0..max_length). Item: (weight, symbol_bitset_idx)
-    // We track symbol membership via "leaf indices" — each row item is
-    // either a leaf (one symbol) or a package (pair of items from row+1).
-    // To avoid building a tree, we use the standard counting trick:
-    // walk the row 0 selection and increment lengths[sym] for each leaf
-    // encountered.
-
-    // Build rows bottom-up.
-    let mut rows: Vec<Vec<Item>> = Vec::with_capacity(max_length as usize);
-    let leaves: Vec<Item> = base
-        .iter()
-        .map(|&(f, s)| Item {
-            weight: f as u64,
-            leaf: Some(s as u16),
-            children: None,
-        })
-        .collect();
-    rows.push(leaves.clone());
+    // Row 0 is the leaves in weight order. Row `r + 1` merges the leaves
+    // with the packages made by pairing consecutive items of row `r`
+    // (a leaf goes first on a tie). Only whether each merged item is a
+    // leaf is kept: the first `p` packages of a row are made from the
+    // first `2p` items of the row below, so the leaves under the
+    // selected top items can be counted row by row without building
+    // the package trees.
+    let n = active.len();
+    let mut is_leaf: Vec<Vec<bool>> = Vec::with_capacity(max_length as usize);
+    let mut prev: Vec<u64> = active.iter().map(|&(f, _)| f as u64).collect();
+    is_leaf.push(alloc::vec![true; n]);
     for _ in 1..max_length {
-        let prev = rows.last().unwrap();
-        let mut packages: Vec<Item> = Vec::with_capacity(prev.len() / 2);
-        for chunk in prev.chunks(2) {
-            if chunk.len() == 2 {
-                packages.push(Item {
-                    weight: chunk[0].weight + chunk[1].weight,
-                    leaf: None,
-                    children: Some((chunk[0].clone().into(), chunk[1].clone().into())),
-                });
-            }
-        }
-        let mut merged: Vec<Item> = Vec::with_capacity(packages.len() + leaves.len());
+        let packages: Vec<u64> = prev.as_chunks::<2>().0.iter().map(|&[a, b]| a + b).collect();
+        let mut weights = Vec::with_capacity(n + packages.len());
+        let mut leaf = Vec::with_capacity(n + packages.len());
         let (mut i, mut j) = (0usize, 0usize);
-        while i < leaves.len() || j < packages.len() {
-            let take_leaf = match (leaves.get(i), packages.get(j)) {
-                (Some(l), Some(p)) => l.weight <= p.weight,
+        while i < n || j < packages.len() {
+            let take_leaf = match (active.get(i), packages.get(j)) {
+                (Some(&(l, _)), Some(&p)) => l as u64 <= p,
                 (Some(_), None) => true,
-                (None, Some(_)) => false,
-                _ => unreachable!(),
+                _ => false,
             };
             if take_leaf {
-                merged.push(leaves[i].clone());
+                weights.push(active[i].0 as u64);
                 i += 1;
             } else {
-                merged.push(packages[j].clone());
+                weights.push(packages[j]);
                 j += 1;
             }
+            leaf.push(take_leaf);
         }
-        rows.push(merged);
+        is_leaf.push(leaf);
+        prev = weights;
     }
-    // Top row: take first 2*n - 2 items (n = active.len()).
-    let top = rows.last().unwrap();
-    let n = base.len();
-    let take = (2 * n).saturating_sub(2);
-    let selected = &top[..take.min(top.len())];
-    for item in selected {
-        item.count_leaves(&mut lengths);
+    // Top row: take the first 2*n - 2 items; walk down, giving one more
+    // bit to every leaf among each row's selected items.
+    let mut take = (2 * n).saturating_sub(2).min(prev.len());
+    for row in is_leaf.iter().rev() {
+        let selected = &row[..take];
+        let leaves = selected.iter().filter(|&&l| l).count();
+        for &(_, sym) in &active[..leaves] {
+            lengths[sym as usize] += 1;
+        }
+        take = 2 * (take - leaves);
     }
     lengths
-}
-
-#[derive(Clone)]
-struct Item {
-    weight: u64,
-    leaf: Option<u16>,
-    children: Option<(alloc::boxed::Box<Item>, alloc::boxed::Box<Item>)>,
-}
-
-impl Item {
-    fn count_leaves(&self, lengths: &mut [u8; NUM_SYMBOLS]) {
-        if let Some(s) = self.leaf {
-            lengths[s as usize] += 1;
-        } else if let Some((l, r)) = &self.children {
-            l.count_leaves(lengths);
-            r.count_leaves(lengths);
-        }
-    }
 }
 
 #[cfg(test)]
