@@ -2721,7 +2721,11 @@ fn contiguous_distances_are_bounded_by_the_dictionary_size() {
 /// the same latitude: there it is how the input is cut that decides.)
 #[test]
 fn contiguous_may_meet_another_defect_first() {
-    let data = b"six hundred bytes of text, more or less; ".repeat(15);
+    // Text that compresses only modestly, so the LZMA data for the first 101
+    // bytes ends well before the chunk does.
+    let data: Vec<u8> = (0..200u32)
+        .flat_map(|i| format!("{} ", i * 7919 % 1000).into_bytes())
+        .collect();
     let data = &data[..600];
     let (mut head, props, payload) = split_first_chunk(data);
     // The chunk now claims 700 bytes.

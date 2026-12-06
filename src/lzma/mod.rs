@@ -95,6 +95,8 @@ use crate::error::Error;
 use crate::traits::{Algorithm, ContiguousDecoder, Progress, RawDecoder, RawProgress, Status};
 
 mod encoder;
+pub(crate) mod engine;
+pub(crate) mod match_finder;
 pub use encoder::{Encoder, EncoderConfig};
 
 // ─── algorithm marker ────────────────────────────────────────────────────
