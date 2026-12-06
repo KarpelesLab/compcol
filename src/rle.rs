@@ -61,12 +61,91 @@ impl Default for Encoder {
     }
 }
 
+/// The even-indexed bytes of a little-endian `u128`.
+const EVEN_BYTES: u128 = 0x00FF_00FF_00FF_00FF_00FF_00FF_00FF_00FF;
+/// A 1 in every byte.
+const ONE_EACH: u128 = 0x0101_0101_0101_0101_0101_0101_0101_0101;
+
+/// Bytes 1, 3, …, 15 of `w`, packed into a `u64` (in order).
+#[inline]
+fn gather_odd_bytes(w: u128) -> u64 {
+    let v = (w >> 8) & EVEN_BYTES;
+    let v = (v | (v >> 8)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF;
+    let v = (v | (v >> 16)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF;
+    (v | (v >> 32)) as u64
+}
+
+/// The bytes of `x` placed at bytes 0, 2, …, 14 of a `u128` (the inverse
+/// of [`gather_odd_bytes`] up to the byte offset).
+#[inline]
+fn spread_bytes(x: u64) -> u128 {
+    let v = x as u128;
+    let v = (v | (v << 32)) & 0x0000_0000_FFFF_FFFF_0000_0000_FFFF_FFFF;
+    let v = (v | (v << 16)) & 0x0000_FFFF_0000_FFFF_0000_FFFF_0000_FFFF;
+    (v | (v << 8)) & EVEN_BYTES
+}
+
+/// With no run in progress, emit whole runs while each is known to be
+/// complete — the byte after it is in `input` (a different byte, or a
+/// 256th equal one) — and its pair fits in `output`. A run reaching the end
+/// of `input` is left to the byte-at-a-time path, which may extend it on
+/// the next call.
+fn encode_runs(input: &[u8], consumed: &mut usize, output: &mut [u8], written: &mut usize) {
+    let mut i = *consumed;
+    let mut o = *written;
+    while output.len() - o >= 2 && i < input.len() {
+        // Eight single-byte runs in a row (no byte equal to the next among
+        // nine): emit their pairs at once.
+        if input.len() - i >= 9 && output.len() - o >= 16 {
+            let x = u64::from_le_bytes(input[i..i + 8].try_into().unwrap_or([0; 8]));
+            let y = u64::from_le_bytes(input[i + 1..i + 9].try_into().unwrap_or([0; 8]));
+            let d = x ^ y;
+            const ONES: u64 = 0x0101_0101_0101_0101;
+            if d.wrapping_sub(ONES) & !d & (ONES << 7) == 0 {
+                let pairs = (spread_bytes(x) << 8) | (EVEN_BYTES & ONE_EACH);
+                output[o..o + 16].copy_from_slice(&pairs.to_le_bytes());
+                i += 8;
+                o += 16;
+                continue;
+            }
+        }
+        let b = input[i];
+        let max = (input.len() - i).min(u8::MAX as usize);
+        let mut n = 1;
+        let splat = u64::from(b) * 0x0101_0101_0101_0101;
+        while n + 8 <= max {
+            let w = u64::from_le_bytes(input[i + n..i + n + 8].try_into().unwrap_or([0; 8]));
+            let d = w ^ splat;
+            if d != 0 {
+                n += (d.trailing_zeros() / 8) as usize;
+                break;
+            }
+            n += 8;
+        }
+        while n < max && input[i + n] == b {
+            n += 1;
+        }
+        if i + n == input.len() {
+            break;
+        }
+        output[o] = n as u8;
+        output[o + 1] = b;
+        o += 2;
+        i += n;
+    }
+    *consumed = i;
+    *written = o;
+}
+
 impl RawEncoder for Encoder {
     fn raw_encode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let mut consumed = 0usize;
         let mut written = 0usize;
 
         loop {
+            if let EncState::Empty = self.state {
+                encode_runs(input, &mut consumed, output, &mut written);
+            }
             // Always finish any owed value byte first.
             if let EncState::PartialPair { value } = self.state {
                 if written == output.len() {
@@ -221,6 +300,42 @@ impl Default for Decoder {
     }
 }
 
+/// Expand whole `[count][value]` pairs while one is sure to fit (its two
+/// bytes are in `input`, and `output` has 16 bytes of room past its run so
+/// short runs can be stored as one fixed 16-byte splat). Stops before a
+/// zero count, leaving the error to the pair-at-a-time path.
+fn decode_pairs(input: &[u8], consumed: &mut usize, output: &mut [u8], written: &mut usize) {
+    let mut i = *consumed;
+    let mut o = *written;
+    while input.len() - i >= 2 {
+        // Eight single-byte runs in a row (common on data that barely
+        // repeats): their values are the odd bytes of the 16-byte group.
+        if input.len() - i >= 16 && output.len() - o >= 8 {
+            let w = u128::from_le_bytes(input[i..i + 16].try_into().unwrap_or([0; 16]));
+            if w & EVEN_BYTES == EVEN_BYTES & ONE_EACH {
+                output[o..o + 8].copy_from_slice(&gather_odd_bytes(w).to_le_bytes());
+                i += 16;
+                o += 8;
+                continue;
+            }
+        }
+        let (count, value) = (input[i] as usize, input[i + 1]);
+        if count == 0 || output.len() - o < count.max(16) {
+            break;
+        }
+        if count <= 16 {
+            // May spill past the run into bytes not written yet.
+            output[o..o + 16].fill(value);
+        } else {
+            output[o..o + count].fill(value);
+        }
+        i += 2;
+        o += count;
+    }
+    *consumed = i;
+    *written = o;
+}
+
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let mut consumed = 0usize;
@@ -259,6 +374,7 @@ impl RawDecoder for Decoder {
                     }
                 }
                 DecState::ExpectCount => {
+                    decode_pairs(input, &mut consumed, output, &mut written);
                     if consumed == input.len() {
                         return Ok(RawProgress {
                             consumed,
