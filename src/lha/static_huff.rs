@@ -503,13 +503,12 @@ impl StaticDecoder {
         loop {
             if self.copy_left > 0 {
                 let n = self.copy_left.min(out.len() - w);
-                for slot in &mut out[w..w + n] {
-                    let b = self.ring[self.copy_src];
-                    *slot = b;
-                    self.ring[self.ring_pos] = b;
-                    self.ring_pos = (self.ring_pos + 1) & mask;
-                    self.copy_src = (self.copy_src + 1) & mask;
-                }
+                ring_copy(
+                    &mut self.ring,
+                    &mut self.ring_pos,
+                    &mut self.copy_src,
+                    &mut out[w..w + n],
+                );
                 w += n;
                 self.produced += n;
                 self.copy_left -= n;
@@ -560,23 +559,33 @@ impl StaticDecoder {
                 self.block_left = block_codes;
             }
 
-            if !input_done && br.available_bytes() < SYMBOL_MARGIN {
-                return Ok(w);
-            }
+            // Codes of the current block. Runs of literals stay in this
+            // loop; anything that needs the checks above (a match to copy,
+            // the end of the block, a full output, the declared length
+            // reached) goes round the outer one.
             let (c_table, p_table) = self.tables.as_ref().ok_or(Error::Corrupt)?;
-            let code = c_table.decode(br)? as usize;
-            if br.overran() {
-                return Err(Error::UnexpectedEnd);
-            }
-            self.block_left -= 1;
-            if code < 256 {
-                // Literal.
-                out[w] = code as u8;
-                w += 1;
-                self.produced += 1;
-                self.ring[self.ring_pos] = code as u8;
-                self.ring_pos = (self.ring_pos + 1) & mask;
-            } else {
+            let limit = self.expected.unwrap_or(usize::MAX);
+            loop {
+                if !input_done && br.available_bytes() < SYMBOL_MARGIN {
+                    return Ok(w);
+                }
+                let code = c_table.decode(br)? as usize;
+                if br.overran() {
+                    return Err(Error::UnexpectedEnd);
+                }
+                self.block_left -= 1;
+                if code < 256 {
+                    // Literal.
+                    out[w] = code as u8;
+                    w += 1;
+                    self.produced += 1;
+                    self.ring[self.ring_pos] = code as u8;
+                    self.ring_pos = (self.ring_pos + 1) & mask;
+                    if self.block_left == 0 || w == out.len() || self.produced >= limit {
+                        break;
+                    }
+                    continue;
+                }
                 let count = code - 256 + MIN_MATCH;
                 if count > MAX_MATCH {
                     return Err(Error::Corrupt);
@@ -589,14 +598,60 @@ impl StaticDecoder {
                     return Err(Error::InvalidDistance);
                 }
                 // Clamp the run to the declared output length; the copy
-                // itself happens at the top of the loop, byte by byte (each
-                // written byte may feed a later read when the match
-                // overlaps itself).
-                let limit = self.expected.unwrap_or(usize::MAX);
+                // itself happens at the top of the outer loop.
                 self.copy_left = count.min(limit.saturating_sub(self.produced));
                 self.copy_src = (self.ring_pos + ring_size - offset - 1) & mask;
+                break;
             }
         }
+    }
+}
+
+/// Copy `out.len()` bytes of a match from the ring at `*src` to the ring at
+/// `*pos` and to `out`, byte by byte in effect (a byte written may be read
+/// again further on when the match overlaps itself), advancing both
+/// positions. The ring size is a power of two.
+fn ring_copy(ring: &mut [u8], pos: &mut usize, src: &mut usize, out: &mut [u8]) {
+    let size = ring.len();
+    let mut done = 0;
+    while done < out.len() {
+        let (p, s) = (*pos, *src);
+        let span = (out.len() - done).min(size - p).min(size - s);
+        let dst = &mut out[done..done + span];
+        if span <= 32 {
+            // Short: a byte loop beats library calls, and hands each byte
+            // to `out` as it goes rather than reading fresh stores back.
+            for (i, o) in dst.iter_mut().enumerate() {
+                let b = ring[s + i];
+                ring[p + i] = b;
+                *o = b;
+            }
+        } else {
+            if s >= p || s + span <= p {
+                // The source lies ahead of the destination (a forward copy
+                // reads each byte before overwriting it, as memmove does),
+                // or the two do not overlap. (`s == p`, a copy of a byte
+                // onto itself, falls here too.)
+                ring.copy_within(s..s + span, p);
+            } else if p - s == 1 {
+                let b = ring[s];
+                ring[p..p + span].fill(b);
+            } else {
+                // `[s, p + k)` repeats with period `p - s`: copy forward a
+                // doubling span at a time.
+                let period = p - s;
+                let mut k = 0;
+                while k < span {
+                    let n = (period + k).min(span - k);
+                    ring.copy_within(s..s + n, p + k);
+                    k += n;
+                }
+            }
+            dst.copy_from_slice(&ring[p..p + span]);
+        }
+        *pos = (p + span) & (size - 1);
+        *src = (s + span) & (size - 1);
+        done += span;
     }
 }
 
@@ -796,6 +851,25 @@ fn write_block(bw: &mut BitWriter, tokens: &[Token], params: Params) {
     }
 }
 
+/// Length of the common prefix of `a` and `b`, eight bytes at a time.
+#[inline(always)]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut len = 0usize;
+    for (ca, cb) in a.as_chunks::<8>().0.iter().zip(b.as_chunks::<8>().0) {
+        let diff = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < n && a[len] == b[len] {
+        len += 1;
+    }
+    len
+}
+
 /// Greedy LZSS parser with a hash-chain match finder. `window` is the
 /// maximum back-distance.
 fn lz_parse(data: &[u8], window: usize) -> Vec<Token> {
@@ -805,8 +879,21 @@ fn lz_parse(data: &[u8], window: usize) -> Vec<Token> {
     // Hash chains keyed on 3-byte prefixes.
     const HASH_BITS: u32 = 16;
     const HASH_SIZE: usize = 1 << HASH_BITS;
-    let mut head = vec![usize::MAX; HASH_SIZE];
-    let mut prev = vec![usize::MAX; n];
+    // Positions are kept as `u32` (half the cache footprint) and turned
+    // back into positions by their distance, `i - pos` mod 2^32, which is
+    // exact for any candidate within the window. (Past 4 GiB of input a
+    // stale entry could alias to an in-window distance; that only changes
+    // which, still verified, match is picked.)
+    const NONE: u32 = u32::MAX;
+    let mut head = vec![NONE; HASH_SIZE];
+    // `prev[pos & prev_mask]`: the previous position with the same hash.
+    // A ring larger than the window: a position the walk can still reach
+    // (within `window` of the current one) has not been overwritten yet.
+    let prev_size = (window + 1)
+        .next_power_of_two()
+        .min(n.next_power_of_two().max(1));
+    let prev_mask = prev_size - 1;
+    let mut prev = vec![NONE; prev_size];
 
     let hash3 = |d: &[u8], i: usize| -> usize {
         let a = d[i] as usize;
@@ -825,21 +912,26 @@ fn lz_parse(data: &[u8], window: usize) -> Vec<Token> {
             let mut cand = head[h];
             let mut chain = 0usize;
             let max_match = MAX_MATCH.min(n - i);
-            let min_pos = i.saturating_sub(window);
-            while cand != usize::MAX && cand >= min_pos && chain < max_chain {
-                // Compare.
-                let mut l = 0usize;
-                while l < max_match && data[cand + l] == data[i + l] {
-                    l += 1;
+            let cur = &data[i..i + max_match];
+            while cand != NONE && chain < max_chain {
+                let dist = (i as u32).wrapping_sub(cand) as usize;
+                if dist == 0 || dist > window || dist > i {
+                    break;
                 }
-                if l > best_len {
-                    best_len = l;
-                    best_off = i - cand - 1; // distance-1
-                    if l >= max_match {
-                        break;
+                let c = i - dist;
+                // Only a candidate that also matches at `best_len` can beat
+                // the best so far (`best_len < max_match` here).
+                if data[c + best_len] == cur[best_len] {
+                    let l = common_prefix(&data[c..c + max_match], cur);
+                    if l > best_len {
+                        best_len = l;
+                        best_off = dist - 1;
+                        if l >= max_match {
+                            break;
+                        }
                     }
                 }
-                cand = prev[cand];
+                cand = prev[c & prev_mask];
                 chain += 1;
             }
         }
@@ -854,8 +946,8 @@ fn lz_parse(data: &[u8], window: usize) -> Vec<Token> {
             while i < end {
                 if i + MIN_MATCH <= n {
                     let h = hash3(data, i);
-                    prev[i] = head[h];
-                    head[h] = i;
+                    prev[i & prev_mask] = head[h];
+                    head[h] = i as u32;
                 }
                 i += 1;
             }
@@ -863,8 +955,8 @@ fn lz_parse(data: &[u8], window: usize) -> Vec<Token> {
             tokens.push(Token::Lit(data[i]));
             if i + MIN_MATCH <= n {
                 let h = hash3(data, i);
-                prev[i] = head[h];
-                head[h] = i;
+                prev[i & prev_mask] = head[h];
+                head[h] = i as u32;
             }
             i += 1;
         }

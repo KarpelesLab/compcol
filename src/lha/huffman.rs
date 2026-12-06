@@ -230,7 +230,23 @@ impl HuffTable {
 
     /// Decode one symbol from `br`. Returns the symbol or
     /// [`Error::Corrupt`] if the bits select an unused code.
+    #[inline(always)]
     pub fn decode(&self, br: &mut super::bits::BitReader<'_>) -> Result<u16, Error> {
+        // Fast path: a code that fits the table. (Single-symbol and empty
+        // tables have no table.)
+        if !self.table.is_empty() {
+            let entry = self.table[br.peek_bits(self.table_bits) as usize];
+            if entry.len != 0 && (entry.len as u32) <= self.table_bits {
+                br.consume(entry.len as u32);
+                // Entries are built only for symbols of the alphabet.
+                return Ok(entry.sym as u16);
+            }
+        }
+        self.decode_slow(br)
+    }
+
+    #[inline(never)]
+    fn decode_slow(&self, br: &mut super::bits::BitReader<'_>) -> Result<u16, Error> {
         if let Some(s) = self.single {
             // Single-symbol table: the reference consumes no bits for
             // the symbol itself (the code length is zero).
@@ -304,64 +320,56 @@ pub fn assign_lengths(freqs: &[u32], max_bits: u32) -> Vec<u8> {
     }
 
     active.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let m = active.len();
 
-    // Package-merge. Each item is either a leaf (one symbol) or a package
-    // of two lower-row items. We count, for each symbol, how many times
-    // it appears across the final selection of `2*m - 2` items.
-    #[derive(Clone)]
-    enum Node {
-        Leaf(usize),
-        Pkg(alloc::boxed::Box<Node>, alloc::boxed::Box<Node>),
-    }
-    let leaves: Vec<(u64, Node)> = active.iter().map(|&(f, s)| (f, Node::Leaf(s))).collect();
-
-    let mut row: Vec<(u64, Node)> = leaves.clone();
-    for _ in 1..max_bits {
-        // Package adjacent pairs of the current row.
-        let mut packages: Vec<(u64, Node)> = Vec::with_capacity(row.len() / 2);
-        let mut i = 0;
-        while i + 1 < row.len() {
-            let w = row[i].0 + row[i + 1].0;
-            let left = alloc::boxed::Box::new(row[i].1.clone());
-            let right = alloc::boxed::Box::new(row[i + 1].1.clone());
-            packages.push((w, Node::Pkg(left, right)));
-            i += 2;
-        }
-        // Merge packages with the leaf list, keeping sorted by weight.
-        let mut merged: Vec<(u64, Node)> = Vec::with_capacity(packages.len() + leaves.len());
+    // Package-merge. Row 0 is the leaves; each further row merges the
+    // leaves with the packages of adjacent pairs of the row before it
+    // (a leaf goes first on equal weights). Only weights and the
+    // leaf/package order of each row are kept: the first `p` packages of a
+    // row are made of the first `2p` items of the row before, and its
+    // leaves come in leaf order, so the selection can be traced back row
+    // by row instead of expanding package trees.
+    let rows = max_bits.max(1) as usize;
+    // `is_leaf[r]`: for each item of row `r`, whether it is a leaf.
+    let mut is_leaf: Vec<Vec<bool>> = Vec::with_capacity(rows);
+    let mut row: Vec<u64> = active.iter().map(|&(f, _)| f).collect();
+    is_leaf.push(vec![true; m]);
+    for _ in 1..rows {
+        let mut merged: Vec<u64> = Vec::with_capacity(m + row.len() / 2);
+        let mut flags: Vec<bool> = Vec::with_capacity(m + row.len() / 2);
         let (mut a, mut b) = (0usize, 0usize);
-        while a < leaves.len() || b < packages.len() {
-            let take_leaf = match (leaves.get(a), packages.get(b)) {
-                (Some(l), Some(p)) => l.0 <= p.0,
-                (Some(_), None) => true,
-                (None, Some(_)) => false,
-                (None, None) => break,
+        let n_pkg = row.len() / 2;
+        while a < m || b < n_pkg {
+            let take_leaf = if a < m && b < n_pkg {
+                active[a].0 <= row[2 * b] + row[2 * b + 1]
+            } else {
+                a < m
             };
             if take_leaf {
-                merged.push(leaves[a].clone());
+                merged.push(active[a].0);
+                flags.push(true);
                 a += 1;
             } else {
-                merged.push(packages[b].clone());
+                merged.push(row[2 * b] + row[2 * b + 1]);
+                flags.push(false);
                 b += 1;
             }
         }
         row = merged;
+        is_leaf.push(flags);
     }
 
-    // Select the first 2*m - 2 items and count leaf occurrences.
-    let m = active.len();
-    let take = 2 * m - 2;
-    fn count_leaves(node: &Node, lengths: &mut [u8]) {
-        match node {
-            Node::Leaf(s) => lengths[*s] = lengths[*s].saturating_add(1),
-            Node::Pkg(l, r) => {
-                count_leaves(l, lengths);
-                count_leaves(r, lengths);
-            }
+    // Select the first 2*m - 2 items of the last row; every leaf selected
+    // in a row adds one to its symbol's length, every package selects two
+    // items of the row before.
+    let mut take = 2 * m - 2;
+    for flags in is_leaf.iter().rev() {
+        let take_here = take.min(flags.len());
+        let leaves = flags[..take_here].iter().filter(|&&f| f).count();
+        for &(_, s) in &active[..leaves] {
+            lengths[s] = lengths[s].saturating_add(1);
         }
-    }
-    for item in row.iter().take(take) {
-        count_leaves(&item.1, &mut lengths);
+        take = 2 * (take_here - leaves);
     }
 
     lengths

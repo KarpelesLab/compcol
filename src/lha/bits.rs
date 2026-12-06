@@ -15,17 +15,17 @@ use alloc::vec::Vec;
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BitState {
     byte_pos: usize,
-    acc: u32,
+    acc: u64,
     nbits: u32,
     consumed_bits: u64,
 }
 
 impl BitState {
-    /// Leading input bytes the reader no longer needs. A few fully read
-    /// bytes are kept so the bit counts stay consistent across
-    /// [`rebase`](Self::rebase).
+    /// Leading input bytes the reader no longer needs. The bytes the
+    /// accumulator may still hold (up to eight) are kept so the bit counts
+    /// stay consistent across [`rebase`](Self::rebase).
     pub fn discardable(&self) -> usize {
-        self.byte_pos.saturating_sub(4)
+        self.byte_pos.saturating_sub(8)
     }
 
     /// The owner dropped the first `n` bytes of the input
@@ -42,8 +42,9 @@ pub struct BitReader<'a> {
     data: &'a [u8],
     /// Next byte index to pull from `data`.
     byte_pos: usize,
-    /// Bit accumulator (right-aligned, up to 32 valid low bits).
-    acc: u32,
+    /// Bit accumulator: the low `nbits` bits are valid (bits above them
+    /// are stale and always masked off).
+    acc: u64,
     /// Number of valid bits currently in `acc`.
     nbits: u32,
     /// Total real (non-padding) bits available in `data`.
@@ -104,14 +105,32 @@ impl<'a> BitReader<'a> {
         self.consumed_bits > self.avail_bits
     }
 
-    /// Pull bytes into the accumulator until at least `n` bits are
-    /// available (zero-padding past EOF). `n` is at most 24.
+    /// Make at least `n` bits available (zero-padding past EOF). `n` is at
+    /// most 24.
+    #[inline(always)]
     fn fill(&mut self, n: u32) {
+        if self.nbits < n {
+            self.refill(n);
+        }
+    }
+
+    #[inline]
+    fn refill(&mut self, n: u32) {
+        if let Some(w) = self.data.get(self.byte_pos..self.byte_pos + 8) {
+            // As many whole bytes as fit, in one load (at least four, as
+            // `nbits < 24` here).
+            let w = u64::from_be_bytes(w.try_into().unwrap());
+            let k = (63 - self.nbits) / 8;
+            self.acc = (self.acc << (8 * k)) | (w >> (64 - 8 * k));
+            self.nbits += 8 * k;
+            self.byte_pos += k as usize;
+            return;
+        }
         while self.nbits < n {
             let byte = if self.byte_pos < self.data.len() {
                 let b = self.data[self.byte_pos];
                 self.byte_pos += 1;
-                b as u32
+                b as u64
             } else {
                 0
             };
@@ -121,36 +140,36 @@ impl<'a> BitReader<'a> {
     }
 
     /// Read `n` bits MSB-first (`0 <= n <= 16`). Returns the value.
+    #[inline]
     pub fn get_bits(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
         self.fill(n);
         let shift = self.nbits - n;
-        let val = (self.acc >> shift) & ((1u32 << n) - 1);
+        let val = (self.acc >> shift) as u32 & ((1u32 << n) - 1);
         self.nbits = shift;
-        // Keep only the still-valid low bits to bound `acc` growth.
-        self.acc &= (1u32 << self.nbits).wrapping_sub(1);
         self.consumed_bits += n as u64;
         val
     }
 
     /// Peek the next `n` bits MSB-first without consuming them
     /// (`0 <= n <= 16`).
+    #[inline]
     pub fn peek_bits(&mut self, n: u32) -> u32 {
         if n == 0 {
             return 0;
         }
         self.fill(n);
         let shift = self.nbits - n;
-        (self.acc >> shift) & ((1u32 << n) - 1)
+        (self.acc >> shift) as u32 & ((1u32 << n) - 1)
     }
 
     /// Consume `n` previously-peeked bits.
+    #[inline]
     pub fn consume(&mut self, n: u32) {
         self.fill(n);
         self.nbits -= n;
-        self.acc &= (1u32 << self.nbits).wrapping_sub(1);
         self.consumed_bits += n as u64;
     }
 }
