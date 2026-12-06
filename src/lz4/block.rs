@@ -970,7 +970,11 @@ pub(crate) fn decode_block_append(
     // Every append below is checked against this; it can't overflow, being
     // at most the history length plus a block-size limit.
     let limit = out.len().saturating_add(raw_max);
-    out.reserve(raw_max.min(input.len().saturating_mul(255)));
+    out.reserve(
+        raw_max
+            .min(input.len().saturating_mul(255))
+            .saturating_add(WILD),
+    );
     let mut ip = 0usize;
     let n = input.len();
 
@@ -1002,7 +1006,15 @@ pub(crate) fn decode_block_append(
             if lit_len > limit - out.len() {
                 return Err(Error::Corrupt);
             }
-            out.extend_from_slice(&input[ip..ip + lit_len]);
+            if lit_len <= WILD && n - ip >= WILD {
+                // A fixed 16-byte append cut back to size beats a library
+                // call for the usual short run.
+                let end = out.len() + lit_len;
+                out.extend_from_slice(&load16(&input[ip..]));
+                out.truncate(end);
+            } else {
+                out.extend_from_slice(&input[ip..ip + lit_len]);
+            }
             ip += lit_len;
         }
 
@@ -1041,19 +1053,57 @@ pub(crate) fn decode_block_append(
     }
 }
 
+/// Fixed-size chunk for short literal runs and match copies: appended
+/// whole, then the `Vec` is cut back to the right length.
+const WILD: usize = 16;
+
+#[inline(always)]
+fn load16(s: &[u8]) -> [u8; WILD] {
+    let mut v = [0u8; WILD];
+    v.copy_from_slice(&s[..WILD]);
+    v
+}
+
 /// Append `len` bytes copied from `offset` bytes back in `out` (LZ77 match
 /// copy; the source may overlap the bytes being produced). The caller checked
 /// `1 <= offset <= out.len()`.
 #[inline]
 pub(crate) fn copy_match(out: &mut Vec<u8>, offset: usize, len: usize) {
     let start = out.len() - offset;
-    if offset >= len {
+    let end = out.len() + len;
+    if offset >= WILD && len <= 4 * WILD {
+        // 16 bytes at a time: each chunk reads only bytes already final
+        // (at least 16 back), the last one may overshoot and is cut back.
+        let mut src = start;
+        while out.len() < end {
+            let v = load16(&out[src..]);
+            out.extend_from_slice(&v);
+            src += WILD;
+        }
+        out.truncate(end);
+    } else if offset >= len {
         // Non-overlapping: one memcpy.
-        out.extend_from_within(start..start + len);
+        out.extend_from_within(start..end - offset);
     } else if offset == 1 {
         // Run of one byte: a fill.
         let b = out[start];
-        out.resize(out.len() + len, b);
+        out.resize(end, b);
+    } else if offset < WILD {
+        // Short period: the output from `start` on repeats every `offset`
+        // bytes. Lay 16 bytes of the pattern out once, then append it at
+        // steps of a whole number of periods.
+        let mut p = [0u8; WILD];
+        p[..offset].copy_from_slice(&out[start..]);
+        for i in offset..WILD {
+            p[i] = p[i - offset];
+        }
+        let step = WILD - WILD % offset;
+        while out.len() < end {
+            let next = out.len() + step;
+            out.extend_from_slice(&p);
+            out.truncate(next);
+        }
+        out.truncate(end);
     } else {
         // Overlapping: the output from `start` on is periodic with period
         // `offset`, so any prefix of it whose length is a multiple of the
@@ -1243,5 +1293,54 @@ mod tests {
             decode_block(&enc, &mut dec, usize::MAX).expect("decode");
             assert_eq!(dec, v, "round-trip at level {level}");
         }
+    }
+
+    /// Every offset 1..=70 with lengths around the chunk sizes, behind
+    /// literal runs of every length 0..=40: the decoder must match a
+    /// byte-at-a-time reference.
+    #[test]
+    fn match_copies_match_bytewise_reference() {
+        let push_len = |blk: &mut Vec<u8>, mut v: usize| {
+            while v >= 255 {
+                blk.push(255);
+                v -= 255;
+            }
+            blk.push(v as u8);
+        };
+        let mut blk = Vec::new();
+        let mut want: Vec<u8> = Vec::new();
+        let mut lit = 0usize;
+        for offset in 1..=70usize {
+            for len in [
+                4usize, 5, 7, 8, 15, 16, 17, 19, 31, 32, 33, 47, 64, 65, 100, 300,
+            ] {
+                let lits: Vec<u8> =
+                    (0..(lit % 41).max(if want.len() < offset { offset } else { 0 }))
+                        .map(|i| (i * 7 + lit) as u8)
+                        .collect();
+                lit += 3;
+                let lt = lits.len().min(15);
+                let mt = (len - MIN_MATCH).min(15);
+                blk.push((lt << 4 | mt) as u8);
+                if lt == 15 {
+                    push_len(&mut blk, lits.len() - 15);
+                }
+                blk.extend_from_slice(&lits);
+                want.extend_from_slice(&lits);
+                blk.extend_from_slice(&(offset as u16).to_le_bytes());
+                if mt == 15 {
+                    push_len(&mut blk, len - MIN_MATCH - 15);
+                }
+                for _ in 0..len {
+                    want.push(want[want.len() - offset]);
+                }
+            }
+        }
+        blk.push(0x50);
+        blk.extend_from_slice(b"tail!");
+        want.extend_from_slice(b"tail!");
+        let mut dec = Vec::new();
+        decode_block(&blk, &mut dec, usize::MAX).expect("decode");
+        assert_eq!(dec, want);
     }
 }
