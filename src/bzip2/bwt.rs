@@ -31,10 +31,10 @@
 //! and insertion sorts. Any choice decodes, but only this one matches.
 //!
 //! The port is only needed for such blocks, though: when all rotations
-//! are distinct the order is unique, and [`block_sort`] takes whichever
-//! sort is fastest — `mainSort` on a short budget, then a linear-time
-//! suffix sort (`src/bwt/sais.rs`) — and replays libbzip2's exact
-//! sequence only for a periodic block.
+//! are distinct the order is unique, and [`block_sort`] uses the faster
+//! suffix sort of `src/bwt/sais.rs` (`O(n)`, `O(n log n)` with the
+//! direct sort it starts with) and replays libbzip2's exact sequence
+//! only for a periodic block.
 //!
 //! ## Inverse
 //!
@@ -115,26 +115,12 @@ fn block_sort(block: &[u8], work_factor: u8) -> Vec<u32> {
     let wf = i32::from(wf).clamp(1, 100);
     let nblock = block.len();
     let full_budget = nblock as i32 * ((wf - 1) / 3);
-    // Every route below gives libbzip2's exact output:
-    //
-    // * `mainSort` run with a budget no larger than libbzip2's performs
-    //   the very same steps as long as it does not run out, so if it
-    //   finishes, its result is libbzip2's whatever the block.
-    // * A primitive block (not a repetition `U^k`) has a unique rotation
-    //   order, which any correct sort finds, the linear-time suffix sort
-    //   included. Only a periodic block, whose equal rotations libbzip2
-    //   orders by the side effects of its sorts, needs the full port.
-    //
-    // So: try `mainSort` on a short leash (it is the fastest on data
-    // without long repeats), hand the block to the suffix sort when it
-    // runs out (it no longer cares how repetitive the data is), and
-    // replay libbzip2 in full only for a periodic block.
-    if nblock >= 10000 {
-        let quick = (nblock as i32 / QUICK_BUDGET_DIVISOR).min(full_budget);
-        if let Some(ptr) = main_sort_with_budget(block, quick) {
-            return ptr;
-        }
-    }
+    // A primitive block (not a repetition `U^k`) has a unique rotation
+    // order, which any correct sort finds: the suffix sort, faster than
+    // `mainSort` on every kind of data measured, from random bytes to
+    // text and very repetitive input. Only a periodic block, whose equal
+    // rotations libbzip2 orders by the side effects of its sorts, needs
+    // the full port.
     if let Ok(order) = super::sais::sort_rotations(block) {
         return order;
     }
@@ -149,14 +135,6 @@ fn block_sort(block: &[u8], work_factor: u8) -> Vec<u32> {
         ptr
     })
 }
-
-/// [`block_sort`] gives `mainSort` a budget of the block size divided by
-/// this before switching to the suffix sort (libbzip2's default allows
-/// 9 times the block size). Data without long repeats needs next to no
-/// budget, and on text that does need some the two sorts run about as
-/// fast, so the leash is short: on very repetitive data (where
-/// `mainSort` is hopeless) little time is lost finding that out.
-const QUICK_BUDGET_DIVISOR: i32 = 16;
 
 /// libbzip2's `mainSort` with the given budget (block of 10 000 bytes or
 /// more); `None` if it ran out.
