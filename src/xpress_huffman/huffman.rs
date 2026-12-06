@@ -189,7 +189,12 @@ pub fn length_limited_huffman(freqs: &[u32], max_length: u32) -> [u8; NUM_SYMBOL
     let mut prev: Vec<u64> = active.iter().map(|&(f, _)| f as u64).collect();
     is_leaf.push(alloc::vec![true; n]);
     for _ in 1..max_length {
-        let packages: Vec<u64> = prev.as_chunks::<2>().0.iter().map(|&[a, b]| a + b).collect();
+        let packages: Vec<u64> = prev
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&[a, b]| a + b)
+            .collect();
         let mut weights = Vec::with_capacity(n + packages.len());
         let mut leaf = Vec::with_capacity(n + packages.len());
         let (mut i, mut j) = (0usize, 0usize);
