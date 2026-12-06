@@ -208,6 +208,26 @@ impl Encoder {
     }
 }
 
+/// How many of the first `max` bytes of `data` equal `b`, in a row.
+#[inline]
+fn equal_prefix(data: &[u8], b: u8, max: usize) -> usize {
+    let max = max.min(data.len());
+    let splat = u64::from(b) * 0x0101_0101_0101_0101;
+    let mut n = 0;
+    while n + 8 <= max {
+        let w = u64::from_le_bytes(data[n..n + 8].try_into().unwrap_or([0; 8]));
+        let d = w ^ splat;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && data[n] == b {
+        n += 1;
+    }
+    n
+}
+
 impl RawEncoder for Encoder {
     fn raw_encode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let mut consumed = 0usize;
@@ -218,27 +238,48 @@ impl RawEncoder for Encoder {
             written += self.drain_pending(&mut output[written..]);
         }
 
-        while consumed < input.len() {
-            // Bound how much pending can grow per call so a small
-            // output slice doesn't make us buffer the whole input.
-            // Worst case for one input byte is two output bytes
-            // (run header + byte), and `feed` can emit at most one
-            // header pair per call.
-            if self.pending.len().saturating_sub(self.head) >= output.len().saturating_sub(written)
-            {
-                if written < output.len() {
-                    written += self.drain_pending(&mut output[written..]);
+        // Bound how much pending can grow per call so a small output slice
+        // doesn't make us buffer the whole input: feed until what this call
+        // has produced overflows `output` (the queue left behind is then at
+        // most one input byte's emission), and only then copy it out,
+        // rather than draining after every byte.
+        let room = output.len() - written;
+        while consumed < input.len() && self.pending.len() - self.head <= room {
+            let b = input[consumed];
+            match self.run {
+                Some((byte, count)) if byte == b && count < MAX_RUN => {
+                    // Extending a run queues nothing, so take every equal
+                    // byte it can still absorb at once.
+                    let more = equal_prefix(&input[consumed..], b, MAX_RUN - count);
+                    self.run = Some((byte, count + more));
+                    consumed += more;
                 }
-                if self.head < self.pending.len() {
-                    break;
+                Some((byte, 1)) if byte != b => {
+                    // A stretch where every byte differs from the next: each
+                    // feed would demote the previous byte to the literal
+                    // buffer and start a new 1-byte run. Do the stretch up
+                    // to the point where the buffer fills (and is emitted),
+                    // the only place the queue check above can change.
+                    let max = (MAX_LITERAL - self.literal.len()).min(input.len() - consumed);
+                    let rest = &input[consumed..consumed + max];
+                    let mut prev = byte;
+                    let mut m = 0;
+                    while m < max && rest[m] != prev {
+                        prev = rest[m];
+                        m += 1;
+                    }
+                    self.literal.push(byte);
+                    self.literal.extend_from_slice(&rest[..m - 1]);
+                    if self.literal.len() == MAX_LITERAL {
+                        self.flush_literal();
+                    }
+                    self.run = Some((prev, 1));
+                    consumed += m;
                 }
-            }
-
-            self.feed(input[consumed]);
-            consumed += 1;
-
-            if self.head < self.pending.len() && written < output.len() {
-                written += self.drain_pending(&mut output[written..]);
+                _ => {
+                    self.feed(b);
+                    consumed += 1;
+                }
             }
         }
 
