@@ -101,6 +101,132 @@ impl Decoder {
         }
     }
 
+    /// Append `n` bytes copied from `dist` bytes back (the source may
+    /// overlap the bytes being appended) to `history` and to `out[..n]`.
+    fn copy_match(&mut self, dist: usize, n: usize, out: &mut [u8]) -> Result<(), Error> {
+        let h = &mut self.history;
+        if dist == 0 || dist > h.len() {
+            return Err(Error::InvalidDistance);
+        }
+        let start = h.len();
+        let src = start - dist;
+        // `h[src..]` repeats with period `dist`, so each step can copy
+        // everything appended so far: the run doubles until done.
+        while h.len() - start < n {
+            let k = (n - (h.len() - start)).min(h.len() - src);
+            h.extend_from_within(src..src + k);
+        }
+        out[..n].copy_from_slice(&h[start..start + n]);
+        self.produced += n as u64;
+        Ok(())
+    }
+
+    /// Decode whole tokens straight into `output` while they are plain:
+    /// a literal, or a match whose length code is complete in the peeked
+    /// bits and that fits both the output space and the declared length.
+    /// Anything else stops the loop *before* the token, so the
+    /// token-at-a-time path sees exactly the state it would have without
+    /// this (and reports any error itself). Returns whether any token was
+    /// decoded. Only called with nothing pending.
+    fn decode_fast(&mut self, output: &mut [u8], written: &mut usize, target: u64) -> bool {
+        let base = *written;
+        let mut o = base;
+        while let Some(w) = self.bits.peek57() {
+            let produced = self.produced + (o - base) as u64;
+            if w >> 63 == 0 {
+                // Literal: `0` + 8 bits.
+                if produced >= target || o == output.len() {
+                    break;
+                }
+                output[o] = (w >> 55) as u8;
+                o += 1;
+                self.bits.skip(9);
+                continue;
+            }
+            // Match: `11` + 7-bit offset or `10` + 11-bit offset.
+            let (offset, mut used) = if (w >> 62) & 1 == 1 {
+                (((w >> 55) & 0x7F) as usize, 9)
+            } else {
+                (((w >> 51) & 0x7FF) as usize, 13)
+            };
+            if offset == 0 || offset as u64 > produced {
+                // End marker, reserved offset or a bad distance.
+                break;
+            }
+            let head = ((w << used) >> 62) as usize;
+            used += 2;
+            let len = if head != 0b11 {
+                head + 2
+            } else {
+                let head = ((w << used) >> 62) as usize;
+                used += 2;
+                if head != 0b11 {
+                    head + 5
+                } else {
+                    // `1111` chain: take only short ones here (8 nibbles
+                    // fit the peeked bits after a 17-bit head).
+                    let mut acc = 8;
+                    let mut len = 0;
+                    for _ in 0..8 {
+                        let nib = ((w << used) >> 60) as usize;
+                        used += 4;
+                        if nib != 0b1111 {
+                            len = acc + nib;
+                            break;
+                        }
+                        acc += 15;
+                    }
+                    if len == 0 {
+                        break;
+                    }
+                    len
+                }
+            };
+            if len > output.len() - o || len as u64 > target - produced {
+                break;
+            }
+            // The source starts in `history` when it reaches back past
+            // this call's first decoded byte.
+            let back = o - base;
+            if offset > back {
+                let from_hist = offset - back;
+                let Some(hstart) = self.history.len().checked_sub(from_hist) else {
+                    break;
+                };
+                let r = from_hist.min(len);
+                output[o..o + r].copy_from_slice(&self.history[hstart..hstart + r]);
+                lz_copy(output, o + r, offset, len - r);
+            } else if len <= 8 && offset >= 8 && output.len() - o >= 8 {
+                // Short matches dominate: one fixed 8-byte move beats a
+                // call to a variable-length copy. It may spill past the
+                // match into bytes not decoded yet.
+                output.copy_within(o - offset..o - offset + 8, o);
+            } else {
+                lz_copy(output, o, offset, len);
+            }
+            o += len;
+            self.bits.skip(used);
+        }
+        if o == base {
+            return false;
+        }
+        self.bits.compact();
+        self.produced += (o - base) as u64;
+        // Keep the newest bytes as history; anything `MAX_DISTANCE` back
+        // or more can no longer be referenced.
+        let new = &output[base..o];
+        if new.len() >= MAX_DISTANCE {
+            self.history.clear();
+            self.history
+                .extend_from_slice(&new[new.len() - MAX_DISTANCE..]);
+        } else {
+            self.history.extend_from_slice(new);
+            self.trim_history();
+        }
+        *written = o;
+        true
+    }
+
     fn emit_byte(&mut self, byte: u8, output: &mut [u8], written: &mut usize) {
         self.history.push(byte);
         output[*written] = byte;
@@ -228,18 +354,20 @@ impl Decoder {
             // 2. Pending match.
             if let Some(mut pm) = self.pending_match.take() {
                 while pm.remaining > 0 && *written < output.len() {
-                    if self.produced >= target {
+                    // A match running past the declared length fails as
+                    // soon as it would write the first byte beyond it.
+                    let n = (pm.remaining as usize).min(output.len() - *written);
+                    if n as u64 > target - self.produced {
                         return Err(Error::TrailerMismatch);
                     }
-                    if (pm.distance as usize) > self.history.len() {
-                        return Err(Error::InvalidDistance);
-                    }
-                    let src = self.history.len() - pm.distance as usize;
-                    let byte = self.history[src];
-                    self.emit_byte(byte, output, written);
-                    pm.remaining -= 1;
+                    // Bounded steps keep `history` (trimmed in between)
+                    // small however long the match is.
+                    let n = n.min(MAX_DISTANCE);
+                    self.copy_match(pm.distance as usize, n, &mut output[*written..])?;
+                    *written += n;
+                    pm.remaining -= n as u32;
+                    self.trim_history();
                 }
-                self.trim_history();
                 if pm.remaining > 0 {
                     self.pending_match = Some(pm);
                     return Ok(());
@@ -275,6 +403,13 @@ impl Decoder {
                         return Ok(());
                     }
                 }
+            }
+
+            // 4a. Bulk-decode the plain tokens that follow; whatever it
+            // leaves (end marker, a token that does not fit, an error, the
+            // tail of the input) is handled one token at a time below.
+            if self.decode_fast(output, written, target) {
+                continue;
             }
 
             // 4. Read next token. Snapshot so we can roll back on
@@ -498,6 +633,32 @@ impl RawDecoder for Decoder {
         self.pending_length = None;
         self.saw_eos = false;
         self.poisoned = false;
+    }
+}
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst` unless `len == 0`), where the source may overlap
+/// what is being written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
+        }
     }
 }
 

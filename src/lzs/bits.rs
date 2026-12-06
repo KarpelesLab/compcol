@@ -66,13 +66,13 @@ impl BitReader {
         if self.remaining() < n as usize {
             return None;
         }
-        let mut v: u32 = 0;
-        for _ in 0..n {
-            let byte = self.buf[self.bit_pos >> 3];
-            let shift = 7 - (self.bit_pos & 7);
-            v = (v << 1) | (((byte >> shift) & 1) as u32);
-            self.bit_pos += 1;
-        }
+        // The field spans at most 3 bytes (16 bits at bit offset <= 7);
+        // bytes past the end read as zero and are shifted out below.
+        let i = self.bit_pos >> 3;
+        let byte = |k: usize| self.buf.get(i + k).copied().unwrap_or(0) as u32;
+        let w = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        let v = ((w << (self.bit_pos & 7)) & 0x00FF_FFFF) >> (24 - n);
+        self.bit_pos += n as usize;
         #[cfg(test)]
         {
             self.bits_read += n as u64;
@@ -92,6 +92,26 @@ impl BitReader {
     /// in its size.) The dead prefix never exceeds the live data it sits
     /// in front of, so the buffer stays within the size of what the
     /// caller pushed.
+    /// The next 57 (or more) unread bits, MSB-aligned, or `None` when
+    /// fewer than 8 whole bytes remain from the cursor's byte.
+    #[inline]
+    pub(crate) fn peek57(&self) -> Option<u64> {
+        let i = self.bit_pos >> 3;
+        let b = self.buf.get(i..i + 8)?;
+        let w = u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        Some(w << (self.bit_pos & 7))
+    }
+
+    /// Consume `n` bits already examined through [`peek57`](Self::peek57).
+    #[inline]
+    pub(crate) fn skip(&mut self, n: u32) {
+        self.bit_pos += n as usize;
+        #[cfg(test)]
+        {
+            self.bits_read += n as u64;
+        }
+    }
+
     pub(crate) fn compact(&mut self) {
         let drop = self.bit_pos / 8;
         if drop >= 4096 && drop >= self.buf.len() - drop {
@@ -121,56 +141,46 @@ impl BitReader {
 #[derive(Debug, Default)]
 pub(crate) struct BitWriter {
     out: Vec<u8>,
-    /// Pending bits held left-aligned in `cur`'s high portion. `nbits`
-    /// of them are valid; the rest are zero placeholders.
-    cur: u8,
-    nbits: u8,
+    /// Pending bits, the newest in the low `nbits` bits (`nbits < 32`
+    /// between calls; higher bits are stale).
+    acc: u64,
+    nbits: u32,
 }
 
 impl BitWriter {
     pub(crate) fn new() -> Self {
         Self {
             out: Vec::new(),
-            cur: 0,
+            acc: 0,
             nbits: 0,
         }
     }
 
-    /// Write `n` bits (1..=16) of `v` MSB-first.
+    /// Append the low `n` bits of `v` (`n <= 32`), MSB first.
+    #[inline]
     pub(crate) fn write_bits(&mut self, n: u32, v: u32) {
-        debug_assert!(n <= 16);
-        let mut i = n;
-        while i > 0 {
-            i -= 1;
-            let bit = ((v >> i) & 1) as u8;
-            self.cur = (self.cur << 1) | bit;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.out.push(self.cur);
-                self.cur = 0;
-                self.nbits = 0;
-            }
+        debug_assert!(n <= 32);
+        let mask = ((1u64 << n) - 1) as u32;
+        self.acc = (self.acc << n) | (v & mask) as u64;
+        self.nbits += n;
+        if self.nbits >= 32 {
+            self.nbits -= 32;
+            let word = (self.acc >> self.nbits) as u32;
+            self.out.extend_from_slice(&word.to_be_bytes());
         }
     }
 
-    /// Pad the final partial byte to a byte boundary with `1` bits — the
-    /// RFC 1974 §2 termination convention.
     pub(crate) fn pad_with_ones_to_byte(&mut self) {
-        while self.nbits != 0 {
-            self.cur = (self.cur << 1) | 1;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.out.push(self.cur);
-                self.cur = 0;
-                self.nbits = 0;
-            }
-        }
+        let pad = (8 - self.nbits % 8) % 8;
+        self.write_bits(pad, 0xFF);
     }
 
-    /// Consume the writer, returning the assembled bytes. Does **not**
-    /// flush any in-flight partial byte — callers normally call
-    /// `pad_with_ones_to_byte` first.
-    pub(crate) fn into_bytes(self) -> Vec<u8> {
+    /// The bytes written so far; a trailing partial byte is dropped.
+    pub(crate) fn into_bytes(mut self) -> Vec<u8> {
+        while self.nbits >= 8 {
+            self.nbits -= 8;
+            self.out.push((self.acc >> self.nbits) as u8);
+        }
         self.out
     }
 }

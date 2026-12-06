@@ -207,19 +207,20 @@ fn encode_payload(input: &[u8], bw: &mut BitWriter) {
             let key = hash2(input[i], input[i + 1]);
             let prev = table[key];
             table[key] = i as u32;
-            if prev != HASH_EMPTY {
-                let p = prev as usize;
-                if p < i {
-                    let dist = i - p;
-                    if (1..=MAX_DISTANCE).contains(&dist) {
-                        // Verify and extend, 8 bytes at a time.
-                        let len = match_forward(input, i, p, i + remaining);
-                        if len >= MIN_MATCH {
-                            best_len = len;
-                            best_dist = dist;
-                        }
-                    }
-                }
+            // A usable candidate is in the window and starts with the
+            // same 2 (= MIN_MATCH) bytes. Test all of that with one
+            // branch: on incompressible input the separate tests each
+            // mispredict often. (`HASH_EMPTY` is never `< i`.)
+            let p = (prev as usize).min(i);
+            let dist = i - p;
+            let head = |k: usize| u16::from_le_bytes([input[k], input[k + 1]]);
+            let miss = (head(p) ^ head(i)) as u32
+                | (((dist == 0) as u32) << 16)
+                | (((dist > MAX_DISTANCE) as u32) << 17);
+            if miss == 0 {
+                // Extend, 8 bytes at a time.
+                best_len = match_forward(input, i, p, i + remaining);
+                best_dist = dist;
             }
         } else if remaining == 1 {
             // Single byte left: emit as literal.
@@ -231,27 +232,28 @@ fn encode_payload(input: &[u8], bw: &mut BitWriter) {
             //   128..=2047 → `10` + 11 bits
             // (Offset 0 is reserved for the end-of-stream marker.)
             if best_dist <= 127 {
-                bw.write_bits(2, 0b11);
-                bw.write_bits(7, best_dist as u32);
+                bw.write_bits(9, (0b11 << 7) | best_dist as u32);
             } else {
-                bw.write_bits(2, 0b10);
-                bw.write_bits(11, best_dist as u32);
+                bw.write_bits(13, (0b10 << 11) | best_dist as u32);
             }
             write_length(bw, best_len);
 
             // Update hash table for the matched span so future positions
             // benefit. The single-slot table is overwritten freely.
-            for k in 1..best_len {
-                if i + k + 1 < input.len() {
-                    let h = hash2(input[i + k], input[i + k + 1]);
-                    table[h] = (i + k) as u32;
-                }
+            // Positions more than `MAX_DISTANCE` before the match end are
+            // skipped: no later position could use them, and whatever
+            // older entry they would have replaced is just as unusable,
+            // so the output is the same either way.
+            let first = 1.max(best_len.saturating_sub(MAX_DISTANCE));
+            let stop = best_len.min(input.len() - 1 - i);
+            for k in first..stop {
+                let h = hash2(input[i + k], input[i + k + 1]);
+                table[h] = (i + k) as u32;
             }
             i += best_len;
         } else {
             // Literal byte: `0` + 8-bit byte.
-            bw.write_bits(1, 0);
-            bw.write_bits(8, input[i] as u32);
+            bw.write_bits(9, input[i] as u32);
             i += 1;
         }
     }
@@ -282,12 +284,16 @@ fn write_length(bw: &mut BitWriter, len: usize) {
             // by a final non-`1111` nibble. Length 8 → `1111 0000`,
             // length 22 → `1111 1110`, length 23 → `1111 1111 0000`, …
             let mut remaining = len - 8;
+            // Eight `1111`s per write while that many are due.
+            while remaining >= 8 * 15 {
+                bw.write_bits(32, u32::MAX);
+                remaining -= 8 * 15;
+            }
             while remaining >= 15 {
                 bw.write_bits(4, 0b1111);
                 remaining -= 15;
             }
-            bw.write_bits(4, 0b1111);
-            bw.write_bits(4, remaining as u32);
+            bw.write_bits(8, 0b1111_0000 | remaining as u32);
         }
     }
 }
