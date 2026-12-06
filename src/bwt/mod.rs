@@ -39,7 +39,10 @@
 //! block is rotated to its lexicographically least rotation, whose suffix
 //! order (a proper prefix first) is the rotation order when the block is
 //! primitive, and suffix-sorted with **SA-IS** (Suffix Array by Induced
-//! Sorting; Nong, Zhang & Chan, 2009) in linear time. A periodic block
+//! Sorting; Nong, Zhang & Chan, 2009) in linear time. On all but very
+//! repetitive data the LMS suffixes are first sorted directly (radix
+//! pass, 8-byte chunk comparisons, rank doubling for long ties) on a
+//! bounded work budget, leaving only the final induction. A periodic block
 //! `U^k` is handled by sorting the rotations of `U` and listing the `k`
 //! equal copies of each by ascending offset, so the emitted
 //! `(L, primary)` pair is identical to that of a stable cyclic-rotation
@@ -53,7 +56,9 @@
 //! Standard LF-mapping reconstruction: counting-sort the last column to get
 //! each symbol's starting offset in the first column, build the `next` vector
 //! that links each row to its predecessor in the original order, then walk
-//! `len` steps from the primary index, emitting one byte per step.
+//! `len` steps from the primary index, emitting one byte per step. Large
+//! blocks walk from both ends at once (the LF mapping backwards and its
+//! inverse forwards), two independent chains of memory accesses.
 //!
 //! ## Edge cases
 //!
