@@ -169,6 +169,9 @@ pub(crate) struct IdTransform {
     pub(crate) prefix: &'static [u8],
     pub(crate) suffix: &'static [u8],
     pub(crate) body: BodyKind,
+    /// Number of transforms from this one to the end of its group
+    /// (itself included), as laid out by [`identity_transforms`].
+    group_rest: u8,
 }
 
 impl IdTransform {
@@ -211,6 +214,7 @@ pub(crate) fn identity_transforms() -> Vec<IdTransform> {
             prefix: PREFIX_SUFFIX[pre as usize],
             suffix: PREFIX_SUFFIX[suf as usize],
             body,
+            group_rest: 1,
         });
     }
     // Stable sort: `id` order is kept inside each group.
@@ -222,6 +226,11 @@ pub(crate) fn identity_transforms() -> Vec<IdTransform> {
         };
         (t.prefix_id, body)
     });
+    for i in (0..v.len().saturating_sub(1)).rev() {
+        if v[i].same_group(&v[i + 1]) {
+            v[i].group_rest = v[i + 1].group_rest + 1;
+        }
+    }
     v
 }
 
@@ -260,10 +269,10 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 /// longest emit_len found; among equally long matches the lowest
 /// transform id wins, then the earliest word in the hash chain.
 ///
-/// `transforms` may be in any order, but the search is fastest when
-/// transforms sharing a prefix and body kind are adjacent, as
-/// [`identity_transforms`] arranges: each such run shares one hash-chain
-/// walk (bounded to 32 steps) and one body comparison per word.
+/// `transforms` is (a suffix of) the list [`identity_transforms`] built:
+/// each run of transforms sharing a prefix and body kind shares one
+/// hash-chain walk (bounded to 32 steps) and one body comparison per
+/// word.
 ///
 /// Constraints: word_len must be in `[MIN_DICTIONARY_WORD_LENGTH,
 /// MAX_DICTIONARY_WORD_LENGTH]` AND the dictionary class for that length
@@ -285,10 +294,7 @@ pub(crate) fn find_dict_match(
 
     let mut rest = transforms;
     while let Some(first) = rest.first() {
-        let group_len = rest
-            .iter()
-            .position(|t| !t.same_group(first))
-            .unwrap_or(rest.len());
+        let group_len = (first.group_rest as usize).clamp(1, rest.len());
         let (group, next) = rest.split_at(group_len);
         rest = next;
 
