@@ -233,23 +233,25 @@ fn encode_payload(input: &[u8], out: &mut Vec<u8>) {
                 let key = hash3([input[i], input[i + 1], input[i + 2]]);
                 let prev = table[key];
                 table[key] = i as u32;
-                if prev != HASH_EMPTY {
-                    let p = prev as usize;
-                    if p < i && i - p <= MAX_DISTANCE && i - p >= 1 {
-                        // Verify the 3-byte prefix.
-                        if input[p] == input[i]
-                            && input[p + 1] == input[i + 1]
-                            && input[p + 2] == input[i + 2]
-                        {
-                            // Extend forward, 8 bytes at a time.
-                            let len = 3 + match_forward(input, i + 3, p + 3, input.len());
-                            Some((p, len))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    }
+                // A usable candidate is in the window and starts with the
+                // same 3 bytes. Test all of that with one branch: on
+                // incompressible input the separate tests each
+                // mispredict often. (`HASH_EMPTY` is never `< i`.)
+                let p = (prev as usize).min(i);
+                let dist = i - p;
+                let head = |k: usize| {
+                    let b = &input[k..k + 3];
+                    u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16
+                };
+                // `dist - 1` has no bit at or above MAX_DISTANCE's (a power
+                // of two) exactly when `1 <= dist <= MAX_DISTANCE`. Pure bit
+                // arithmetic keeps the compiler from splitting this back
+                // into separate branches.
+                let out_of_window = dist.wrapping_sub(1) & !(MAX_DISTANCE - 1);
+                if (head(p) ^ head(i)) as usize | out_of_window == 0 {
+                    // Extend forward, 8 bytes at a time.
+                    let len = 3 + match_forward(input, i + 3, p + 3, input.len());
+                    Some((p, len))
                 } else {
                     None
                 }

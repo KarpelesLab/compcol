@@ -192,6 +192,171 @@ enum HalfByteOp {
 }
 
 impl Decoder {
+    /// Copy as much of `pm` as fits into `output` (and `out_history`),
+    /// stopping at the declared `target`. Returns `true` once `target` is
+    /// reached: a match that over-shoots it is clamped silently (valid
+    /// streams never do that; the producer was buggy) and the stream is
+    /// done.
+    fn copy_match(
+        &mut self,
+        pm: &mut PendingMatch,
+        output: &mut [u8],
+        written: &mut usize,
+        target: u64,
+    ) -> Result<bool, Error> {
+        let dist = pm.distance as usize;
+        while pm.remaining > 0 && *written < output.len() {
+            let h = &mut self.out_history;
+            if dist == 0 || dist > h.len() {
+                return Err(Error::InvalidDistance);
+            }
+            // Bounded steps keep `out_history` (trimmed in between)
+            // small however long the match is.
+            let n = (pm.remaining as usize)
+                .min(output.len() - *written)
+                .min((target - self.produced) as usize)
+                .min(MAX_DISTANCE);
+            let start = h.len();
+            let src = start - dist;
+            // `h[src..]` repeats with period `dist`, so each step can
+            // copy everything appended so far: the run doubles.
+            while h.len() - start < n {
+                let k = (n - (h.len() - start)).min(h.len() - src);
+                h.extend_from_within(src..src + k);
+            }
+            output[*written..*written + n].copy_from_slice(&h[start..start + n]);
+            *written += n;
+            self.produced += n as u64;
+            pm.remaining -= n as u32;
+            if self.produced >= target {
+                self.header = HeaderPhase::Done;
+                return Ok(true);
+            }
+            self.trim_history();
+        }
+        Ok(false)
+    }
+
+    /// Decode symbols straight into `output` while they are plain: a
+    /// literal, or a match whose length field is buffered and that fits
+    /// both the output space and the declared length. Anything else
+    /// stops the loop *before* the symbol, leaving exactly the state the
+    /// symbol-at-a-time path would have reached on its own. Errors are
+    /// the ones that path reports for the same symbol. Returns whether
+    /// any byte was decoded. Only called with nothing pending.
+    fn decode_fast(
+        &mut self,
+        output: &mut [u8],
+        written: &mut usize,
+        target: u64,
+    ) -> Result<bool, Error> {
+        let base = *written;
+        let mut o = base;
+        let res = self.decode_fast_inner(output, &mut o, target);
+        if o == base {
+            return res.map(|()| false);
+        }
+        self.compact_buf();
+        self.produced += (o - base) as u64;
+        // Keep the newest bytes as history; anything `MAX_DISTANCE` back
+        // or more can no longer be referenced.
+        let new = &output[base..o];
+        if new.len() >= MAX_DISTANCE {
+            self.out_history.clear();
+            self.out_history
+                .extend_from_slice(&new[new.len() - MAX_DISTANCE..]);
+        } else {
+            self.out_history.extend_from_slice(new);
+            self.trim_history();
+        }
+        *written = o;
+        res.map(|()| true)
+    }
+
+    fn decode_fast_inner(
+        &mut self,
+        output: &mut [u8],
+        o: &mut usize,
+        target: u64,
+    ) -> Result<(), Error> {
+        let base = *o;
+        loop {
+            let produced = self.produced + (*o - base) as u64;
+            if produced >= target {
+                return Ok(());
+            }
+            if self.flag_bits_left == 0 {
+                let Some(f) = self.peek_u32(0) else {
+                    return Ok(());
+                };
+                self.flags = f;
+                self.flag_bits_left = 32;
+                self.pos += 4;
+            }
+            if self.flags & 0x8000_0000 == 0 {
+                // Literal byte.
+                let (Some(&b), true) = (self.buf.get(self.pos), *o < output.len()) else {
+                    return Ok(());
+                };
+                output[*o] = b;
+                *o += 1;
+                self.pos += 1;
+                self.flags <<= 1;
+                self.flag_bits_left -= 1;
+                continue;
+            }
+            let Some(sym) = self.peek_u16(0) else {
+                return Ok(());
+            };
+            let distance = ((u32::from(sym) >> 3) + 1) as usize;
+            let lc = u32::from(sym & 0x7);
+            let Some((length, len_consumed, hb_op)) = try_read_length_at(self, self.pos + 2, lc)?
+            else {
+                return Ok(());
+            };
+            if length < 3 {
+                return Err(Error::Corrupt);
+            }
+            if distance > MAX_DISTANCE || distance as u64 > produced {
+                return Err(Error::InvalidDistance);
+            }
+            let len = length as usize;
+            if len > output.len() - *o || len as u64 > target - produced {
+                // Leave it to the path that can split it.
+                return Ok(());
+            }
+            self.pos += 2 + len_consumed;
+            self.apply_half_byte_op(hb_op);
+            self.flags <<= 1;
+            self.flag_bits_left -= 1;
+
+            let at = *o;
+            let back = at - base;
+            if distance > back {
+                // The source starts in `out_history`.
+                let from_hist = distance - back;
+                let h = &self.out_history;
+                let hstart = h
+                    .len()
+                    .checked_sub(from_hist)
+                    .ok_or(Error::InvalidDistance)?;
+                let r = from_hist.min(len);
+                output[at..at + r].copy_from_slice(&h[hstart..hstart + r]);
+                lz_copy(output, at + r, distance, len - r);
+            } else if len <= 8 && distance >= 8 && output.len() - at >= 8 {
+                // Short matches dominate: one fixed 8-byte move beats a
+                // call to a variable-length copy. It may spill past the
+                // match into bytes not decoded yet.
+                output.copy_within(at - distance..at - distance + 8, at);
+            } else if len <= 16 && distance >= 16 && output.len() - at >= 16 {
+                output.copy_within(at - distance..at - distance + 16, at);
+            } else {
+                lz_copy(output, at, distance, len);
+            }
+            *o += len;
+        }
+    }
+
     /// Apply a `HalfByteOp` to `self.half_byte`.
     fn apply_half_byte_op(&mut self, op: HalfByteOp) {
         match op {
@@ -239,27 +404,20 @@ impl Decoder {
 
             // 2. Drain any pending match.
             if let Some(mut pm) = self.pending_match.take() {
-                while pm.remaining > 0 && *written < output.len() {
-                    if (pm.distance as usize) > self.out_history.len() {
-                        return Err(Error::InvalidDistance);
-                    }
-                    let src = self.out_history.len() - pm.distance as usize;
-                    let b = self.out_history[src];
-                    self.emit_byte(b, output, written);
-                    pm.remaining -= 1;
-                    if self.produced >= target {
-                        // Match should not over-shoot target on valid
-                        // streams; if it did the producer was buggy. We
-                        // clamp silently and return.
-                        self.header = HeaderPhase::Done;
-                        return Ok(());
-                    }
+                if self.copy_match(&mut pm, output, written, target)? {
+                    return Ok(());
                 }
-                self.trim_history();
                 if pm.remaining > 0 {
                     self.pending_match = Some(pm);
                     return Ok(());
                 }
+                continue;
+            }
+
+            // 2b. Bulk-decode the plain symbols that follow; whatever it
+            // leaves (a symbol that does not fit, an error, the tail of
+            // the input, the end) is handled one symbol at a time below.
+            if self.decode_fast(output, written, target)? {
                 continue;
             }
 
@@ -368,24 +526,39 @@ impl Decoder {
                 distance: distance as u32,
                 remaining: length,
             };
-            while pm.remaining > 0 && *written < output.len() {
-                if (pm.distance as usize) > self.out_history.len() {
-                    return Err(Error::InvalidDistance);
-                }
-                let src = self.out_history.len() - pm.distance as usize;
-                let b = self.out_history[src];
-                self.emit_byte(b, output, written);
-                pm.remaining -= 1;
-                if self.produced >= target {
-                    self.header = HeaderPhase::Done;
-                    return Ok(());
-                }
+            if self.copy_match(&mut pm, output, written, target)? {
+                return Ok(());
             }
-            self.trim_history();
             if pm.remaining > 0 {
                 self.pending_match = Some(pm);
                 return Ok(());
             }
+        }
+    }
+}
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst` unless `len == 0`), where the source may overlap
+/// what is being written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
         }
     }
 }
