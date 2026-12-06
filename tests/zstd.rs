@@ -803,6 +803,51 @@ fn lcg_bytes(seed: u32, len: usize) -> Vec<u8> {
     out
 }
 
+/// Incompressible input is crossed in growing strides rather than searched
+/// at every byte; the output is then a Raw_Block per block, and a repeat
+/// of an incompressible stretch is still found (the stride is caught up
+/// backwards), at every positive level.
+#[test]
+fn incompressible_stretches_and_their_repeats() {
+    let noise = lcg_bytes(11, 300_000);
+    let mut input = noise.clone();
+    input.extend_from_slice(&gen_words(50_000));
+    input.extend_from_slice(&noise[1000..250_000]);
+    for level in [1, 3, 6, 12] {
+        let encoded = encode_at_level(&noise, level);
+        assert!(encoded.len() <= noise.len() + 64, "level {level}");
+        assert_eq!(decode_chunked(&encoded, 4096, 4096).unwrap(), noise);
+
+        let encoded = encode_at_level(&input, level);
+        assert_eq!(decode_chunked(&encoded, 4096, 4096).unwrap(), input);
+        // The 249 000-byte repeat costs next to nothing.
+        assert!(
+            encoded.len() < noise.len() + 20_000,
+            "level {level}: {} bytes",
+            encoded.len()
+        );
+    }
+}
+
+/// Past the retained window (8 MiB plus slack) the encoder cuts the front of
+/// its history and rebases the match finder instead of re-indexing; matches
+/// found after the cut must still point at the right bytes.
+#[test]
+fn history_cut_keeps_matches_valid() {
+    // 1 MiB of noise repeated: every copy is a match ~1 MiB back, and the
+    // stream crosses the cut point (10 MiB) more than once.
+    let unit = lcg_bytes(5, 1 << 20);
+    let mut input = Vec::with_capacity(13 << 20);
+    for i in 0..13u8 {
+        input.extend_from_slice(&unit);
+        // A marker byte per copy shifts the alignment against block borders.
+        input.push(i);
+    }
+    let encoded = encode_at_level(&input, 1);
+    assert!(encoded.len() < (3 << 20) / 2, "{} bytes", encoded.len());
+    assert_eq!(decode_chunked(&encoded, 1 << 16, 1 << 16).unwrap(), input);
+}
+
 // ─── factory lookup ─────────────────────────────────────────────────────
 
 #[cfg(feature = "factory")]

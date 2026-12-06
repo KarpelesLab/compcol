@@ -649,6 +649,50 @@ fn linked_beats_independent_across_boundary() {
     );
 }
 
+/// The default (fast) parse finds cross-block matches through a hash table it
+/// carries from block to block over a sliding history buffer. Repeats sitting
+/// just under 64 KiB back, across many blocks and history slides, at every
+/// block size, in pieces of every alignment: each must round-trip (also
+/// through the system tool, when present) and the repeats must be found.
+#[test]
+fn fast_linked_matches_survive_history_slides() {
+    // Chunks of noise just under 64 KiB, each repeated once, so the second
+    // copy only compresses through references ~63 KiB back, usually into an
+    // earlier block.
+    let mut payload = Vec::new();
+    for i in 0..30 {
+        let fresh = noise(i + 2, 63 * 1024 + 17 * i as usize);
+        payload.extend_from_slice(&fresh);
+        payload.extend_from_slice(&fresh);
+    }
+    for block_max_size in [
+        BlockMaxSize::Max64KB,
+        BlockMaxSize::Max256KB,
+        BlockMaxSize::Max1MB,
+        BlockMaxSize::Max4MB,
+    ] {
+        for level in [0, 2] {
+            let cfg = EncoderConfig {
+                block_max_size,
+                level,
+                ..Default::default()
+            };
+            let encoded = encode_with_cfg_chunked(cfg, &payload, 7777, 5000);
+            assert_eq!(decode_chunked(&encoded, 3333, 4444), payload);
+            // Half the payload is a repeat.
+            assert!(
+                encoded.len() < payload.len() * 6 / 10,
+                "{block_max_size:?} level {level}: {} of {}",
+                encoded.len(),
+                payload.len()
+            );
+            if system_lz4_available() {
+                assert_eq!(system_decompress(&encoded).as_ref(), Some(&payload));
+            }
+        }
+    }
+}
+
 /// Our linked-block (default) encoder output must decode byte-for-byte through
 /// the system `lz4` tool across multiple blocks — the core cross-block
 /// reference path.
