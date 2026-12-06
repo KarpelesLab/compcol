@@ -523,40 +523,42 @@ impl CanonicalTable {
 
 struct BitWriter {
     out: Vec<u8>,
-    cur: u8,
-    nbits: u8,
+    /// Pending bits, right-aligned; fewer than 32 between writes.
+    acc: u64,
+    nbits: u32,
 }
 
 impl BitWriter {
-    fn new() -> Self {
+    fn with_capacity(n: usize) -> Self {
         Self {
-            out: Vec::new(),
-            cur: 0,
+            out: Vec::with_capacity(n),
+            acc: 0,
             nbits: 0,
         }
     }
 
     /// Write the low `len` bits of `code`, MSB-first.
+    #[inline(always)]
     fn write(&mut self, code: u16, len: u8) {
-        let mut i = len;
-        while i > 0 {
-            i -= 1;
-            let bit = ((code >> i) & 1) as u8;
-            self.cur = (self.cur << 1) | bit;
-            self.nbits += 1;
-            if self.nbits == 8 {
-                self.out.push(self.cur);
-                self.cur = 0;
-                self.nbits = 0;
-            }
+        let len = len as u32;
+        let code = code as u64 & ((1u64 << len) - 1);
+        self.acc = (self.acc << len) | code;
+        self.nbits += len;
+        if self.nbits >= 32 {
+            self.nbits -= 32;
+            self.out
+                .extend_from_slice(&((self.acc >> self.nbits) as u32).to_be_bytes());
         }
     }
 
     /// Flush any partial byte, padding with zero bits.
     fn finish(mut self) -> Vec<u8> {
+        while self.nbits >= 8 {
+            self.nbits -= 8;
+            self.out.push((self.acc >> self.nbits) as u8);
+        }
         if self.nbits > 0 {
-            self.cur <<= 8 - self.nbits;
-            self.out.push(self.cur);
+            self.out.push((self.acc << (8 - self.nbits)) as u8);
         }
         self.out
     }
@@ -609,7 +611,12 @@ fn encode_stream(input: &[u8]) -> Vec<u8> {
     encode_lengths(&lengths, &mut out);
 
     let codes = canonical_codes(&lengths);
-    let mut bw = BitWriter::new();
+    let bits: u64 = counts
+        .iter()
+        .zip(lengths.iter())
+        .map(|(&c, &l)| c * l as u64)
+        .sum();
+    let mut bw = BitWriter::with_capacity(bits.div_ceil(8).min(usize::MAX as u64) as usize + 8);
     for &b in input {
         let s = b as usize;
         bw.write(codes[s], lengths[s]);
@@ -727,6 +734,96 @@ fn decode_stream(input: &[u8], output_limit: u64) -> Result<Vec<u8>, Error> {
     let mut have: u32 = 0;
     let mut pos = 0usize; // next byte in `data` to load
     let shift0 = 64 - max;
+
+    // A second table over the next `fb` bits that resolves one or two whole
+    // codes at once (entry: first symbol, second symbol, symbol count in
+    // bits 16..18, bits used in bits 20..25; count 0 means the first code
+    // is longer than `fb` bits).
+    let fb = max.min(11);
+    let mut pair_tbl = alloc::vec![0u32; 1usize << fb];
+    for (i, slot) in pair_tbl.iter_mut().enumerate() {
+        let i = i as u32;
+        let lookup = |bits: u32| dec_tbl[(bits << (max - fb)) as usize];
+        let e1 = lookup(i);
+        let l1 = (e1 >> 8) as u32;
+        if l1 == 0 || l1 > fb {
+            continue;
+        }
+        let rest = (i << l1) & ((1 << fb) - 1);
+        let e2 = lookup(rest);
+        let l2 = (e2 >> 8) as u32;
+        *slot = if l2 != 0 && l1 + l2 <= fb {
+            (e1 & 0xff) as u32 | ((e2 & 0xff) as u32) << 8 | 2 << 16 | (l1 + l2) << 20
+        } else {
+            (e1 & 0xff) as u32 | 1 << 16 | l1 << 20
+        };
+    }
+    let fshift = 64 - fb;
+    // Pairs only pay when two codes often fit the `fb` bits: when the
+    // payload averages at most six bits a symbol.
+    let use_pairs = (data.len() as u64) * 8 <= orig_len as u64 * 6;
+
+    // Bulk: while eight payload bytes remain, refill a word at a time; the
+    // bits buffered are then all real (at least 56), enough for the two
+    // lookups (at most 30 bits) after each refill, which therefore need no
+    // truncation check.
+    //
+    // The symbols go into `out` at `o`, both bytes of a pair entry written
+    // whatever its count, so `out` is kept zero-filled ahead of `o` (grown
+    // as the output actually materialises) and cut back after.
+    let mut o = 0usize;
+    out.resize(out.capacity(), 0);
+    while pos + 8 <= data.len() && orig_len - o >= 4 {
+        if out.len() - o < 4 {
+            // `out.len() < o + 4 <= orig_len` here.
+            let grow = out.len().max(4).min(orig_len + 4 - out.len());
+            out.resize(out.len() + grow, 0);
+        }
+        let w = u64::from_be_bytes(data[pos..pos + 8].try_into().unwrap());
+        acc |= w >> have;
+        let take = (63 - have) >> 3;
+        pos += take as usize;
+        have += take * 8;
+        if !use_pairs {
+            // Long codes on average: three single lookups (at most 45 bits).
+            for _ in 0..3 {
+                let entry = dec_tbl[(acc >> shift0) as usize];
+                let len = (entry >> 8) as u32;
+                if len == 0 {
+                    return Err(Error::Corrupt);
+                }
+                out[o] = entry as u8;
+                o += 1;
+                acc <<= len;
+                have -= len;
+            }
+            continue;
+        }
+        for _ in 0..2 {
+            let e = pair_tbl[(acc >> fshift) as usize];
+            let (n, used) = if e != 0 {
+                out[o] = e as u8;
+                out[o + 1] = (e >> 8) as u8;
+                ((e >> 16 & 3) as usize, e >> 20)
+            } else {
+                let entry = dec_tbl[(acc >> shift0) as usize];
+                let len = (entry >> 8) as u32;
+                if len == 0 {
+                    return Err(Error::Corrupt);
+                }
+                out[o] = entry as u8;
+                (1, len)
+            };
+            o += n;
+            acc <<= used;
+            have -= used;
+        }
+    }
+    out.truncate(o);
+    // Bits below `have` may hold the next payload bytes (the next refill
+    // would OR them in again); the tail below wants them clear.
+    acc &= u64::MAX.checked_shl(64 - have).unwrap_or(0);
+
     while out.len() < orig_len {
         while have <= 56 && pos < data.len() {
             acc |= (data[pos] as u64) << (56 - have);
