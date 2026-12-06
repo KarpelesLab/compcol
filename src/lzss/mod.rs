@@ -157,26 +157,29 @@ impl Encoder {
         let n = data.len();
         const MIN_MATCH: usize = THRESHOLD + 1;
 
-        const HASH_BITS: u32 = 15;
+        // The hash only groups candidates: every position in the window with
+        // the same 3 bytes is on the same chain, newest first, whatever the
+        // hash, and the match lengths are exact, so the chosen match does
+        // not depend on it. Fewer collisions mean shorter chains to walk.
+        const HASH_BITS: u32 = 16;
         const HASH_SIZE: usize = 1 << HASH_BITS;
-        // `u32` positions (halving the `prev` ring vs `usize`) — the reachable
-        // window is 4 KiB and inputs this codec sees fit in 32 bits; the smaller
-        // array is markedly cheaper to allocate/zero on match-heavy input where
-        // the finder itself does almost no work.
+        // `u32` positions — inputs this codec sees fit in 32 bits.
         const NIL: u32 = u32::MAX;
         let mut head = vec![NIL; HASH_SIZE];
-        let mut prev = vec![NIL; n];
+        // Chain links, as a ring over the window: the walk only follows
+        // links of positions at most `N - F` back, and a slot is reused
+        // only by the position `N` later.
+        let mut prev = vec![NIL; N];
         let hash3 = |i: usize| -> usize {
-            let a = data[i] as usize;
-            let b = data[i + 1] as usize;
-            let c = data[i + 2] as usize;
-            ((a << 10) ^ (b << 5) ^ c).wrapping_mul(2_654_435_761) >> (32 - HASH_BITS)
-                & (HASH_SIZE - 1)
+            let b = &data[i..i + 3];
+            let v = u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16;
+            (v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize
         };
 
-        // Group buffer: 1 flag byte + up to 8 tokens × 2 bytes = 17.
-        let mut code_buf = [0u8; 17];
-        let mut code_ptr: usize = 1;
+        // Tokens go straight into `out`, after a placeholder for their
+        // group's flag byte (at `flag_pos`), filled in as the group goes.
+        let out = &mut self.output;
+        let mut flag_pos = 0usize;
         let mut mask: u8 = 1;
 
         let mut cur = 0usize;
@@ -195,10 +198,17 @@ impl Encoder {
                 // early once we hit the max length `F`.
                 while cand != NIL && (cand as usize) >= min_pos {
                     let cp = cand as usize;
-                    let mut k = 0usize;
-                    while k < max_len && data[cp + k] == data[cur + k] {
-                        k += 1;
+                    // Only a longer match replaces the best one, which
+                    // needs the byte at `best_len` to agree: test it first.
+                    // Once nothing longer is possible, no candidate is.
+                    if best_len >= max_len {
+                        break;
                     }
+                    if data[cp + best_len] != data[cur + best_len] {
+                        cand = prev[cp & (N - 1)];
+                        continue;
+                    }
+                    let k = match_len(data, cp, cur, max_len);
                     if k > best_len {
                         best_len = k;
                         best_cand = cp;
@@ -206,33 +216,26 @@ impl Encoder {
                             break;
                         }
                     }
-                    cand = prev[cp];
+                    cand = prev[cp & (N - 1)];
                 }
             }
 
+            if mask == 1 {
+                flag_pos = out.len();
+                out.push(0);
+            }
             let advance;
             if best_len <= THRESHOLD {
                 advance = 1;
-                code_buf[0] |= mask;
-                code_buf[code_ptr] = data[cur];
-                code_ptr += 1;
+                out[flag_pos] |= mask;
+                out.push(data[cur]);
             } else {
                 advance = best_len;
                 let best_pos = (best_cand + N - F) & (N - 1);
-                code_buf[code_ptr] = (best_pos & 0xFF) as u8;
-                code_ptr += 1;
-                code_buf[code_ptr] =
-                    (((best_pos >> 4) & 0xF0) | ((best_len - (THRESHOLD + 1)) & 0x0F)) as u8;
-                code_ptr += 1;
+                out.push((best_pos & 0xFF) as u8);
+                out.push((((best_pos >> 4) & 0xF0) | ((best_len - (THRESHOLD + 1)) & 0x0F)) as u8);
             }
-
-            mask = mask.wrapping_shl(1);
-            if mask == 0 {
-                self.output.extend_from_slice(&code_buf[..code_ptr]);
-                code_buf[0] = 0;
-                code_ptr = 1;
-                mask = 1;
-            }
+            mask = mask.rotate_left(1);
 
             // Splice every passed-over position into the chains (including
             // match interiors) so later positions can reference them.
@@ -240,16 +243,12 @@ impl Encoder {
             while inserted < insert_end {
                 if inserted + MIN_MATCH <= n {
                     let h = hash3(inserted);
-                    prev[inserted] = head[h];
+                    prev[inserted & (N - 1)] = head[h];
                     head[h] = inserted as u32;
                 }
                 inserted += 1;
             }
             cur += advance;
-        }
-
-        if code_ptr > 1 {
-            self.output.extend_from_slice(&code_buf[..code_ptr]);
         }
     }
 }
@@ -300,6 +299,52 @@ impl RawEncoder for Encoder {
         self.out_cursor = 0;
         self.finalized = false;
     }
+}
+
+/// Copy `len` bytes to `buf[dst..]` from `dist` bytes earlier
+/// (`1 <= dist <= dst` unless `len == 0`), where the source may overlap
+/// what is being written (so the `dist`-byte pattern repeats).
+#[inline]
+fn lz_copy(buf: &mut [u8], dst: usize, dist: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let src = dst - dist;
+    if len <= dist {
+        buf.copy_within(src..src + len, dst);
+    } else if dist == 1 {
+        let b = buf[src];
+        buf[dst..dst + len].fill(b);
+    } else {
+        // `buf[src..dst + done]` repeats with period `dist`, and `done`
+        // stays a multiple of it, so each step doubles the copied run.
+        let mut done = 0;
+        while done < len {
+            let n = (len - done).min(dist + done);
+            buf.copy_within(src..src + n, dst + done);
+            done += n;
+        }
+    }
+}
+
+/// Length of the common run of `buf[a..]` and `buf[b..]`, capped at `max`
+/// (`a < b`, `b + max <= buf.len()`). Compares 8 bytes at a time.
+#[inline]
+fn match_len(buf: &[u8], a: usize, b: usize, max: usize) -> usize {
+    let mut n = 0;
+    while n + 8 <= max {
+        let x = u64::from_le_bytes(buf[a + n..a + n + 8].try_into().unwrap());
+        let y = u64::from_le_bytes(buf[b + n..b + n + 8].try_into().unwrap());
+        let d = x ^ y;
+        if d != 0 {
+            return n + (d.trailing_zeros() / 8) as usize;
+        }
+        n += 8;
+    }
+    while n < max && buf[a + n] == buf[b + n] {
+        n += 1;
+    }
+    n
 }
 
 // ─── decoder ──────────────────────────────────────────────────────────────
@@ -373,6 +418,94 @@ impl Decoder {
         }
     }
 
+    /// Decode whole 8-token groups while one is sure to fit: all of its
+    /// input is present, the output has room for 8 maximal matches (plus
+    /// slack for fixed-size copies), and the declared length is not
+    /// reached within it. Leaves the decoder in `Flags`, exactly as the
+    /// token-at-a-time path would.
+    ///
+    /// Bytes are decoded into `output` only; matches read from there when
+    /// their source was decoded by this call, else (partly) from the ring,
+    /// which is brought up to date once at the end.
+    fn decode_groups(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) {
+        const GROUP_OUT: usize = 8 * F + 16;
+        let base = *written;
+        let w0 = self.ring_w;
+        let mut c = *consumed;
+        let mut o = base;
+        while input.len() - c >= 17
+            && output.len() - o >= GROUP_OUT
+            && (self.expected_len - self.emitted) as usize > GROUP_OUT
+        {
+            let start = o;
+            let mut flags = input[c];
+            c += 1;
+            for _ in 0..8 {
+                if flags & 1 != 0 {
+                    output[o] = input[c];
+                    c += 1;
+                    o += 1;
+                } else {
+                    let (b1, b2) = (input[c], input[c + 1]);
+                    c += 2;
+                    let pos = (b1 as usize) | ((b2 as usize & 0xF0) << 4);
+                    let len = (b2 as usize & 0x0F) + THRESHOLD + 1;
+                    // Reading ring slot `pos` while the next write goes to
+                    // slot `w` is a back-reference `dist` bytes back (a
+                    // whole ring back when they coincide), with the usual
+                    // overlap semantics when `dist < len`.
+                    let w = (w0 + (o - base)) & (N - 1);
+                    let dist = match (w.wrapping_sub(pos)) & (N - 1) {
+                        0 => N,
+                        d => d,
+                    };
+                    let back = o - base;
+                    if dist > back {
+                        // The source starts in the ring, before this call.
+                        let r = (dist - back).min(len);
+                        for (k, slot) in output[o..o + r].iter_mut().enumerate() {
+                            *slot = self.ring[(pos + k) & (N - 1)];
+                        }
+                        lz_copy(output, o + r, dist, len - r);
+                    } else if dist >= 16 {
+                        // One fixed 16-byte move (a match is at most 18):
+                        // it may spill past the match into bytes not
+                        // decoded yet, which the room check allows.
+                        output.copy_within(o - dist..o - dist + 16, o);
+                        if len > 16 {
+                            output.copy_within(o - dist + 16..o - dist + len, o + 16);
+                        }
+                    } else {
+                        lz_copy(output, o, dist, len);
+                    }
+                    o += len;
+                }
+                flags >>= 1;
+            }
+            self.emitted += (o - start) as u32;
+        }
+        // Fold the new bytes into the ring; only the last `N` matter.
+        let new = &output[base..o];
+        let skip = new.len().saturating_sub(N);
+        let mut w = (w0 + skip) & (N - 1);
+        let mut rest = &new[skip..];
+        while !rest.is_empty() {
+            let n = rest.len().min(N - w);
+            self.ring[w..w + n].copy_from_slice(&rest[..n]);
+            w = (w + n) & (N - 1);
+            rest = &rest[n..];
+        }
+        self.ring_w = w;
+        *consumed = c;
+        *written = o;
+    }
+
     /// Emit `b` into `output[*written]`, advance the ring buffer, and
     /// flip `phase` to `Done` once the declared length is reached.
     /// Returns `false` if the caller's output is full.
@@ -426,6 +559,7 @@ impl RawDecoder for Decoder {
                     }
                 }
                 DecPhase::Flags => {
+                    self.decode_groups(input, &mut consumed, output, &mut written);
                     if consumed >= input.len() {
                         return Ok(RawProgress {
                             consumed,
