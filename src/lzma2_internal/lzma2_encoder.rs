@@ -113,7 +113,8 @@ const CHUNK_COMP_CAP: usize = 58_000;
 /// it, so a match in a later chunk references data from any earlier chunk up to
 /// `dict_size`. Memory is bounded to `O(dict_size)` regardless of input length:
 ///
-/// - The match finder's `prev` ring is sized `O(dict_size)` (see [`HashChain`]).
+/// - The match finder's tables are sized `O(dict_size)` (see [`HashChain`],
+///   [`BinTree`]).
 /// - Only a sliding window of roughly `dict_size + WINDOW_SLOP` history plus one
 ///   pending chunk of lookahead (up to `CHUNK_UNCOMP_MAX`) is retained in `win`;
 ///   older bytes are dropped once the parse position has moved
@@ -233,7 +234,7 @@ impl Lzma2StreamEncoder {
     /// is emptied so its base is the reset point, which no match or rep
     /// distance may cross (every distance is bounds-checked against `base`),
     /// and `output_pos` restarts at zero to keep `pos_state` in step. Stale
-    /// hash-chain entries stay but always lie before `base`, so the chain walk
+    /// match-finder entries stay but always lie before `base`, so the search
     /// stops at them; this avoids clearing the `O(dict_size)` tables.
     pub fn reset_dict(&mut self) {
         debug_assert_eq!(self.pos, self.appended, "reset_dict with input pending");
@@ -279,7 +280,7 @@ impl Lzma2StreamEncoder {
     }
 
     /// Range-code from `self.pos` up to at most `target_end` through the shared
-    /// core/hash chain, returning `(body, actual_end)` where `actual_end` is
+    /// core and match finder, returning `(body, actual_end)` where `actual_end` is
     /// where the parse stopped (`≤ target_end`; earlier if the compressed body
     /// reached `CHUNK_COMP_CAP`).
     ///

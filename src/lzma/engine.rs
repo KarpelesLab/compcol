@@ -52,7 +52,8 @@ pub(crate) const PROPS_BYTE: u8 = (ENC_PB * 5 + ENC_LP) as u8 * 9 + ENC_LC as u8
 
 /// Match-finder + optimal-parser tuning expanded from the user-facing `level`
 /// byte. Higher levels widen `max_chain` (more hash-chain links walked per
-/// probe), raise `nice_match` (the length at which the chain walk gives up and
+/// probe at the greedy levels, a deeper binary-tree search at the optimal
+/// ones), raise `nice_match` (the length at which the search gives up and
 /// accepts the current match), and enlarge `opt_window` (how far ahead the
 /// optimal parser looks before committing a parse). This is the same
 /// speed-vs-ratio knob xz-utils exposes — we expose a small subset.
@@ -236,17 +237,9 @@ impl RangeEncoder {
         self.normalize();
     }
 
-    /// Encode `value` as `bits` direct (uniform) bits.
-    ///
-    /// The LZMA2 decoder in [`super::lzma2_decoder`] assembles direct bits
-    /// MSB-first: each decoded bit shifts the accumulator left, with the
-    /// first bit landing in the highest position. To match, we emit
-    /// MSB-first — bit `(value >> (bits-1)) & 1` first, bit 0 last.
-    ///
-    /// Note: this differs from `src/lzma/encoder.rs`, which is paired with
-    /// the LSB-first direct-bit assembly used by `src/lzma/` decoder. Both
-    /// orderings are internally consistent; we just need the encoder's
-    /// emission order to match the decoder it'll be fed to.
+    /// Encode `value` as `bits` direct (uniform) bits, **MSB-first**: bit
+    /// `(value >> (bits-1)) & 1` first, bit 0 last, as the LZMA format (and
+    /// both decoders in this crate, and liblzma) read them.
     fn encode_direct_bits(&mut self, value: u32, bits: u32) {
         let mut i = bits;
         while i > 0 {
@@ -512,7 +505,7 @@ impl LzmaEncCore {
     /// range coder — but deliberately keep `output_pos` running so the
     /// `pos_state` derivation stays continuous across chunks (matching the
     /// decoder, whose `output_pos` only resets on a dictionary reset, not a
-    /// state reset). The LZ history (hash chain) is owned outside the core and
+    /// state reset). The LZ history (match finder) is owned outside the core and
     /// is likewise preserved, so matches in this chunk can reference data from
     /// earlier chunks. This is the encoder counterpart of the LZMA2 `0xC0`
     /// "reset state + new props, dictionary continues" control byte.
@@ -1024,10 +1017,10 @@ impl Optimizer {
 }
 
 /// Fill `row[len_sym]` with the price of every length symbol `0..LEN_SYMBOLS`
-/// for the given length coder and `pos_state`. Mirrors [`LengthCoderEnc::price`]
-/// exactly but amortises the per-symbol choice/bittree work across the whole
-/// row — the optimal parser indexes the same `(pos_state, len)` cell many times
-/// per window, so one row build replaces hundreds of repeated bittree walks.
+/// for the given length coder and `pos_state`: the choice bits plus the
+/// low/mid/high bit-tree price of each symbol. The optimal parser indexes the
+/// same `(pos_state, len)` cell many times per window, so one row build
+/// replaces hundreds of repeated bit-tree walks.
 fn fill_len_row(
     row: &mut [u32; LEN_SYMBOLS],
     lc: &LengthCoderEnc,

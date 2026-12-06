@@ -116,7 +116,8 @@ struct LevelParams {
     /// inside the match finder). Capped to 64 MiB so the decoder's
     /// `DIC_SIZE_MAX` clamp doesn't kick in.
     dict_size: u32,
-    /// Maximum number of hash-chain links the match finder walks per probe.
+    /// Match-finder effort: hash-chain links walked per probe (greedy
+    /// levels), or a multiple of the binary-tree depth (optimal levels).
     max_chain: usize,
     /// Length at which the match finder stops looking for a longer candidate.
     nice_match: u32,
@@ -263,7 +264,8 @@ fn lookahead_margin(params: LevelParams) -> usize {
 /// window and forwards range-coded output bytes as they are produced. Peak
 /// memory is `O(dict_size)`:
 ///
-/// - the match finder's `prev` ring is `O(dict_size)` (see [`HashChain`]);
+/// - the match finder's tables are `O(dict_size)` (see [`HashChain`],
+///   [`BinTree`]);
 /// - only `dict_size + WINDOW_SLOP` history plus one lookahead margin of bytes
 ///   is retained in `win` — older bytes are dropped once the parse position has
 ///   moved past them.
