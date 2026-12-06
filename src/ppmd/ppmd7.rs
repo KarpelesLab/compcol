@@ -1156,21 +1156,46 @@ impl Ppmd7 {
                 return self.finish(sym);
             }
             self.prev_success = 0;
-            let mut i = self.ctx_num_stats(self.min_context) - 1;
-            loop {
-                s += 6;
-                let f = self.st_freq(s) as u32;
-                hi_cnt += f;
-                if hi_cnt > count {
+            // The context's `root_stats` states as one bounds-checked slice
+            // (always, in a consistent model); `None` takes the checked
+            // per-state walks, exactly as before.
+            let stats = s as usize;
+            let all = stats
+                .checked_add(6 * root_stats as usize)
+                .and_then(|end| self.base.get(stats..end));
+            if let Some(all) = all {
+                let mut hit = None;
+                for (k, st) in all.chunks_exact(6).enumerate().skip(1) {
+                    let f = st[1] as u32;
+                    hi_cnt += f;
+                    if hi_cnt > count {
+                        hit = Some((k, f, st[0]));
+                        break;
+                    }
+                }
+                if let Some((k, f, sym)) = hit {
                     rc.decode(hi_cnt - f, f);
-                    self.found_state = s;
-                    let sym = self.st_symbol(s);
+                    self.found_state = s + 6 * k as u32;
                     self.update1();
                     return self.finish(sym);
                 }
-                i -= 1;
-                if i == 0 {
-                    break;
+            } else {
+                let mut i = root_stats - 1;
+                loop {
+                    s += 6;
+                    let f = self.st_freq(s) as u32;
+                    hi_cnt += f;
+                    if hi_cnt > count {
+                        rc.decode(hi_cnt - f, f);
+                        self.found_state = s;
+                        let sym = self.st_symbol(s);
+                        self.update1();
+                        return self.finish(sym);
+                    }
+                    i -= 1;
+                    if i == 0 {
+                        break;
+                    }
                 }
             }
             if count >= self.ctx_summ_freq(self.min_context) {
@@ -1179,12 +1204,24 @@ impl Ppmd7 {
             self.hi_bits_flag = self.hb2flag[self.st_symbol(self.found_state) as usize] as u32;
             rc.decode(hi_cnt, self.ctx_summ_freq(self.min_context) - hi_cnt);
             char_mask = [0xFF; 256];
-            char_mask[self.st_symbol(s) as usize] = 0;
-            let mut i = self.ctx_num_stats(self.min_context) - 1;
-            while i != 0 {
-                s -= 6;
-                char_mask[self.st_symbol(s) as usize] = 0;
-                i -= 1;
+            match stats
+                .checked_add(6 * root_stats as usize)
+                .and_then(|end| self.base.get(stats..end))
+            {
+                Some(all) => {
+                    for st in all.chunks_exact(6) {
+                        char_mask[st[0] as usize] = 0;
+                    }
+                }
+                None => {
+                    char_mask[self.st_symbol(s) as usize] = 0;
+                    let mut i = self.ctx_num_stats(self.min_context) - 1;
+                    while i != 0 {
+                        s -= 6;
+                        char_mask[self.st_symbol(s) as usize] = 0;
+                        i -= 1;
+                    }
+                }
             }
         } else {
             let (row, col) = self.bin_summ_index();
