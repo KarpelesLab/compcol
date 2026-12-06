@@ -435,3 +435,40 @@ fn encoder_and_decoder_reset() {
     assert_eq!(decode(&s1).unwrap(), b"first stream payload");
     assert_eq!(decode(&s2).unwrap(), b"second!");
 }
+
+/// Runs of noise and of text alternate, so the coder switches between its
+/// branching and its mask-select bit coding (picked per run from the
+/// previous run's ratio) in both directions, on each side independently;
+/// decoding in large and in odd-sized pieces must still round-trip.
+#[test]
+fn round_trip_switching_bit_coding() {
+    let mut data = Vec::new();
+    let mut s = 0x2545_F491u32;
+    for k in 0..12 {
+        for _ in 0..(3000 + k * 1700) {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            data.push(if k % 2 == 0 {
+                (s >> 24) as u8
+            } else {
+                b"the quick brown fox "[(s >> 28) as usize % 20]
+            });
+        }
+    }
+    let enc = encode(&data);
+    assert_eq!(decode(&enc).unwrap(), data);
+    for piece in [1 << 20, 4095, 10_007] {
+        let mut dec = RangeCoder::decoder();
+        let mut buf = vec![0u8; piece];
+        let (p, _) = dec.decode(&enc, &mut buf).unwrap();
+        assert_eq!(p.consumed, enc.len());
+        let mut out = Vec::new();
+        loop {
+            let (p, status) = dec.finish(&mut buf).unwrap();
+            out.extend_from_slice(&buf[..p.written]);
+            if matches!(status, Status::StreamEnd) {
+                break;
+            }
+        }
+        assert_eq!(out, data, "piece {piece}");
+    }
+}

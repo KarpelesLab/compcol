@@ -101,6 +101,24 @@ const MOVE_BITS: u32 = 5;
 /// Renormalization threshold: keep `range >= 2^24`.
 const TOP: u32 = 1 << 24;
 
+/// Bytes coded per run; each run's bit coding is picked from the previous
+/// run's compression ratio.
+const RUN: usize = 4096;
+
+/// Whether the run after one that turned `bytes` input bytes into `coded`
+/// payload bytes should code its bits by mask-select rather than by branch.
+///
+/// The model's bits are only as predictable as the data is compressible:
+/// past about 7 bits per byte they are close to coin flips, a branch on each
+/// mispredicts about half the time, and computing both outcomes is much
+/// cheaper. On compressible data the branches predict well and beat the
+/// longer dependency chain of the select. Either way the coded bits are the
+/// same; this only picks the faster code path.
+#[inline]
+fn select_bits(bytes: usize, coded: usize) -> bool {
+    coded.saturating_mul(8) > bytes.saturating_mul(7)
+}
+
 /// Zero-sized marker type implementing [`Algorithm`] for the range coder.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RangeCoder;
@@ -268,12 +286,35 @@ impl RangeEncoder {
     }
 
     /// Encode every byte of `input` as an 8-bit bit-tree walk against the
-    /// shared `probs` model. Hoists `range`/`low` into locals so they live in
-    /// registers across the inner loop and indexes `probs` with `node & 0xFF`
-    /// (the walk only reads nodes `1..=255`, so the mask is a no-op that lets
-    /// the compiler drop the bounds check on the fixed 256-entry array).
-    #[inline]
+    /// shared `probs` model, a [`RUN`]-byte run at a time, picking each run's
+    /// bit coding from how well the previous run compressed (see
+    /// [`select_bits`]).
     fn encode_bytes(&mut self, out: &mut Vec<u8>, probs: &mut [u16; TREE_NODES], input: &[u8]) {
+        let mut select = false;
+        for run in input.chunks(RUN) {
+            let before = out.len();
+            if select {
+                self.encode_run::<true>(out, probs, run);
+            } else {
+                self.encode_run::<false>(out, probs, run);
+            }
+            select = select_bits(run.len(), out.len() - before);
+        }
+    }
+
+    /// Encode `input`, branching on each bit (`SELECT == false`) or
+    /// computing both outcomes and selecting by mask (`SELECT == true`).
+    /// Hoists `range`/`low` into locals so they live in registers across the
+    /// inner loop and indexes `probs` with `node & 0xFF` (the walk only reads
+    /// nodes `1..=255`, so the mask is a no-op that lets the compiler drop
+    /// the bounds check on the fixed 256-entry array).
+    #[inline]
+    fn encode_run<const SELECT: bool>(
+        &mut self,
+        out: &mut Vec<u8>,
+        probs: &mut [u16; TREE_NODES],
+        input: &[u8],
+    ) {
         let mut range = self.range;
         let mut low = self.low;
         for &byte in input {
@@ -286,7 +327,14 @@ impl RangeEncoder {
                 let slot = node & (TREE_NODES - 1);
                 let p = probs[slot];
                 let bound = (range >> PROB_BITS) * (p as u32);
-                if bit == 0 {
+                if SELECT {
+                    let up = p + (((1u16 << PROB_BITS) - p) >> MOVE_BITS);
+                    let down = p - (p >> MOVE_BITS);
+                    let mask = bit.wrapping_neg();
+                    low += (bound & mask) as u64;
+                    range = (bound & !mask) | (range.wrapping_sub(bound) & mask);
+                    probs[slot] = (up & !mask as u16) | (down & mask as u16);
+                } else if bit == 0 {
                     range = bound;
                     probs[slot] = p + (((1u16 << PROB_BITS) - p) >> MOVE_BITS);
                 } else {
@@ -512,10 +560,9 @@ impl RangeDecoder {
     }
 
     /// Decode `out.len()` bytes into `out`, each an 8-bit bit-tree walk
-    /// against `probs`. Mirrors [`RangeEncoder::encode_bytes`]: hoists
-    /// `range`/`code`/`pos` into locals so they stay in registers across the
-    /// inner loop, and indexes `probs` with `node & 0xFF` (the walk only
-    /// reads nodes `1..=255`, a no-op mask that elides the bounds check).
+    /// against `probs`, a [`RUN`]-byte run at a time, picking each run's bit
+    /// decoding from how well the previous run was compressed (see
+    /// [`select_bits`]).
     ///
     /// Past-end reads return 0 and flag `overran`; bounds are always
     /// respected. A correct, complete stream never over-reads (the encoder's
@@ -524,6 +571,29 @@ impl RangeDecoder {
     /// its declared length is reported as [`Error::UnexpectedEnd`] as soon
     /// as the first short byte is decoded — and again on any later call.
     fn decode_bytes(
+        &mut self,
+        payload: &[u8],
+        probs: &mut [u16; TREE_NODES],
+        out: &mut [u8],
+    ) -> Result<(), Error> {
+        let mut select = false;
+        for run in out.chunks_mut(RUN) {
+            let before = self.pos;
+            if select {
+                self.decode_run::<true>(payload, probs, run)?;
+            } else {
+                self.decode_run::<false>(payload, probs, run)?;
+            }
+            select = select_bits(run.len(), self.pos - before);
+        }
+        Ok(())
+    }
+
+    /// Decode `out`, branching on each bit or selecting by mask, as
+    /// [`RangeEncoder::encode_run`] encodes it. Hoists `range`/`code`/`pos`
+    /// into locals so they stay in registers across the inner loop.
+    #[inline]
+    fn decode_run<const SELECT: bool>(
         &mut self,
         payload: &[u8],
         probs: &mut [u16; TREE_NODES],
@@ -542,15 +612,24 @@ impl RangeDecoder {
                 let slot = node & (TREE_NODES - 1);
                 let p = probs[slot];
                 let bound = (range >> PROB_BITS) * (p as u32);
-                let bit = if code < bound {
+                let bit = if SELECT {
+                    let up = p + (((1u16 << PROB_BITS) - p) >> MOVE_BITS);
+                    let down = p - (p >> MOVE_BITS);
+                    let bit = (code >= bound) as u32;
+                    let mask = bit.wrapping_neg();
+                    code = code.wrapping_sub(bound & mask);
+                    range = (bound & !mask) | (range.wrapping_sub(bound) & mask);
+                    probs[slot] = (up & !mask as u16) | (down & mask as u16);
+                    bit as usize
+                } else if code < bound {
                     range = bound;
                     probs[slot] = p + (((1u16 << PROB_BITS) - p) >> MOVE_BITS);
-                    0usize
+                    0
                 } else {
                     code -= bound;
                     range -= bound;
                     probs[slot] = p - (p >> MOVE_BITS);
-                    1usize
+                    1
                 };
                 node = (node << 1) | bit;
                 while range < TOP {
