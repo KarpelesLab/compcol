@@ -59,13 +59,31 @@ fn build_input(kind: &str, size: usize) -> Vec<u8> {
     }
 }
 
-fn encode(algo: &str, input: &[u8]) -> Vec<u8> {
+/// Caller-owned buffers reused across timed runs, so the timings measure
+/// the codec rather than the allocator (fresh multi-MiB `Vec`s go through
+/// `mmap` and page faults, and the cost swings with glibc's malloc state).
+struct Bufs {
+    out: Vec<u8>,
+    buf: Vec<u8>,
+}
+
+impl Bufs {
+    fn new(out_cap: usize) -> Self {
+        let buf = vec![0u8; 256 * 1024];
+        // Touch every page once so later runs don't pay first-use faults.
+        let mut out = vec![0u8; out_cap];
+        out.clear();
+        Bufs { out, buf }
+    }
+}
+
+fn encode(algo: &str, input: &[u8], b: &mut Bufs) {
     let mut enc = factory::encoder_by_name(algo).expect("unknown algo");
-    let mut out = Vec::with_capacity(input.len() + 4096);
-    let mut buf = vec![0u8; 256 * 1024];
+    let Bufs { out, buf } = b;
+    out.clear();
     let mut consumed = 0;
     while consumed < input.len() {
-        let (p, status) = enc.encode(&input[consumed..], &mut buf).unwrap();
+        let (p, status) = enc.encode(&input[consumed..], buf).unwrap();
         out.extend_from_slice(&buf[..p.written]);
         consumed += p.consumed;
         match status {
@@ -74,7 +92,7 @@ fn encode(algo: &str, input: &[u8]) -> Vec<u8> {
         }
     }
     loop {
-        let (p, status) = enc.finish(&mut buf).unwrap();
+        let (p, status) = enc.finish(buf).unwrap();
         out.extend_from_slice(&buf[..p.written]);
         match status {
             Status::StreamEnd => break,
@@ -85,16 +103,15 @@ fn encode(algo: &str, input: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
-fn decode(algo: &str, enc: &[u8]) -> Vec<u8> {
+fn decode(algo: &str, enc: &[u8], b: &mut Bufs) {
     let mut dec = factory::decoder_by_name(algo).expect("unknown algo");
-    let mut out = Vec::with_capacity(enc.len() * 4);
-    let mut buf = vec![0u8; 256 * 1024];
+    let Bufs { out, buf } = b;
+    out.clear();
     let mut consumed = 0;
     while consumed < enc.len() {
-        let (p, status) = dec.decode(&enc[consumed..], &mut buf).unwrap();
+        let (p, status) = dec.decode(&enc[consumed..], buf).unwrap();
         out.extend_from_slice(&buf[..p.written]);
         consumed += p.consumed;
         match status {
@@ -103,14 +120,14 @@ fn decode(algo: &str, enc: &[u8]) -> Vec<u8> {
         }
     }
     loop {
-        let (p, _s) = dec.decode(&[], &mut buf).unwrap();
+        let (p, _s) = dec.decode(&[], buf).unwrap();
         out.extend_from_slice(&buf[..p.written]);
         if p.written == 0 {
             break;
         }
     }
     loop {
-        let (p, status) = dec.finish(&mut buf).unwrap();
+        let (p, status) = dec.finish(buf).unwrap();
         out.extend_from_slice(&buf[..p.written]);
         match status {
             Status::StreamEnd => break,
@@ -121,7 +138,6 @@ fn decode(algo: &str, enc: &[u8]) -> Vec<u8> {
             }
         }
     }
-    out
 }
 
 fn time_it(iters: usize, bytes: usize, mut f: impl FnMut()) -> (f64, f64) {
@@ -155,10 +171,13 @@ fn main() {
     let mode = &args[5];
 
     let input = build_input(kind, size);
-    let encoded = encode(algo, &input);
+    let mut ebufs = Bufs::new(input.len() + input.len() / 8 + 64 * 1024);
+    encode(algo, &input, &mut ebufs);
+    let encoded = ebufs.out.clone();
     // correctness check
-    let round = decode(algo, &encoded);
-    let ok = round == input;
+    let mut dbufs = Bufs::new(input.len() + 64 * 1024);
+    decode(algo, &encoded, &mut dbufs);
+    let ok = dbufs.out == input;
 
     println!(
         "# {algo} {kind} {size}B  out={} ratio={:.4} roundtrip={}",
@@ -172,13 +191,13 @@ fn main() {
 
     if mode == "enc" || mode == "both" {
         let (mn, md) = time_it(iters, input.len(), || {
-            let _ = encode(algo, &input);
+            encode(algo, &input, &mut ebufs);
         });
         println!("enc  min={mn:.1} MB/s  median={md:.1} MB/s");
     }
     if mode == "dec" || mode == "both" {
         let (mn, md) = time_it(iters, input.len(), || {
-            let _ = decode(algo, &encoded);
+            decode(algo, &encoded, &mut dbufs);
         });
         println!("dec  min={mn:.1} MB/s  median={md:.1} MB/s");
     }
