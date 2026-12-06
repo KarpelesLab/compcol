@@ -239,6 +239,121 @@ impl<'a> RevBitReader<'a> {
     }
 }
 
+/// Word-at-a-time backward bit reader for the hot decode loops (Huffman
+/// literals, the sequence section).
+///
+/// The stream is read from its last byte (below the start marker) towards
+/// byte 0, MSB-first. `window` holds the 8 bytes at `data[pos..pos + 8]` as a
+/// little-endian word, so its top bit is the highest unread position of that
+/// stretch; `used` counts the bits of it already consumed from the top.
+/// [`Self::reload`] slides the window down by the whole bytes consumed, so
+/// between reloads every read is a shift, with no per-read bounds check; the
+/// caller reloads often enough that a valid stream never needs more than the
+/// 64 bits of one window between reloads.
+///
+/// Once the window reaches the start of the stream it cannot slide further;
+/// reading past the start then shows as `used > limit`, which
+/// [`Self::reload`] and [`Self::finished`] report. Bits read beyond the
+/// window in the meantime come back as zeros or garbage (never a panic), and
+/// whatever they decode to is discarded with the error.
+pub(crate) struct BackBits<'a> {
+    data: &'a [u8],
+    /// Start of the 8-byte window in `data` (0 for streams under 8 bytes).
+    pub(crate) pos: usize,
+    pub(crate) window: u64,
+    /// Bits consumed from the top of `window`.
+    pub(crate) used: u32,
+    /// Bits of the window that belong to the stream once `pos == 0`: 64, or
+    /// less for a stream shorter than 8 bytes (zero-padded at the bottom).
+    limit: u32,
+}
+
+impl<'a> BackBits<'a> {
+    /// Open `data`, which must end in a byte holding the start marker.
+    pub(crate) fn new(data: &'a [u8]) -> Result<Self, Error> {
+        let n = data.len();
+        let last = *data.last().ok_or(Error::Corrupt)?;
+        if last == 0 {
+            // No start marker.
+            return Err(Error::Corrupt);
+        }
+        let mut word = [0u8; 8];
+        let (pos, limit) = if n >= 8 {
+            word.copy_from_slice(&data[n - 8..]);
+            (n - 8, 64)
+        } else {
+            word[8 - n..].copy_from_slice(data);
+            (0, 8 * n as u32)
+        };
+        Ok(Self {
+            data,
+            pos,
+            window: u64::from_le_bytes(word),
+            // The marker bit and the zero bits above it.
+            used: last.leading_zeros() + 1,
+            limit,
+        })
+    }
+
+    /// The next 64 unread bits, MSB-aligned (zeros past the window).
+    #[inline(always)]
+    pub(crate) fn top(&self) -> u64 {
+        self.window.checked_shl(self.used).unwrap_or(0)
+    }
+
+    /// Read `n` bits (`n <= 32`; the caller keeps `used + n <= 64`).
+    ///
+    /// Out of contract — which only a stream read past its start can bring
+    /// about, and [`Self::reload`] / [`Self::finished`] then report it — the
+    /// result is garbage, never a panic: the shifts wrap, and `used` grows by
+    /// at most 32 per read between two reloads, the first of which fails.
+    #[inline(always)]
+    pub(crate) fn read(&mut self, n: u32) -> u32 {
+        // `>> 1 >> (63 - n)` is `>> (64 - n)` that also yields 0 for n == 0.
+        let top = self.window.wrapping_shl(self.used);
+        self.used = self.used.wrapping_add(n);
+        (top >> 1).wrapping_shr(63u32.wrapping_sub(n)) as u32
+    }
+
+    /// Slide the window down over the whole bytes consumed so far. Returns
+    /// `false` once more bits were read than the stream holds.
+    #[inline(always)]
+    pub(crate) fn reload(&mut self) -> bool {
+        if self.pos > 0 {
+            let back = ((self.used >> 3) as usize).min(self.pos);
+            self.pos -= back;
+            self.used -= 8 * back as u32;
+            let mut word = [0u8; 8];
+            word.copy_from_slice(&self.data[self.pos..self.pos + 8]);
+            self.window = u64::from_le_bytes(word);
+            true
+        } else {
+            self.used <= self.limit
+        }
+    }
+
+    /// Fast-loop reload: the caller has checked `pos >= 8` and `used < 64`,
+    /// so the window slides by `used / 8` whole bytes and leaves at most 7
+    /// bits used.
+    #[inline(always)]
+    pub(crate) fn reload_fast(&mut self) {
+        let back = ((self.used >> 3) as usize).min(self.pos);
+        self.pos -= back;
+        self.used -= 8 * back as u32;
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&self.data[self.pos..self.pos + 8]);
+        self.window = u64::from_le_bytes(word);
+    }
+
+    /// Every bit of the stream was read, and none from before its start.
+    pub(crate) fn finished(&mut self) -> bool {
+        // A valid stream has `pos` at 0 after this; with bits left over it
+        // stays above 0 or `used` stays below the limit.
+        let _ = self.reload();
+        self.pos == 0 && self.used == self.limit
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

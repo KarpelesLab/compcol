@@ -20,8 +20,8 @@ use crate::error::Error;
 use crate::traits::{ContiguousDecoder, Progress, RawDecoder, RawProgress, Status};
 use crate::zstd::literals::{LiteralsState, decode_literals};
 use crate::zstd::sequences::{
-    Sequence, SequencesState, decode_sequences, execute_sequences, execute_sequences_into,
-    measure_sequences,
+    ExecTarget, Sequence, SequencesState, WILDCOPY_SLACK, decode_execute, decode_sequences,
+    execute_sequences_into, measure_sequences,
 };
 use crate::zstd::xxhash::Xxh64;
 
@@ -50,10 +50,20 @@ const MAX_BLOCK_SIZE: u64 = 128 * 1024;
 /// [`Decoder::reserve_history`]).
 const INITIAL_HISTORY: usize = 2 * 1024 * 1024;
 
+/// How far the history may grow past `window` bytes before its front is
+/// dropped. Every trim moves the `window` bytes kept, so the slack sets the
+/// copying per decoded byte at `window / slack`: the window itself (one byte
+/// moved per byte decoded) up to 4 MiB, a quarter of it beyond (memory over
+/// copying), and never under 256 KiB.
+fn history_slack(window: usize) -> usize {
+    window.clamp(256 * 1024, 4 * 1024 * 1024).max(window / 4)
+}
+
 /// Decoder tunables.
 ///
-/// The decoder keeps at most `Window_Size` bytes of decoded history (plus a
-/// small amortisation slack and one block) in memory, so the window limit is
+/// The decoder keeps at most `Window_Size` bytes of decoded history (plus an
+/// amortisation slack — as much again up to a 4 MiB window, a quarter of it
+/// beyond — and one block) in memory, so the window limit is
 /// effectively the decoder's memory budget. Frames declaring a larger window
 /// (via `Window_Descriptor`, or `Frame_Content_Size` for single-segment
 /// frames) are rejected with [`Error::Unsupported`] before any data is
@@ -188,11 +198,15 @@ pub struct Decoder {
     /// Bytes written through [`ContiguousDecoder`] calls since the last
     /// reset: what the caller's `filled` must be.
     contig_total: u64,
-    /// Contiguous mode: the literals, sequences and regenerated size of a
-    /// Compressed_Block that has been decoded and validated but not yet
-    /// executed into the caller's buffer (which may first have to grow).
-    /// Bounded by the block, never by the window.
-    pend_lits: Vec<u8>,
+    /// Decoded literals of the current Compressed_Block, followed by
+    /// padding (see [`crate::zstd::literals::LITERALS_PADDING`]). Reused
+    /// from block to block.
+    lits: Vec<u8>,
+    /// Contiguous mode: the literal count (in `lits`), sequences and
+    /// regenerated size of a Compressed_Block that has been decoded and
+    /// validated but not yet executed into the caller's buffer (which may
+    /// first have to grow). Bounded by the block, never by the window.
+    pend_lit_len: usize,
     pend_seqs: Vec<Sequence>,
     pend_regen: usize,
 
@@ -241,11 +255,16 @@ pub struct Decoder {
     /// the input stream.
     comp_buf: Vec<u8>,
 
-    /// All previously decoded output bytes (back-reference history).
+    /// Previously decoded output (back-reference history) in
+    /// `history[..hist_len]`. The rest of the vector is initialised slack
+    /// that blocks are decoded into (with chunked copies that may run past a
+    /// sequence's end), so it only grows: the logical length is `hist_len`.
     /// Kept across blocks; the LZ77 reconstruction reads from this.
     history: Vec<u8>,
-    /// Last fully-decoded length of `history` — we slice
-    /// `history[history_emitted..]` to find bytes still to deliver.
+    /// Logical length of `history`.
+    hist_len: usize,
+    /// Bytes of `history` already delivered — we slice
+    /// `history[history_emitted..hist_len]` to find bytes still to deliver.
     history_emitted: usize,
 
     /// Carry-over state for Treeless_Literals_Block (most recent Huffman
@@ -275,7 +294,8 @@ impl Decoder {
             poisoned: false,
             mode: Mode::Unset,
             contig_total: 0,
-            pend_lits: Vec::new(),
+            lits: Vec::new(),
+            pend_lit_len: 0,
             pend_seqs: Vec::new(),
             pend_regen: 0,
             scratch: [0u8; 8],
@@ -298,6 +318,7 @@ impl Decoder {
             comp_total: 0,
             comp_buf: Vec::new(),
             history: Vec::new(),
+            hist_len: 0,
             history_emitted: 0,
             lit_state: LiteralsState::default(),
             seq_state: SequencesState::new(),
@@ -356,13 +377,13 @@ impl Decoder {
         self.rle_remaining = 0;
         self.comp_total = 0;
         self.comp_buf.clear();
-        self.history.clear();
+        self.hist_len = 0;
         self.history_emitted = 0;
-        self.pend_lits.clear();
+        self.pend_lit_len = 0;
         self.pend_seqs.clear();
         self.pend_regen = 0;
         self.lit_state = LiteralsState::default();
-        self.seq_state = SequencesState::new();
+        self.seq_state.reset();
         self.content_hash = Xxh64::new();
     }
 
@@ -799,9 +820,9 @@ impl Decoder {
                     // back-reference these bytes. (In contiguous mode they
                     // will read them from `output`.)
                     if !contiguous {
-                        self.history
-                            .extend_from_slice(&input[consumed..consumed + n]);
-                        self.history_emitted = self.history.len();
+                        let at = self.hist_grow(n);
+                        self.history[at..at + n].copy_from_slice(&input[consumed..consumed + n]);
+                        self.history_emitted = self.hist_len;
                     }
                     consumed += n;
                     written += n;
@@ -837,8 +858,9 @@ impl Decoder {
                     }
                     // Mirror into history.
                     if !contiguous {
-                        self.history.resize(self.history.len() + n, self.rle_byte);
-                        self.history_emitted = self.history.len();
+                        let at = self.hist_grow(n);
+                        self.history[at..at + n].fill(self.rle_byte);
+                        self.history_emitted = self.hist_len;
                     }
                     written += n;
                     self.rle_remaining -= n as u32;
@@ -857,6 +879,21 @@ impl Decoder {
                         consumed += n;
                     }
                     if self.comp_buf.len() == self.comp_total as usize {
+                        if contiguous && output.len() - written >= self.block_max_size() as usize {
+                            // Room for any block: decode it straight into
+                            // the caller's buffer. Nothing counts as written
+                            // until it is all decoded and validated.
+                            let end = match self.decode_compressed_block_into(output, written) {
+                                Ok(end) => end,
+                                Err(e) => return Err(self.poison(e)),
+                            };
+                            if self.has_content_checksum {
+                                self.content_hash.update(&output[written..end]);
+                            }
+                            written = end;
+                            self.advance_after_block();
+                            continue;
+                        }
                         // Decode the block: into history, or in contiguous
                         // mode as far as a validated sequence list.
                         let decoded = if contiguous {
@@ -889,15 +926,19 @@ impl Decoder {
                             done: false,
                         });
                     }
-                    let end =
-                        execute_sequences_into(&self.pend_seqs, &self.pend_lits, output, written);
+                    let end = execute_sequences_into(
+                        &self.pend_seqs,
+                        &self.lits[..self.pend_lit_len],
+                        output,
+                        written,
+                    );
                     debug_assert_eq!(end, written + regen);
                     if self.has_content_checksum {
                         self.content_hash.update(&output[written..end]);
                     }
                     written = end;
-                    self.pend_lits = Vec::new();
-                    self.pend_seqs = Vec::new();
+                    self.pend_lit_len = 0;
+                    self.pend_seqs.clear();
                     self.pend_regen = 0;
                     self.advance_after_block();
                     continue;
@@ -905,7 +946,7 @@ impl Decoder {
                 DecPhase::CompressedEmit => {
                     // Drain freshly decoded bytes from history into output.
                     let out_avail = output.len() - written;
-                    let pending = self.history.len() - self.history_emitted;
+                    let pending = self.hist_len - self.history_emitted;
                     if pending == 0 {
                         // Block produced no output (legal for very small
                         // synthetic cases); advance.
@@ -928,7 +969,7 @@ impl Decoder {
                     }
                     self.history_emitted += n;
                     written += n;
-                    if self.history_emitted == self.history.len() {
+                    if self.history_emitted == self.hist_len {
                         self.advance_after_block();
                     }
                 }
@@ -1061,47 +1102,94 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
-    /// Decode the fully-buffered Compressed_Block in `comp_buf` and stash the
-    /// produced bytes in `emit_buf`. Updates `history` with the new bytes so
-    /// later blocks can reference them.
-    fn decode_compressed_block(&mut self) -> Result<(), Error> {
-        let block = core::mem::take(&mut self.comp_buf);
-        let history_before = self.history.len();
-        // 1. Literals section.
-        let lit = decode_literals(&block, &mut self.lit_state)?;
-        let after_lit = lit.consumed;
-        if after_lit > block.len() {
-            return Err(Error::Corrupt);
+    /// Make room for `n` more bytes of history and return where they go;
+    /// the logical length grows by `n`.
+    fn hist_grow(&mut self, n: usize) -> usize {
+        let at = self.hist_len;
+        if self.history.len() < at + n {
+            self.history.resize(at + n, 0);
         }
-        // 2. Sequences section.
-        let seq_data = &block[after_lit..];
-        let seqs = decode_sequences(seq_data, &mut self.seq_state)?;
-        // 3. LZ77 reconstruction. Append to history.
-        //
+        self.hist_len = at + n;
+        at
+    }
+
+    /// Decode the fully-buffered Compressed_Block in `comp_buf` into the
+    /// history, where `CompressedEmit` drains it from. Later blocks
+    /// reference it there.
+    fn decode_compressed_block(&mut self) -> Result<(), Error> {
         // Per RFC 8478 §3.1.1.2 a single Compressed_Block decodes to at most
-        // Block_Maximum_Size = min(Window_Size, 128 KiB). Enforce that bound on
-        // the bytes this block appends so a malicious block (e.g. RLE_Mode FSE
-        // tables emitting huge match-lengths from cheap sequences) can't expand
-        // `history` to multiple GiB before any output is drained.
+        // Block_Maximum_Size = min(Window_Size, 128 KiB): the history gets
+        // that much room (plus copy slack) and the block is held to it, so a
+        // malicious block (e.g. RLE_Mode FSE tables emitting huge
+        // match-lengths from cheap sequences) can't expand it.
         let block_max = self.block_max_size() as usize;
-        // RFC 8878 §3.1.1.4: offsets must stay within Window_Size. We only
-        // retain that much history (see `trim_history`), so enforce it
-        // uniformly rather than depending on when the history was last
-        // trimmed.
-        let max_offset = usize::try_from(self.window_size).unwrap_or(usize::MAX);
-        execute_sequences(
-            &seqs,
-            &lit.literals,
-            &mut self.history,
-            block_max,
-            max_offset,
-        )?;
-        // Frame_Content_Size check, before any of this block is emitted.
-        self.account_block((self.history.len() - history_before) as u64)?;
+        let need = self.hist_len + block_max + WILDCOPY_SLACK;
+        if self.history.len() < need {
+            self.history.resize(need, 0);
+        }
+        let start = self.hist_len;
+        let mut history = core::mem::take(&mut self.history);
+        let end = self.decode_compressed_block_into(&mut history, start);
+        self.history = history;
+        self.hist_len = end?;
+        Ok(())
+    }
+
+    /// Decode the Compressed_Block in `comp_buf` into `out[pos..]`, with
+    /// `out[..pos]` holding this frame's output so far (or, for the history,
+    /// at least its last `Window_Size` bytes), and account for it against
+    /// Frame_Content_Size. Returns the position after the block. `out` must
+    /// have room for `Block_Maximum_Size` bytes at `pos`; bytes past the
+    /// block are scratch.
+    fn decode_compressed_block_into(&mut self, out: &mut [u8], pos: usize) -> Result<usize, Error> {
+        let block = core::mem::take(&mut self.comp_buf);
+        let res = self.decode_block_body(&block, out, pos);
         // Return ownership of comp_buf for reuse.
         self.comp_buf = block;
         self.comp_buf.clear();
-        Ok(())
+        let end = res?;
+        // Frame_Content_Size check, before any of this block is emitted.
+        self.account_block((end - pos) as u64)?;
+        Ok(end)
+    }
+
+    fn decode_block_body(
+        &mut self,
+        block: &[u8],
+        out: &mut [u8],
+        pos: usize,
+    ) -> Result<usize, Error> {
+        // 1. Literals section.
+        let lit = decode_literals(block, &mut self.lit_state, &mut self.lits)?;
+        let seq_data = block.get(lit.consumed..).ok_or(Error::Corrupt)?;
+        // The frame's bytes before this block: all of `out[..pos]` in the
+        // history (trimmed to no less than the window, which bounds offsets
+        // anyway), the frame's own share of the caller's buffer otherwise.
+        let frame_start = if self.mode == Mode::Contiguous {
+            usize::try_from(self.decoded_size)
+                .ok()
+                .and_then(|d| pos.checked_sub(d))
+                .ok_or(Error::Corrupt)?
+        } else {
+            0
+        };
+        // 2 + 3. Sequences, executed as they are decoded. RFC 8878 §3.1.1.4:
+        // offsets must stay within Window_Size.
+        let max_offset = usize::try_from(self.window_size).unwrap_or(usize::MAX);
+        let max_block_output = self.block_max_size() as usize;
+        decode_execute(
+            seq_data,
+            &mut self.seq_state,
+            &self.lits,
+            lit.regenerated,
+            ExecTarget {
+                out,
+                pos,
+                frame_start,
+                max_offset,
+                max_block_output,
+            },
+        )
     }
 
     /// Contiguous-mode counterpart of [`Self::decode_compressed_block`]:
@@ -1114,7 +1202,7 @@ impl Decoder {
     /// does not fit yet costs no output and no second copy.
     fn prepare_compressed_block(&mut self) -> Result<(), Error> {
         let block = core::mem::take(&mut self.comp_buf);
-        let lit = decode_literals(&block, &mut self.lit_state)?;
+        let lit = decode_literals(&block, &mut self.lit_state, &mut self.lits)?;
         let after_lit = lit.consumed;
         if after_lit > block.len() {
             return Err(Error::Corrupt);
@@ -1125,13 +1213,13 @@ impl Decoder {
         // it would leave the frame; `window_size` bounds it as well.
         let regen = measure_sequences(
             &seqs,
-            lit.literals.len(),
+            lit.regenerated,
             self.decoded_size,
             self.block_max_size() as usize,
             self.window_size,
         )?;
         self.account_block(regen as u64)?;
-        self.pend_lits = lit.literals;
+        self.pend_lit_len = lit.regenerated;
         self.pend_seqs = seqs;
         self.pend_regen = regen;
         self.comp_buf = block;
@@ -1141,18 +1229,18 @@ impl Decoder {
 
     /// Drop history older than `Window_Size` once every decoded byte has been
     /// delivered, so memory stays bounded by the window rather than the total
-    /// decoded size. The prefix is only discarded once it exceeds a slack of
-    /// `max(window / 4, 256 KiB)`, amortising the memmove to O(1) per byte.
+    /// decoded size. The prefix is only discarded once it exceeds a slack
+    /// (see [`history_slack`]), amortising the memmove to O(1) per byte.
     fn trim_history(&mut self) {
-        if self.history_emitted != self.history.len() {
+        if self.history_emitted != self.hist_len {
             return;
         }
         let window = usize::try_from(self.window_size).unwrap_or(usize::MAX);
-        let excess = self.history.len().saturating_sub(window);
-        let slack = core::cmp::max(window / 4, 256 * 1024);
-        if excess > slack {
-            self.history.drain(..excess);
-            self.history_emitted = self.history.len();
+        let excess = self.hist_len.saturating_sub(window);
+        if excess > history_slack(window) {
+            self.history.copy_within(excess..self.hist_len, 0);
+            self.hist_len -= excess;
+            self.history_emitted = self.hist_len;
         }
     }
 

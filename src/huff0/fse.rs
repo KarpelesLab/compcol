@@ -48,121 +48,85 @@ impl FseTable {
     /// `num_bits = accuracy_log` (so reading that state's bits gives any
     /// valid follow-up state).
     pub fn from_normalized(counts: &[i16], accuracy_log: u8) -> Result<Self, Error> {
-        if accuracy_log == 0 || accuracy_log > 9 {
+        if accuracy_log == 0 || accuracy_log > 9 || counts.len() > 256 {
             return Err(Error::Corrupt);
         }
         let table_size = 1usize << accuracy_log;
-        let table_mask = (table_size - 1) as u32;
-        let high_threshold = table_size as i32 - 1;
-        let mut high_threshold = high_threshold;
+        let mask = table_size - 1;
+
+        // The distribution must fill the table exactly ("less-than-1"
+        // symbols take one slot each); that also keeps the spreading walk
+        // below finite.
+        let mut sum = 0usize;
+        for &c in counts {
+            sum += match c {
+                -1 => 1,
+                c if c >= 0 => c as usize,
+                _ => return Err(Error::Corrupt),
+            };
+        }
+        if sum != table_size {
+            return Err(Error::Corrupt);
+        }
 
         // Spread symbols across the table using zstd's spreading algorithm
         // (RFC 8478 §4.1.1): "less-than-1" symbols are placed from the end
         // of the table downward, then the remaining symbols are spread by
         // walking `step = (table_size >> 1) + (table_size >> 3) + 3` with a
-        // mod-table_size, skipping already-occupied slots.
-
-        // Position[symbol] of where this symbol is placed (we don't need this
-        // separately; we just place entries in `symbol_at[pos] = symbol`).
-        let mut symbol_at: Vec<i16> = vec![-1; table_size];
-
-        // Step 1: place less-than-1 ("flow") symbols at the high end of the
-        // table.
-        for (sym, &cnt) in counts.iter().enumerate() {
-            if cnt == -1 {
-                symbol_at[high_threshold as usize] = sym as i16;
-                high_threshold -= 1;
+        // mod-table_size, skipping the slots the former took (all of them at
+        // or above `high`).
+        let mut symbol_at = [0u8; 512];
+        // Per symbol, the "next" counter of the state construction below.
+        let mut sym_next = [0u16; 256];
+        let mut high = table_size;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c == -1 {
+                high -= 1;
+                symbol_at[high] = sym as u8;
+            } else {
+                sym_next[sym] = c as u16;
             }
         }
-
-        // Step 2: spread the rest with the magic step.
         let step = (table_size >> 1) + (table_size >> 3) + 3;
-        let mut pos: usize = 0;
-        for (sym, &cnt) in counts.iter().enumerate() {
-            if cnt <= 0 {
-                continue;
-            }
-            for _ in 0..cnt {
-                // skip occupied slots
-                while symbol_at[pos] != -1 {
-                    pos = (pos + step) & table_mask as usize;
+        let mut pos = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            for _ in 0..c.max(0) {
+                symbol_at[pos] = sym as u8;
+                // `high >= 1` here: this symbol's own slots are below it.
+                pos = (pos + step) & mask;
+                while pos >= high {
+                    pos = (pos + step) & mask;
                 }
-                symbol_at[pos] = sym as i16;
-                pos = (pos + step) & table_mask as usize;
-            }
-        }
-        // Note: the spec does NOT require `pos == 0` at the end; the
-        // less-than-1 placements at the high end break that invariant.
-        // Sanity-check that every slot is filled instead.
-        if symbol_at.iter().any(|&s| s < 0) {
-            return Err(Error::Corrupt);
-        }
-        let _ = pos;
-
-        // Now compute next_state[] for each occurrence of each symbol. The
-        // spec algorithm: maintain a per-symbol "next" counter starting at
-        // `count[sym]` rounded up to the next power-of-two ≥ count. For each
-        // occurrence in table order, num_bits = accuracy_log - log2(next),
-        // base_state = (next << num_bits) - table_size; then next += 1.
-        let n_symbols = counts.len();
-        let mut sym_next: Vec<u32> = vec![0; n_symbols];
-        for (sym, &cnt) in counts.iter().enumerate() {
-            if cnt == -1 {
-                // less-than-1 symbol: single occurrence, num_bits = accuracy_log.
-                // Its "next" starts at table_size so that
-                //   num_bits = accuracy_log - log2(table_size) ... wait, that's 0.
-                // Per spec: for these symbols num_bits = accuracy_log,
-                // base_state = 0; just set next = table_size+1 so the formula
-                // never re-fires (we handle this case in the loop below).
-                sym_next[sym] = 1;
-            } else if cnt > 0 {
-                sym_next[sym] = cnt as u32;
             }
         }
 
-        let mut entries = vec![
-            FseEntry {
-                symbol: 0,
-                num_bits: 0,
-                base_state: 0,
-            };
-            table_size
-        ];
-        for state in 0..table_size {
-            let sym = symbol_at[state];
-            if sym < 0 {
-                return Err(Error::Corrupt);
-            }
-            let sym = sym as u16;
-            let cnt = counts[sym as usize];
-            if cnt == -1 {
-                // Special less-than-1 symbol entry.
-                entries[state] = FseEntry {
-                    symbol: sym,
+        // Now compute the transitions. Per symbol a "next" counter starts
+        // at its count; for each of its states in table order, num_bits =
+        // accuracy_log - floor(log2(next)), base_state = (next << num_bits)
+        // - table_size, then next += 1. A "less-than-1" state reads
+        // accuracy_log bits from base 0 (any state may follow).
+        let mut entries = Vec::with_capacity(table_size);
+        for &sym in &symbol_at[..table_size] {
+            let cnt = counts[usize::from(sym)];
+            let entry = if cnt == -1 {
+                FseEntry {
+                    symbol: u16::from(sym),
                     num_bits: accuracy_log,
                     base_state: 0,
-                };
+                }
             } else {
-                let next = sym_next[sym as usize];
-                sym_next[sym as usize] = next + 1;
-                // num_bits = accuracy_log - log2(next) (rounded down).
-                // Using highest-set-bit: log2(next) = 31 - leading_zeros(next).
-                let log2 = 31 - next.leading_zeros();
-                let num_bits = accuracy_log as i32 - log2 as i32;
-                if num_bits < 0 {
-                    return Err(Error::Corrupt);
-                }
-                let num_bits = num_bits as u8;
-                let base_state = (next << num_bits) as i32 - table_size as i32;
-                if base_state < 0 || base_state >= table_size as i32 {
-                    return Err(Error::Corrupt);
-                }
-                entries[state] = FseEntry {
-                    symbol: sym,
-                    num_bits,
+                let next = u32::from(sym_next[usize::from(sym)]);
+                sym_next[usize::from(sym)] += 1;
+                // next is in count..2 * count, so 1 <= next <= table_size.
+                let num_bits = u32::from(accuracy_log) - (31 - next.leading_zeros());
+                let base_state = (next << num_bits) as usize - table_size;
+                FseEntry {
+                    symbol: u16::from(sym),
+                    num_bits: num_bits as u8,
                     base_state: base_state as u16,
-                };
-            }
+                }
+            };
+            entries.push(entry);
         }
 
         Ok(Self {

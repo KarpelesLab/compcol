@@ -8,34 +8,159 @@
 //! Offsets carry the "previous offsets" quirk: values 1, 2, 3 are aliases for
 //! the most-recent / second-most / third-most offsets, with special rules
 //! when `literal_length == 0`. See [`apply_offset`].
+//!
+//! The hot path, [`decode_execute`], executes each sequence as soon as it is
+//! decoded, straight into the output buffer: no sequence list is built, and
+//! literals and matches are copied in fixed-size chunks that may run past
+//! their end into the buffer's slack (the bytes there are overwritten by the
+//! next copy or lie beyond the block). [`decode_sequences`] still builds the
+//! list for the contiguous mode's validate-then-write path.
 
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use crate::error::Error;
+use crate::huff0::bitreader::BackBits;
 use crate::zstd::fse::{
-    FseEntry, FseState, FseTable, decode_fse_table, default_ll_table, default_ml_table,
-    default_of_table,
+    FseTable, decode_fse_table, default_ll_table, default_ml_table, default_of_table,
 };
 
-/// Tables that may be reused (`Repeat_Mode`) by the next block.
-#[derive(Default)]
+/// Largest FSE table a sequence section can carry: accuracy log 9.
+const TABLE_CAP: usize = 512;
+
+/// One state of a sequence decoding table: the FSE transition plus the
+/// symbol already turned into its base value and extra-bit count, so the
+/// decode loop does a single lookup per field.
+#[derive(Clone, Copy, Default)]
+struct SeqEntry {
+    /// Baseline value of the state's code (for offsets, `1 << code`).
+    base: u32,
+    /// Extra bits added to `base`.
+    extra: u8,
+    /// FSE bits read for the next state.
+    nb: u8,
+    /// FSE baseline of the next state.
+    next: u16,
+}
+
+/// A sequence decoding table, laid out for the largest accuracy log so a
+/// state indexes it after a mask instead of a bounds check. A table built
+/// from a valid distribution only ever produces states below `1 << log`; the
+/// mask keeps anything else from leaving the array.
+struct SeqTable {
+    entries: Box<[SeqEntry; TABLE_CAP]>,
+    log: u8,
+}
+
+impl SeqTable {
+    fn new() -> Self {
+        Self {
+            entries: Box::new([SeqEntry::default(); TABLE_CAP]),
+            log: 0,
+        }
+    }
+
+    /// Build from a decoded FSE table for the field `kind`.
+    fn fill(&mut self, t: &FseTable, kind: TableKind) -> Result<(), Error> {
+        if t.entries.len() > TABLE_CAP {
+            return Err(Error::Corrupt);
+        }
+        for (slot, fe) in self.entries.iter_mut().zip(&t.entries) {
+            let (base, extra) = kind.base_extra(fe.symbol)?;
+            *slot = SeqEntry {
+                base,
+                extra,
+                nb: fe.num_bits,
+                next: fe.base_state,
+            };
+        }
+        self.log = t.accuracy_log;
+        Ok(())
+    }
+
+    /// RLE_Mode: one state that always yields `symbol` and reads no bits.
+    fn fill_rle(&mut self, symbol: u8, kind: TableKind) -> Result<(), Error> {
+        let (base, extra) = kind.base_extra(u16::from(symbol))?;
+        self.entries[0] = SeqEntry {
+            base,
+            extra,
+            nb: 0,
+            next: 0,
+        };
+        self.log = 0;
+        Ok(())
+    }
+
+    /// Copy the states of `other`.
+    fn copy_from(&mut self, other: &SeqTable) {
+        let n = 1usize << other.log;
+        self.entries[..n].copy_from_slice(&other.entries[..n]);
+        self.log = other.log;
+    }
+
+    #[inline(always)]
+    fn get(&self, state: usize) -> SeqEntry {
+        self.entries[state & (TABLE_CAP - 1)]
+    }
+}
+
+/// The three predefined distributions, built once per decoder.
+struct DefaultTables {
+    ll: SeqTable,
+    of: SeqTable,
+    ml: SeqTable,
+}
+
+impl DefaultTables {
+    fn build() -> Result<Box<Self>, Error> {
+        let mut t = Box::new(Self {
+            ll: SeqTable::new(),
+            of: SeqTable::new(),
+            ml: SeqTable::new(),
+        });
+        t.ll.fill(&default_ll_table(), TableKind::LiteralLength)?;
+        t.of.fill(&default_of_table(), TableKind::Offset)?;
+        t.ml.fill(&default_ml_table(), TableKind::MatchLength)?;
+        Ok(t)
+    }
+}
+
+/// Sequence-section state carried from block to block within a frame.
 pub struct SequencesState {
-    pub ll_table: Option<FseTable>,
-    pub ml_table: Option<FseTable>,
-    pub of_table: Option<FseTable>,
+    ll: SeqTable,
+    of: SeqTable,
+    ml: SeqTable,
+    /// Whether `ll` / `of` / `ml` hold a table a later block may repeat.
+    have: [bool; 3],
+    defaults: Option<Box<DefaultTables>>,
     /// Previous offsets — repeat-code aliases for offsets 1..=3 in the
     /// encoded stream. Default per spec: [1, 4, 8].
     pub prev_offsets: [u32; 3],
 }
 
+impl Default for SequencesState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl SequencesState {
     pub fn new() -> Self {
         Self {
-            ll_table: None,
-            ml_table: None,
-            of_table: None,
+            ll: SeqTable::new(),
+            of: SeqTable::new(),
+            ml: SeqTable::new(),
+            have: [false; 3],
+            defaults: None,
             prev_offsets: [1, 4, 8],
         }
+    }
+
+    /// Back to the start-of-frame state: no table to repeat, the initial
+    /// repeat offsets. Allocations (and the predefined tables) are kept.
+    pub fn reset(&mut self) {
+        self.have = [false; 3];
+        self.prev_offsets = [1, 4, 8];
     }
 }
 
@@ -47,145 +172,155 @@ pub struct Sequence {
     pub offset: u32,
 }
 
-/// Decode the Sequences_Section starting at `data[0]`.
-///
-/// Returns the decoded sequences plus the number of literals expected by the
-/// reconstruction step (every byte of the literals buffer must be consumed).
-pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<Sequence>, Error> {
+/// Parse the Sequences_Section header at `data[0]`, set up the three tables
+/// in `state`, and return the sequence count and the bitstream. A count of
+/// zero returns an empty bitstream and leaves the tables alone.
+fn read_header<'a>(data: &'a [u8], state: &mut SequencesState) -> Result<(u32, &'a [u8]), Error> {
     if data.is_empty() {
-        // Per spec: a Sequences_Section with zero sequences may be encoded as
-        // a single 0 byte.
+        // Even zero sequences take a byte.
         return Err(Error::Corrupt);
     }
-
     let (n_seq, hdr_after_count) = parse_sequence_count(data)?;
     if n_seq == 0 {
         // Single 0 byte → no sequences; output is pure literals.
-        return Ok(Vec::new());
+        return Ok((0, &[]));
     }
-
-    if data.len() < hdr_after_count + 1 {
+    let symbol_modes = *data.get(hdr_after_count).ok_or(Error::Corrupt)?;
+    if symbol_modes & 0b11 != 0 {
+        // Reserved bits.
         return Err(Error::Corrupt);
     }
-    let symbol_modes = data[hdr_after_count];
-    let ll_mode = (symbol_modes >> 6) & 0b11;
-    let of_mode = (symbol_modes >> 4) & 0b11;
-    let ml_mode = (symbol_modes >> 2) & 0b11;
-    let reserved = symbol_modes & 0b11;
-    if reserved != 0 {
-        return Err(Error::Corrupt);
-    }
-
     let mut cur = hdr_after_count + 1;
-
-    // Each `resolve_table` advances `cur` based on the table mode and
-    // any embedded length prefixes inside `data`. A maliciously-crafted
-    // header can advance `cur` past `data.len()` between calls; use
-    // checked slicing to reject rather than panic.
-    fn slice_at(data: &[u8], cur: usize) -> Result<&[u8], Error> {
-        data.get(cur..).ok_or(Error::Corrupt)
-    }
-
-    // Resolve each table.
-    let ll_table = resolve_table(
-        ll_mode,
-        slice_at(data, cur)?,
-        &mut cur,
-        &mut state.ll_table,
+    let modes = [
+        (symbol_modes >> 6) & 0b11,
+        (symbol_modes >> 4) & 0b11,
+        (symbol_modes >> 2) & 0b11,
+    ];
+    let kinds = [
         TableKind::LiteralLength,
-    )?;
-    let of_table = resolve_table(
-        of_mode,
-        slice_at(data, cur)?,
-        &mut cur,
-        &mut state.of_table,
         TableKind::Offset,
-    )?;
-    let ml_table = resolve_table(
-        ml_mode,
-        slice_at(data, cur)?,
-        &mut cur,
-        &mut state.ml_table,
         TableKind::MatchLength,
-    )?;
-
+    ];
+    for (i, (&mode, &kind)) in modes.iter().zip(&kinds).enumerate() {
+        // A malicious header can advance `cur` past the end between tables:
+        // checked slicing rejects rather than panics.
+        let rest = data.get(cur..).ok_or(Error::Corrupt)?;
+        let table = match i {
+            0 => &mut state.ll,
+            1 => &mut state.of,
+            _ => &mut state.ml,
+        };
+        match mode {
+            0b00 => {
+                // Predefined_Mode.
+                if state.defaults.is_none() {
+                    state.defaults = Some(DefaultTables::build()?);
+                }
+                let d = state.defaults.as_deref().ok_or(Error::Corrupt)?;
+                table.copy_from(match i {
+                    0 => &d.ll,
+                    1 => &d.of,
+                    _ => &d.ml,
+                });
+            }
+            0b01 => {
+                // RLE_Mode: one byte gives the only symbol.
+                let sym = *rest.first().ok_or(Error::Corrupt)?;
+                table.fill_rle(sym, kind)?;
+                cur += 1;
+            }
+            0b10 => {
+                // FSE_Compressed_Mode.
+                let (max_al, max_sym) = match kind {
+                    TableKind::LiteralLength => (9, 35u16),
+                    TableKind::Offset => (8, 31u16),
+                    TableKind::MatchLength => (9, 52u16),
+                };
+                let (t, consumed) = decode_fse_table(rest, max_al, max_sym)?;
+                table.fill(&t, kind)?;
+                cur += consumed;
+            }
+            _ => {
+                // Repeat_Mode: the previous block's table, which must exist.
+                if !state.have[i] {
+                    return Err(Error::Corrupt);
+                }
+            }
+        }
+        state.have[i] = true;
+    }
     // What's left is the FSE bit stream (reverse). Its last byte holds the
-    // start marker. Bounds-check the slice for the same reason as above.
+    // start marker.
     let bitstream = data.get(cur..).ok_or(Error::Corrupt)?;
-    let mut br = SeqBits::new(bitstream)?;
+    Ok((n_seq, bitstream))
+}
 
-    // Initialise states in order: LL, OF, ML (at most 8 + 3 * 9 bits, well
-    // inside the first 64-bit window).
-    let mut ll_state = br.init_state(&ll_table)?;
-    let mut of_state = br.init_state(&of_table)?;
-    let mut ml_state = br.init_state(&ml_table)?;
+/// Decode every sequence of the section at `data[0]`, handing each to `sink`
+/// as `(literal_length, match_length, offset)` with the repeat offsets
+/// resolved. Fails if the bitstream is malformed, not used up exactly, or
+/// `sink` fails.
+#[inline(always)]
+fn for_each_sequence<F>(data: &[u8], state: &mut SequencesState, mut sink: F) -> Result<(), Error>
+where
+    F: FnMut(usize, usize, usize) -> Result<(), Error>,
+{
+    let (n_seq, bitstream) = read_header(data, state)?;
+    if n_seq == 0 {
+        return Ok(());
+    }
+    let ll_t = &state.ll;
+    let of_t = &state.of;
+    let ml_t = &state.ml;
+    let mut br = BackBits::new(bitstream)?;
 
-    // Cap only the capacity HINT so a tiny header advertising a huge sequence
-    // count can't force a large reservation before the corresponding sequence
-    // data is parsed; the loop below still pushes exactly `n_seq` entries.
-    let mut sequences: Vec<Sequence> = Vec::with_capacity((n_seq as usize).min(128 * 1024));
+    // Initial states in order LL, OF, ML: at most 3 * 9 bits after the
+    // marker, inside the first window. A state read with `log` bits is below
+    // the table size by construction.
+    let mut ll_s = br.read(u32::from(ll_t.log)) as usize;
+    let mut of_s = br.read(u32::from(of_t.log)) as usize;
+    let mut ml_s = br.read(u32::from(ml_t.log)) as usize;
 
     // The repeat-offset stack lives in a local for the loop (a decode error
     // poisons the decoder, so a half-updated stack is never reused).
     let mut reps = state.prev_offsets;
 
-    for i in 0..n_seq {
-        // Every read below stays inside the 64-bit window: after a reload at
-        // most 7 bits of it are used, then at most 31 offset bits; after the
-        // second reload at most 16 + 16 length bits; after the third the
-        // three state updates (at most 9 bits each).
-        br.reload()?;
-        // Fetch each state's table entry once: it yields both the symbol
-        // (used now) and the (num_bits, base_state) recipe for the update.
-        let ll_entry = ll_state.entry(&ll_table);
-        let ml_entry = ml_state.entry(&ml_table);
-        let of_entry = of_state.entry(&of_table);
-        let ll_sym = ll_entry.symbol as u8;
-        let ml_sym = ml_entry.symbol as u8;
-        let of_sym = of_entry.symbol as u8;
-
-        let (ll_base, ll_extra) = ll_base_extra(ll_sym)?;
-        let (ml_base, ml_extra) = ml_base_extra(ml_sym)?;
+    let mut left = n_seq;
+    loop {
+        // After a reload at most 7 bits of the window are used (or the
+        // stream is at its start, where reading on yields zeros and the
+        // final check fails). Offset extra bits are at most 31; the window
+        // is topped up whenever the next group of reads might not fit.
+        if !br.reload() {
+            return Err(Error::Corrupt);
+        }
+        let ll_e = ll_t.get(ll_s);
+        let ml_e = ml_t.get(ml_s);
+        let of_e = of_t.get(of_s);
 
         // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
         // match length, then literal length.
-        //
-        // `of_sym` comes from an FSE-decoded table whose contents are
-        // taken from the input — malformed input can yield a symbol
-        // ≥ 32, which would overflow the `1u32 << of_sym` shift below.
-        // The zstd spec caps offset codes at 31; reject anything past
-        // that as corrupt.
-        if of_sym >= 32 {
+        let offset_value = of_e.base.wrapping_add(br.read(u32::from(of_e.extra)));
+        if br.used > 32 && !br.reload() {
             return Err(Error::Corrupt);
         }
-        let offset_value = if of_sym > 0 {
-            (1u32 << of_sym) + br.read(of_sym as u32)
-        } else {
-            1u32 // of_sym==0 means offset_value=1 (no extra bits)
-        };
-        br.reload()?;
-        let ml_value = ml_base + br.read(ml_extra);
-        let ll_value = ll_base + br.read(ll_extra);
+        let ml = ml_e.base + br.read(u32::from(ml_e.extra));
+        let ll = ll_e.base + br.read(u32::from(ll_e.extra));
 
         // Resolve "previous offsets" aliasing.
-        let offset = apply_offset(offset_value, ll_value, &mut reps)?;
+        let offset = apply_offset(offset_value, ll, &mut reps)?;
+        sink(ll as usize, ml as usize, offset as usize)?;
 
-        sequences.push(Sequence {
-            literal_length: ll_value,
-            match_length: ml_value,
-            offset,
-        });
-
-        if i + 1 == n_seq {
+        left -= 1;
+        if left == 0 {
             break;
         }
-
-        // Advance states: LL, ML, OF (RFC ordering), reusing the entries we
-        // already fetched for this state above.
-        br.reload()?;
-        ll_state.state = br.next_state(ll_entry, ll_table.size())?;
-        ml_state.state = br.next_state(ml_entry, ml_table.size())?;
-        of_state.state = br.next_state(of_entry, of_table.size())?;
+        // Advance states: LL, ML, OF (RFC ordering); at most 9 + 9 + 8 bits.
+        if br.used > 64 - 26 && !br.reload() {
+            return Err(Error::Corrupt);
+        }
+        ll_s = usize::from(ll_e.next) + br.read(u32::from(ll_e.nb)) as usize;
+        ml_s = usize::from(ml_e.next) + br.read(u32::from(ml_e.nb)) as usize;
+        of_s = usize::from(of_e.next) + br.read(u32::from(of_e.nb)) as usize;
     }
 
     // The bitstream must be used up exactly: nothing may be left between the
@@ -197,123 +332,194 @@ pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<S
     if !br.finished() {
         return Err(Error::Corrupt);
     }
-
     state.prev_offsets = reps;
-    // Stash tables for potential Repeat_Mode reuse next block.
-    state.ll_table = Some(ll_table);
-    state.ml_table = Some(ml_table);
-    state.of_table = Some(of_table);
+    Ok(())
+}
 
+/// Decode the Sequences_Section starting at `data[0]` into a list.
+pub fn decode_sequences(data: &[u8], state: &mut SequencesState) -> Result<Vec<Sequence>, Error> {
+    let mut sequences = Vec::new();
+    for_each_sequence(data, state, |ll, ml, offset| {
+        sequences.push(Sequence {
+            literal_length: ll as u32,
+            match_length: ml as u32,
+            offset: offset as u32,
+        });
+        Ok(())
+    })?;
     Ok(sequences)
 }
 
-/// Backward bit reader specialised for the sequence bitstream.
-///
-/// The stream is read from its last byte (below the start marker) towards
-/// byte 0, MSB-first. `window` holds the 8 bytes at `data[pos..pos + 8]` as a
-/// little-endian word, so its top bit is the highest unread position of that
-/// stretch; `used` counts the bits of it already consumed from the top.
-/// [`Self::reload`] slides the window down by the whole bytes consumed, so
-/// between reloads every read is a shift and a mask, with no per-read bounds
-/// check. The caller reloads often enough that a valid stream never needs
-/// more than the 64 bits of one window between reloads.
-///
-/// Once the window reaches the start of the stream it cannot slide further;
-/// reading past the start then shows as `used > limit`, which
-/// [`Self::reload`] and [`Self::finished`] report as corruption. Bits read
-/// beyond the window in the meantime come back as zeros (never a panic), and
-/// the sequence they produce is discarded with the error.
-struct SeqBits<'a> {
-    data: &'a [u8],
-    pos: usize,
-    window: u64,
-    used: u32,
-    /// Bits of the window that belong to the stream once `pos == 0`: 64, or
-    /// less for a stream shorter than 8 bytes (zero-padded at the bottom).
-    limit: u32,
+/// Slack [`decode_execute`] wants past a sequence's end to copy it with
+/// fixed-size chunks; closer to the end of the buffer it copies exactly.
+pub const WILDCOPY_SLACK: usize = 32;
+
+/// Where a block is executed and what bounds it.
+pub struct ExecTarget<'a> {
+    /// Output buffer: everything a match may reach is before `pos`, the
+    /// block goes at `pos..`, and anything past the block is scratch.
+    pub out: &'a mut [u8],
+    /// Where the block starts.
+    pub pos: usize,
+    /// Start of the frame in `out`: no match reaches before it.
+    pub frame_start: usize,
+    /// The frame's `Window_Size`: no match reaches further back.
+    pub max_offset: usize,
+    /// `Block_Maximum_Size`: the most bytes the block may produce.
+    pub max_block_output: usize,
 }
 
-impl<'a> SeqBits<'a> {
-    fn new(data: &'a [u8]) -> Result<Self, Error> {
-        let n = data.len();
-        let last = *data.last().ok_or(Error::Corrupt)?;
-        if last == 0 {
-            // No start marker.
+/// Decode the Sequences_Section at `data[0]` and execute it as it goes:
+/// each sequence's literals (from `literals`, of which the first
+/// `literals_len` bytes are this block's; the buffer must extend at least
+/// [`crate::zstd::literals::LITERALS_PADDING`] bytes past them) and match go
+/// straight into `t.out`, then the trailing literals. Returns the position
+/// after the block.
+///
+/// Every sequence is checked before it is copied: literals in range, the
+/// block within `Block_Maximum_Size` (and the buffer), the offset within the
+/// frame and the window. On error, bytes past `t.pos` are unspecified.
+pub fn decode_execute(
+    data: &[u8],
+    state: &mut SequencesState,
+    literals: &[u8],
+    literals_len: usize,
+    t: ExecTarget<'_>,
+) -> Result<usize, Error> {
+    let out = t.out;
+    let start = t.pos;
+    if start > out.len()
+        || t.frame_start > start
+        || literals.len() < literals_len.saturating_add(WILDCOPY_SLACK)
+    {
+        return Err(Error::Corrupt);
+    }
+    // The block must end by here.
+    let limit = start.saturating_add(t.max_block_output).min(out.len());
+    // A sequence ending by here is in bounds and may be copied in chunks
+    // that run up to 16 bytes past its end.
+    let wide_limit = limit.min(out.len().saturating_sub(WILDCOPY_SLACK));
+    let frame_start = t.frame_start;
+    let max_offset = t.max_offset;
+    let mut pos = start;
+    let mut lit_pos = 0usize;
+
+    for_each_sequence(data, state, |ll, ml, offset| {
+        // `lit_pos <= literals_len` and `pos <= limit` hold throughout; `ll`
+        // and `ml` are below 2^18, so nothing here overflows.
+        let mstart = pos + ll;
+        let end = mstart + ml;
+        if ll > literals_len - lit_pos {
             return Err(Error::Corrupt);
         }
-        let mut word = [0u8; 8];
-        let (pos, limit) = if n >= 8 {
-            word.copy_from_slice(&data[n - 8..]);
-            (n - 8, 64)
+        // The match may reach back to the frame's start, and at most the
+        // window.
+        if offset > max_offset.min(mstart - frame_start) {
+            return Err(Error::Corrupt);
+        }
+        if end <= wide_limit {
+            copy_literals_wide(out, pos, literals, lit_pos, ll);
+            copy_match_wide(out, mstart, offset, ml);
         } else {
-            word[8 - n..].copy_from_slice(data);
-            (0, 8 * n as u32)
-        };
-        Ok(Self {
-            data,
-            pos,
-            window: u64::from_le_bytes(word),
-            // The marker bit and the zero bits above it.
-            used: last.leading_zeros() + 1,
-            limit,
-        })
-    }
-
-    /// Read `n` bits (`n <= 32`; the caller keeps `used + n <= 64`).
-    #[inline(always)]
-    fn read(&mut self, n: u32) -> u32 {
-        // `>> 1 >> (63 - n)` is `>> (64 - n)` that also yields 0 for n == 0.
-        // (Wrapping shifts: an out-of-contract `n` gives garbage, not a
-        // panic.)
-        let top = self.window.checked_shl(self.used).unwrap_or(0);
-        self.used = self.used.saturating_add(n);
-        (top >> 1).wrapping_shr(63u32.wrapping_sub(n)) as u32
-    }
-
-    /// Slide the window down over the whole bytes consumed so far. Fails once
-    /// more bits were read than the stream holds.
-    #[inline(always)]
-    fn reload(&mut self) -> Result<(), Error> {
-        if self.pos > 0 {
-            let back = ((self.used >> 3) as usize).min(self.pos);
-            self.pos -= back;
-            self.used -= 8 * back as u32;
-            let mut word = [0u8; 8];
-            word.copy_from_slice(&self.data[self.pos..self.pos + 8]);
-            self.window = u64::from_le_bytes(word);
-        } else if self.used > self.limit {
-            return Err(Error::Corrupt);
+            if end > limit {
+                return Err(Error::Corrupt);
+            }
+            out[pos..mstart].copy_from_slice(&literals[lit_pos..lit_pos + ll]);
+            copy_match_exact(out, mstart, offset, ml);
         }
+        lit_pos += ll;
+        pos = end;
         Ok(())
-    }
+    })?;
 
-    /// Every bit of the stream was read, and none from before its start.
-    fn finished(&mut self) -> bool {
-        // A valid stream has `pos` at 0 after this; with bits left over it
-        // stays above 0 or `used` stays below the limit.
-        let _ = self.reload();
-        self.pos == 0 && self.used == self.limit
+    // Trailing literals: leftover bytes copied verbatim. They also count
+    // toward the per-block output bound.
+    let trailing = literals_len - lit_pos;
+    if trailing > limit - pos {
+        return Err(Error::Corrupt);
     }
+    out[pos..pos + trailing].copy_from_slice(&literals[lit_pos..literals_len]);
+    Ok(pos + trailing)
+}
 
-    /// Initial FSE state: `accuracy_log` bits, which must index the table.
-    fn init_state(&mut self, table: &FseTable) -> Result<FseState, Error> {
-        let s = self.read(u32::from(table.accuracy_log));
-        if s as usize >= table.size() {
-            return Err(Error::Corrupt);
+/// Copy `n` literals from `lits[src..]` to `out[dst..]` in 16-byte chunks.
+/// The caller guarantees 16 bytes of slack past both ends.
+#[inline(always)]
+fn copy_literals_wide(out: &mut [u8], dst: usize, lits: &[u8], src: usize, n: usize) {
+    out[dst..dst + 16].copy_from_slice(&lits[src..src + 16]);
+    let mut i = 16;
+    while i < n {
+        out[dst + i..dst + i + 16].copy_from_slice(&lits[src + i..src + i + 16]);
+        i += 16;
+    }
+}
+
+/// Period-extension offsets for matches closer than 8 bytes: once the first
+/// 8 bytes of such a match are in place, copying from `8 - SPREAD[offset]`
+/// bytes back (a whole number of periods, at least 8) continues the pattern
+/// with non-overlapping 8-byte chunks.
+const SPREAD: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
+
+/// Copy an `n`-byte match from `offset` bytes back to `out[dst..]` in
+/// chunks. The caller guarantees `1 <= offset <= dst` and 16 bytes of slack
+/// past `dst + n`.
+#[inline(always)]
+fn copy_match_wide(out: &mut [u8], dst: usize, offset: usize, n: usize) {
+    let src = dst - offset;
+    if offset >= 16 {
+        // Chunks never overlap the bytes they read.
+        out.copy_within(src..src + 16, dst);
+        let mut i = 16;
+        while i < n {
+            out.copy_within(src + i..src + i + 16, dst + i);
+            i += 16;
         }
-        Ok(FseState { state: s as u16 })
-    }
-
-    /// Next FSE state from the current state's table entry.
-    #[inline(always)]
-    fn next_state(&mut self, e: FseEntry, table_size: usize) -> Result<u16, Error> {
-        let next = e
-            .base_state
-            .wrapping_add(self.read(u32::from(e.num_bits)) as u16);
-        if next as usize >= table_size {
-            return Err(Error::Corrupt);
+    } else if offset >= 8 {
+        let mut i = 0;
+        while i < n {
+            out.copy_within(src + i..src + i + 8, dst + i);
+            i += 8;
         }
-        Ok(next)
+    } else {
+        // Byte by byte for the first 8: each reads a byte already written.
+        for i in 0..8 {
+            out[dst + i] = out[src + i];
+        }
+        if n > 8 {
+            let back = SPREAD[offset];
+            let mut i = 8;
+            while i < n {
+                let s = dst + i - back;
+                out.copy_within(s..s + 8, dst + i);
+                i += 8;
+            }
+        }
+    }
+}
+
+/// Copy an `n`-byte match from `offset` bytes back to exactly
+/// `out[dst..dst + n]`. The caller guarantees `1 <= offset <= dst` and
+/// `dst + n <= out.len()`.
+fn copy_match_exact(out: &mut [u8], dst: usize, offset: usize, n: usize) {
+    let start = dst - offset;
+    if offset >= n {
+        // Non-overlapping: collapses to memcpy.
+        out.copy_within(start..start + n, dst);
+    } else if offset == 1 {
+        // Byte-splat.
+        let b = out[start];
+        out[dst..dst + n].fill(b);
+    } else {
+        // Self-overlapping (period `offset`): the region `start..pos` is a
+        // whole number of periods and grows with every chunk copied, so the
+        // copy takes O(log(n / offset)) memcpys.
+        let end = dst + n;
+        let mut pos = dst;
+        while pos < end {
+            let k = (end - pos).min(pos - start);
+            out.copy_within(start..start + k, pos);
+            pos += k;
+        }
     }
 }
 
@@ -341,75 +547,29 @@ fn parse_sequence_count(data: &[u8]) -> Result<(u32, usize), Error> {
     Ok((v + 0x7F00, 3))
 }
 
+#[derive(Clone, Copy)]
 enum TableKind {
     LiteralLength,
     Offset,
     MatchLength,
 }
 
-fn resolve_table(
-    mode: u8,
-    rest: &[u8],
-    cur: &mut usize,
-    repeat_slot: &mut Option<FseTable>,
-    kind: TableKind,
-) -> Result<FseTable, Error> {
-    match mode {
-        0b00 => {
-            // Predefined_Mode
-            Ok(match kind {
-                TableKind::LiteralLength => default_ll_table(),
-                TableKind::Offset => default_of_table(),
-                TableKind::MatchLength => default_ml_table(),
-            })
-        }
-        0b01 => {
-            // RLE_Mode: one byte gives the only symbol; accuracy_log = 0
-            // can't happen in our FseTable (we require al >= 1). For an RLE
-            // table the value is a single state. We synthesise a degenerate
-            // 1-entry table with accuracy_log = 1 (size 2) where both entries
-            // map to the same symbol with num_bits=0 — that emits the same
-            // symbol forever and never consumes extra state bits.
-            if rest.is_empty() {
-                return Err(Error::Corrupt);
+impl TableKind {
+    /// `(base, extra_bits)` of `code` for this field.
+    fn base_extra(self, code: u16) -> Result<(u32, u8), Error> {
+        let (base, extra) = match self {
+            TableKind::LiteralLength => ll_base_extra(code)?,
+            TableKind::MatchLength => ml_base_extra(code)?,
+            TableKind::Offset => {
+                // The spec caps offset codes at 31: anything past that would
+                // overflow the `1 << code` below.
+                if code > 31 {
+                    return Err(Error::Corrupt);
+                }
+                (1u32 << code, u32::from(code))
             }
-            let sym = rest[0] as u16;
-            *cur += 1;
-            // Synthesise a "pinned" FSE table: 1 state, always sym, num_bits 0.
-            use crate::zstd::fse::FseEntry;
-            use alloc::vec;
-            // accuracy_log = 0 isn't really used by our consumers; the FseState
-            // init reads 0 bits, leaving state=0; advance reads 0 bits, state
-            // stays 0; symbol(state=0) = sym. Implement with a table of size 1.
-            let t = FseTable {
-                accuracy_log: 0,
-                entries: vec![FseEntry {
-                    symbol: sym,
-                    num_bits: 0,
-                    base_state: 0,
-                }],
-            };
-            Ok(t)
-        }
-        0b10 => {
-            // FSE_Compressed_Mode: parse header from `rest`.
-            let (max_al, max_sym) = match kind {
-                TableKind::LiteralLength => (9, 35u16),
-                TableKind::Offset => (8, 31u16),
-                TableKind::MatchLength => (9, 52u16),
-            };
-            let (t, consumed) = decode_fse_table(rest, max_al, max_sym)?;
-            *cur += consumed;
-            Ok(t)
-        }
-        0b11 => {
-            // Repeat_Mode
-            match repeat_slot.take() {
-                Some(t) => Ok(t),
-                None => Err(Error::Corrupt),
-            }
-        }
-        _ => unreachable!(),
+        };
+        Ok((base, extra as u8))
     }
 }
 
@@ -515,7 +675,7 @@ const ML_BASE_EXTRA: [(u32, u32); 53] = [
 ];
 
 #[inline]
-fn ll_base_extra(code: u8) -> Result<(u32, u32), Error> {
+fn ll_base_extra(code: u16) -> Result<(u32, u32), Error> {
     LL_BASE_EXTRA
         .get(code as usize)
         .copied()
@@ -523,7 +683,7 @@ fn ll_base_extra(code: u8) -> Result<(u32, u32), Error> {
 }
 
 #[inline]
-fn ml_base_extra(code: u8) -> Result<(u32, u32), Error> {
+fn ml_base_extra(code: u16) -> Result<(u32, u32), Error> {
     ML_BASE_EXTRA
         .get(code as usize)
         .copied()
@@ -571,98 +731,6 @@ fn apply_offset(offset_value: u32, literal_length: u32, prev: &mut [u32; 3]) -> 
         _ => [actual, r0, r1],
     };
     Ok(actual)
-}
-
-/// Apply a decoded sequence stream to a literals buffer + an output history.
-///
-/// `history` is the previously-decoded output (so back-references can read
-/// from it); decoded bytes are appended to `history`.
-///
-/// `max_block_output` is the per-block decoded-output bound. Per RFC 8478
-/// §3.1.1.2 a single Compressed_Block may decode to at most
-/// `Block_Maximum_Size = min(Window_Size, 128 KiB)` bytes. Without this cap a
-/// malicious block using RLE_Mode FSE tables (e.g. match-length RLE symbol 52,
-/// `ml_base = 65539`, consuming no state bits) emits ~65 KiB per cheap
-/// sequence, letting a ~128 KiB input block expand `history` to multiple GiB
-/// before any output is drained — a decompression-bomb OOM that bypasses the
-/// drained-bytes metering in [`crate::limit::LimitedDecoder`]. We track the
-/// bytes this block appends (literals **and** match copies, plus the trailing
-/// literals) and abort as soon as the running total would exceed the bound.
-///
-/// `max_offset` is the frame's `Window_Size`: RFC 8878 §3.1.1.4 forbids
-/// back-references reaching further than that.
-pub fn execute_sequences(
-    sequences: &[Sequence],
-    literals: &[u8],
-    history: &mut Vec<u8>,
-    max_block_output: usize,
-    max_offset: usize,
-) -> Result<(), Error> {
-    // Bytes appended to `history` by *this* block so far. `history` itself
-    // carries earlier blocks' output, so we meter against this running counter
-    // rather than `history.len()`.
-    let mut block_output = 0usize;
-    let mut lit_pos = 0usize;
-    for seq in sequences {
-        let ll = seq.literal_length as usize;
-        if lit_pos + ll > literals.len() {
-            return Err(Error::Corrupt);
-        }
-        let ml = seq.match_length as usize;
-        // Reject before allocating: a literal-run + match-length that would
-        // push this block past Block_Maximum_Size is a decompression bomb.
-        block_output = block_output
-            .checked_add(ll)
-            .and_then(|n| n.checked_add(ml))
-            .ok_or(Error::Corrupt)?;
-        if block_output > max_block_output {
-            return Err(Error::Corrupt);
-        }
-        history.extend_from_slice(&literals[lit_pos..lit_pos + ll]);
-        lit_pos += ll;
-        let offset = seq.offset as usize;
-        if offset == 0 || offset > history.len() || offset > max_offset {
-            return Err(Error::Corrupt);
-        }
-        let start = history.len() - offset;
-        if offset >= ml {
-            // Non-overlapping: collapses to memcpy.
-            history.extend_from_within(start..start + ml);
-        } else if offset == 1 {
-            // Byte-splat.
-            let b = history[start];
-            history.resize(history.len() + ml, b);
-        } else {
-            // Self-overlapping (period `offset`): copy in growing chunks.
-            // Each pass appends the already-materialized prefix via memcpy;
-            // the copyable source region grows by `n` every iteration (at
-            // least doubling until it catches up), so this runs in
-            // O(log(ml/offset)) memcpys instead of `ml` bounds-checked pushes.
-            // Byte-identical to the scalar loop: each chunk `history[src..src+n]`
-            // is fully produced (src + n <= history.len()) before it is copied,
-            // reproducing the exact cyclic sequence.
-            let mut remaining = ml;
-            let mut src = start;
-            while remaining > 0 {
-                let avail = history.len() - src;
-                let n = remaining.min(avail);
-                history.extend_from_within(src..src + n);
-                src += n;
-                remaining -= n;
-            }
-        }
-    }
-    // Trailing literals: leftover bytes copied verbatim. They also count
-    // toward the per-block output bound.
-    if lit_pos < literals.len() {
-        let trailing = literals.len() - lit_pos;
-        let total = block_output.checked_add(trailing).ok_or(Error::Corrupt)?;
-        if total > max_block_output {
-            return Err(Error::Corrupt);
-        }
-        history.extend_from_slice(&literals[lit_pos..]);
-    }
-    Ok(())
 }
 
 /// Validate a decoded sequence stream without executing it, and return the

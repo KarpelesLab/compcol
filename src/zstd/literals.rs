@@ -20,7 +20,6 @@
 use alloc::vec::Vec;
 
 use crate::error::Error;
-use crate::zstd::bitreader::RevBitReader;
 use crate::zstd::huffman::{HuffTable, decode_huffman_tree};
 
 /// Per-block upper bound on a literals section's `Regenerated_Size`. Per RFC
@@ -43,15 +42,30 @@ pub struct LiteralsState {
     pub huff_tree: Option<HuffTable>,
 }
 
+/// Bytes the literals buffer holds past the decoded literals, so that the
+/// sequence executor may copy literals in fixed-size chunks that run past the
+/// end of a run without a bounds check failing. Their content is
+/// meaningless: whatever such a chunk copies beyond the run is overwritten by
+/// the match that follows it or lies beyond the block's end.
+pub const LITERALS_PADDING: usize = 32;
+
 /// Result of decoding the literals section.
 pub struct LiteralsResult {
-    pub literals: Vec<u8>,
+    /// Number of literals decoded into `out[..regenerated]`.
+    pub regenerated: usize,
     /// Bytes of the block consumed by the literals section header + payload.
     pub consumed: usize,
 }
 
-/// Decode the literals section starting at `block[0]`.
-pub fn decode_literals(block: &[u8], state: &mut LiteralsState) -> Result<LiteralsResult, Error> {
+/// Decode the literals section starting at `block[0]` into `out`, which is
+/// grown as needed to hold the literals plus [`LITERALS_PADDING`] bytes (it
+/// is not shrunk, and bytes past the literals keep stale content). Reusing
+/// one buffer across blocks saves an allocation and a clear per block.
+pub fn decode_literals(
+    block: &[u8],
+    state: &mut LiteralsState,
+    out: &mut Vec<u8>,
+) -> Result<LiteralsResult, Error> {
     if block.is_empty() {
         return Err(Error::Corrupt);
     }
@@ -60,14 +74,29 @@ pub fn decode_literals(block: &[u8], state: &mut LiteralsState) -> Result<Litera
     let size_format = (lhd >> 2) & 0b11;
 
     match lit_block_type {
-        0 | 1 => decode_raw_or_rle(block, lit_block_type == 1, size_format),
-        2 => decode_compressed_literals(block, size_format, state, /*reuse=*/ false),
-        3 => decode_compressed_literals(block, size_format, state, /*reuse=*/ true),
+        0 | 1 => decode_raw_or_rle(block, lit_block_type == 1, size_format, out),
+        2 => decode_compressed_literals(block, size_format, state, /*reuse=*/ false, out),
+        3 => decode_compressed_literals(block, size_format, state, /*reuse=*/ true, out),
         _ => unreachable!(),
     }
 }
 
-fn decode_raw_or_rle(block: &[u8], is_rle: bool, sf: u8) -> Result<LiteralsResult, Error> {
+/// Make `out` hold at least `regen + LITERALS_PADDING` bytes and return the
+/// first `regen` of them. `regen` is at most [`MAX_BLOCK_REGEN_SIZE`].
+fn literal_slots(out: &mut Vec<u8>, regen: usize) -> &mut [u8] {
+    let need = regen + LITERALS_PADDING;
+    if out.len() < need {
+        out.resize(need, 0);
+    }
+    &mut out[..regen]
+}
+
+fn decode_raw_or_rle(
+    block: &[u8],
+    is_rle: bool,
+    sf: u8,
+    out: &mut Vec<u8>,
+) -> Result<LiteralsResult, Error> {
     // For Raw/RLE blocks, the header carries only `Regenerated_Size`.
     let (regen_size, header_bytes) = match sf {
         0b00 | 0b10 => {
@@ -105,28 +134,25 @@ fn decode_raw_or_rle(block: &[u8], is_rle: bool, sf: u8) -> Result<LiteralsResul
         return Err(Error::Corrupt);
     }
 
-    // Cap only the capacity HINT so a header in the (128 KiB, 128 MiB] range
-    // can't force a large reservation before the backing data is known to
-    // exist. The logical size is unchanged: the RLE resize / raw copy below
-    // still produce exactly `regen_size` bytes.
-    let mut literals = Vec::with_capacity(regen_size.min(128 * 1024));
     if is_rle {
         if block.len() < header_bytes + 1 {
             return Err(Error::Corrupt);
         }
         let byte = block[header_bytes];
-        literals.resize(regen_size, byte);
+        literal_slots(out, regen_size).fill(byte);
         Ok(LiteralsResult {
-            literals,
+            regenerated: regen_size,
             consumed: header_bytes + 1,
         })
     } else {
+        // Check the payload is there before growing the buffer for it.
         if block.len() < header_bytes + regen_size {
             return Err(Error::Corrupt);
         }
-        literals.extend_from_slice(&block[header_bytes..header_bytes + regen_size]);
+        literal_slots(out, regen_size)
+            .copy_from_slice(&block[header_bytes..header_bytes + regen_size]);
         Ok(LiteralsResult {
-            literals,
+            regenerated: regen_size,
             consumed: header_bytes + regen_size,
         })
     }
@@ -137,6 +163,7 @@ fn decode_compressed_literals(
     sf: u8,
     state: &mut LiteralsState,
     reuse: bool,
+    out: &mut Vec<u8>,
 ) -> Result<LiteralsResult, Error> {
     // Header layout depends on size_format. For SF=00 (1-stream) we also have
     // the smallest header.
@@ -214,80 +241,30 @@ fn decode_compressed_literals(
 
     let bitstreams = &payload[tree_bytes..];
 
-    // Decode the streams. Cap only the capacity HINT (see decode_raw_or_rle);
-    // the decode loop still appends exactly `regen_size` symbols.
-    let mut literals = Vec::with_capacity(regen_size.min(128 * 1024));
+    // Decode the streams. `comp_size` is in hand (checked above), so the
+    // buffer grows only for a section whose payload is really there.
+    let literals = literal_slots(out, regen_size);
     if !four_streams {
-        decode_huff_stream(bitstreams, &tree, regen_size, &mut literals)?;
+        tree.decode_stream(bitstreams, literals)?;
     } else {
-        // 4-stream: first 6 bytes are 3 little-endian u16 lengths for streams
-        // 1..=3; stream 4's length is the remainder.
-        if bitstreams.len() < 6 {
-            return Err(Error::Corrupt);
-        }
-        let l1 = (bitstreams[0] as usize) | ((bitstreams[1] as usize) << 8);
-        let l2 = (bitstreams[2] as usize) | ((bitstreams[3] as usize) << 8);
-        let l3 = (bitstreams[4] as usize) | ((bitstreams[5] as usize) << 8);
-        if 6 + l1 + l2 + l3 > bitstreams.len() {
-            return Err(Error::Corrupt);
-        }
-        let l4 = bitstreams.len() - 6 - l1 - l2 - l3;
-        let s1 = &bitstreams[6..6 + l1];
-        let s2 = &bitstreams[6 + l1..6 + l1 + l2];
-        let s3 = &bitstreams[6 + l1 + l2..6 + l1 + l2 + l3];
-        let s4 = &bitstreams[6 + l1 + l2 + l3..];
-        let _ = l4;
-
         // 4-stream mode needs at least 6 regenerated bytes: below that the
         // ceil(n / 4) split leaves no room for the fourth stream (n = 5), or
         // the reference decoder refuses the header outright
         // (`MIN_LITERALS_FOR_4_STREAMS`, "literals_headerWrong"), n = 4
-        // included. Rejecting here also keeps the subtraction below from
-        // underflowing on malformed input.
+        // included.
         if regen_size < MIN_LITERALS_FOR_4_STREAMS {
             return Err(Error::Corrupt);
         }
-        // Each of the first 3 streams emits ceil(regen_size / 4) bytes; the
-        // 4th emits the remainder.
-        let per = regen_size.div_ceil(4);
-        let last = regen_size.checked_sub(3 * per).ok_or(Error::Corrupt)?;
-        decode_huff_stream(s1, &tree, per, &mut literals)?;
-        decode_huff_stream(s2, &tree, per, &mut literals)?;
-        decode_huff_stream(s3, &tree, per, &mut literals)?;
-        decode_huff_stream(s4, &tree, last, &mut literals)?;
+        // Jump table of three stream sizes, then the streams; the first three
+        // regenerate ceil(regen_size / 4) bytes each and the 4th the rest.
+        tree.decode_4streams(bitstreams, literals)?;
     }
 
     // Stash the tree for potential Treeless reuse next block.
     state.huff_tree = Some(tree);
 
     Ok(LiteralsResult {
-        literals,
+        regenerated: regen_size,
         consumed: header_bytes + comp_size,
     })
-}
-
-/// Decode exactly `n` symbols from the Huffman bitstream `data`.
-///
-/// The stream must be well-formed (non-empty, start marker in its last byte)
-/// and hold exactly the bits of those `n` symbols: bits left over after the
-/// last symbol are as much a corruption as running out early. The reference
-/// decoder enforces the same (`BIT_endOfDStream` on every stream in
-/// huf_decompress.c). This also covers a stream that carries no symbols at
-/// all (the fourth of a 4-stream block regenerating 6 or 9 bytes): it must
-/// still be a bare start marker.
-fn decode_huff_stream(
-    data: &[u8],
-    tree: &HuffTable,
-    n: usize,
-    out: &mut Vec<u8>,
-) -> Result<(), Error> {
-    let mut br = RevBitReader::new(data)?;
-    for _ in 0..n {
-        let sym = tree.decode(&mut br)?;
-        out.push(sym);
-    }
-    if br.remaining() != 0 {
-        return Err(Error::Corrupt);
-    }
-    Ok(())
 }

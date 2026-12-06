@@ -129,7 +129,9 @@
 //! the codec preserves state across `encode`/`decode` calls.
 
 // The entropy decoders are shared with `lz5`.
-use crate::huff0::{bitreader, fse, huffman};
+#[cfg(test)]
+use crate::huff0::bitreader;
+use crate::huff0::{fse, huffman};
 
 mod decoder;
 mod encoder;
@@ -156,29 +158,40 @@ pub mod _internal_test_api {
     /// bytes. State carried across blocks is **not** preserved — for
     /// multi-block decoding use the [`super::Decoder`] type.
     pub fn decode_compressed_block_body(body: &[u8]) -> Result<alloc::vec::Vec<u8>, Error> {
+        use alloc::vec;
         use alloc::vec::Vec;
         let mut lit_state = super::literals::LiteralsState::default();
         let mut seq_state = super::sequences::SequencesState::new();
-        let lit = super::literals::decode_literals(body, &mut lit_state)?;
-        let seq_data = &body[lit.consumed..];
-        let seqs = super::sequences::decode_sequences(seq_data, &mut seq_state)?;
-        let mut out: Vec<u8> = Vec::new();
+        let mut lits = Vec::new();
+        let lit = super::literals::decode_literals(body, &mut lit_state, &mut lits)?;
+        let seq_data = body.get(lit.consumed..).ok_or(Error::Corrupt)?;
         // Block_Maximum_Size with an unknown window defaults to the 128 KiB cap.
-        super::sequences::execute_sequences(
-            &seqs,
-            &lit.literals,
-            &mut out,
-            128 * 1024,
-            usize::MAX,
+        const BLOCK_MAX: usize = 128 * 1024;
+        let mut out: Vec<u8> = vec![0; BLOCK_MAX + super::sequences::WILDCOPY_SLACK];
+        let end = super::sequences::decode_execute(
+            seq_data,
+            &mut seq_state,
+            &lits,
+            lit.regenerated,
+            super::sequences::ExecTarget {
+                out: &mut out,
+                pos: 0,
+                frame_start: 0,
+                max_offset: usize::MAX,
+                max_block_output: BLOCK_MAX,
+            },
         )?;
+        out.truncate(end);
         Ok(out)
     }
 
     /// Just the literals section.
     pub fn decode_literals_for_test(body: &[u8]) -> Result<(alloc::vec::Vec<u8>, usize), Error> {
         let mut s = super::literals::LiteralsState::default();
-        let r = super::literals::decode_literals(body, &mut s)?;
-        Ok((r.literals, r.consumed))
+        let mut lits = alloc::vec::Vec::new();
+        let r = super::literals::decode_literals(body, &mut s, &mut lits)?;
+        lits.truncate(r.regenerated);
+        Ok((lits, r.consumed))
     }
 
     /// Just the sequences section. Returns the number of sequences decoded.

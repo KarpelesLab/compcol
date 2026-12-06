@@ -14,44 +14,191 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
-use crate::huff0::bitreader::RevBitReader;
+use crate::huff0::bitreader::{BackBits, RevBitReader};
 use crate::huff0::fse::FseState;
 
 /// Maximum number of bits used by any single Huffman code (per RFC 8478 §4.2).
 pub const HUF_MAX_BITS: u8 = 11;
 
+/// Width of the lookup index: every table is laid out for [`HUF_MAX_BITS`]
+/// bits whatever its own longest code, so the hot loops index it with a
+/// constant shift and the index provably fits the fixed-size table.
+const LOOKUP_BITS: u32 = HUF_MAX_BITS as u32;
+/// Entries in a lookup table.
+const LOOKUP_SIZE: usize = 1 << LOOKUP_BITS;
+/// Shift taking the next [`LOOKUP_BITS`] bits from the top of a 64-bit word.
+const LOOKUP_SHIFT: u32 = 64 - LOOKUP_BITS;
+/// Symbols each stream decodes between two reloads in the fast loops: with at
+/// most 7 bits used after a reload, 5 codes of up to 11 bits end at bit 62,
+/// inside the 64-bit window.
+const SYMS_PER_RELOAD: usize = 5;
+
 /// Built Huffman table ready for streaming decode.
 pub struct HuffTable {
-    /// Bit-width used for the lookup index.
+    /// Longest code length of the table.
     pub max_bits: u8,
-    /// For each of the `1 << max_bits` index values: (symbol, length).
-    pub lookup: Vec<(u8, u8)>,
+    /// Indexed by the next [`HUF_MAX_BITS`] bits of the stream (MSB-first):
+    /// `symbol | code_length << 8`. The code is complete, so every entry is
+    /// filled with a length in `1..=max_bits`.
+    lookup: alloc::boxed::Box<[u16; LOOKUP_SIZE]>,
 }
 
 impl HuffTable {
+    /// `(symbol, length)` of the entry at `index` (test hook).
+    #[cfg(test)]
+    fn entry(&self, index: usize) -> (u8, u8) {
+        let e = self.lookup[index];
+        (e as u8, (e >> 8) as u8)
+    }
+
     /// Decode one symbol from `br`, consuming exactly its bit length.
     ///
-    /// Fast path: peek `max_bits` (without consuming), index the lookup table,
-    /// then consume only the matched code's actual length. Peeking returns the
-    /// next `max_bits` already left-justified, so the index is `raw` directly —
-    /// no `read`+`unread` reseed per symbol.
+    /// Fast path: peek the next 11 bits (without consuming), index the lookup
+    /// table, then consume only the matched code's actual length.
     #[inline]
     pub fn decode(&self, br: &mut RevBitReader<'_>) -> Result<u8, Error> {
-        let max = self.max_bits as u32;
-        let (raw, avail) = br.peek_bits(max);
+        let (raw, avail) = br.peek_bits(LOOKUP_BITS);
         if avail == 0 {
             return Err(Error::Corrupt);
         }
-        let idx = raw as usize;
-        // `idx` is in `0..(1 << max)` by construction of `peek_bits`, and the
-        // lookup table is sized `1 << max`, so the index is always in range.
-        debug_assert!(idx < self.lookup.len());
-        let (sym, len) = self.lookup[idx];
-        if len == 0 || len as u32 > avail {
+        let e = self.lookup[(raw as usize) & (LOOKUP_SIZE - 1)];
+        let len = u32::from(e >> 8);
+        if len == 0 || len > avail {
             return Err(Error::Corrupt);
         }
-        br.consume(len as u32);
-        Ok(sym)
+        br.consume(len);
+        Ok(e as u8)
+    }
+
+    /// One symbol in a fast loop: the caller guarantees `b.used < 64` and
+    /// that the code's bits are in the window.
+    #[inline(always)]
+    fn step_fast(&self, b: &mut BackBits<'_>) -> u8 {
+        let e = self.lookup[(b.window.wrapping_shl(b.used) >> LOOKUP_SHIFT) as usize];
+        b.used += u32::from(e >> 8);
+        e as u8
+    }
+
+    /// One symbol anywhere in a stream: reloads first, and fails once the
+    /// stream is overread.
+    #[inline(always)]
+    fn step_checked(&self, b: &mut BackBits<'_>) -> Result<u8, Error> {
+        if !b.reload() {
+            return Err(Error::Corrupt);
+        }
+        let e = self.lookup[(b.top() >> LOOKUP_SHIFT) as usize];
+        b.used = b.used.saturating_add(u32::from(e >> 8));
+        Ok(e as u8)
+    }
+
+    /// Decode exactly `out.len()` symbols from the single Huffman bitstream
+    /// `data` into `out`.
+    ///
+    /// The stream must be well-formed (non-empty, start marker in its last
+    /// byte) and hold exactly the bits of those symbols: bits left over after
+    /// the last symbol are as much a corruption as running out early. This
+    /// also covers a stream that carries no symbols at all, which must still
+    /// be a bare start marker.
+    pub fn decode_stream(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let mut b = BackBits::new(data)?;
+        let mut chunks = out.chunks_exact_mut(SYMS_PER_RELOAD);
+        for chunk in &mut chunks {
+            if b.pos < 8 {
+                // Near the start of the stream: finish symbol by symbol.
+                for o in chunk.iter_mut() {
+                    *o = self.step_checked(&mut b)?;
+                }
+                continue;
+            }
+            b.reload_fast();
+            for o in chunk.iter_mut() {
+                *o = self.step_fast(&mut b);
+            }
+        }
+        for o in chunks.into_remainder() {
+            *o = self.step_checked(&mut b)?;
+        }
+        if !b.finished() {
+            return Err(Error::Corrupt);
+        }
+        Ok(())
+    }
+
+    /// Decode a 4-stream Huffman payload: a jump table of three
+    /// little-endian `u16` stream sizes, then four bitstreams, the first three
+    /// regenerating `ceil(n / 4)` bytes each and the fourth the rest, where
+    /// `n = out.len()`. Each stream must hold exactly its symbols (see
+    /// [`Self::decode_stream`]).
+    ///
+    /// The four streams are independent, so they are decoded interleaved: a
+    /// round reloads each and takes five symbols from each, which keeps four
+    /// table lookups in flight instead of one.
+    pub fn decode_4streams(&self, src: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        if src.len() < 6 {
+            return Err(Error::Corrupt);
+        }
+        let l1 = usize::from(u16::from_le_bytes([src[0], src[1]]));
+        let l2 = usize::from(u16::from_le_bytes([src[2], src[3]]));
+        let l3 = usize::from(u16::from_le_bytes([src[4], src[5]]));
+        let streams = &src[6..];
+        if l1 + l2 + l3 > streams.len() {
+            return Err(Error::Corrupt);
+        }
+        let (s1, rest) = streams.split_at(l1);
+        let (s2, rest) = rest.split_at(l2);
+        let (s3, s4) = rest.split_at(l3);
+
+        let n = out.len();
+        let per = n.div_ceil(4);
+        let last = n.checked_sub(3 * per).ok_or(Error::Corrupt)?;
+        let (o1, rest) = out.split_at_mut(per);
+        let (o2, rest) = rest.split_at_mut(per);
+        let (o3, o4) = rest.split_at_mut(per);
+
+        let mut b1 = BackBits::new(s1)?;
+        let mut b2 = BackBits::new(s2)?;
+        let mut b3 = BackBits::new(s3)?;
+        let mut b4 = BackBits::new(s4)?;
+
+        // Interleaved rounds while every stream has a full window ahead and
+        // every output has room for a round (the fourth is the shortest).
+        let mut i = 0usize;
+        while i + SYMS_PER_RELOAD <= last
+            && b1.pos >= 8
+            && b2.pos >= 8
+            && b3.pos >= 8
+            && b4.pos >= 8
+        {
+            b1.reload_fast();
+            b2.reload_fast();
+            b3.reload_fast();
+            b4.reload_fast();
+            let mut t = [[0u8; SYMS_PER_RELOAD]; 4];
+            for j in 0..SYMS_PER_RELOAD {
+                t[0][j] = self.step_fast(&mut b1);
+                t[1][j] = self.step_fast(&mut b2);
+                t[2][j] = self.step_fast(&mut b3);
+                t[3][j] = self.step_fast(&mut b4);
+            }
+            let end = i + SYMS_PER_RELOAD;
+            o1[i..end].copy_from_slice(&t[0]);
+            o2[i..end].copy_from_slice(&t[1]);
+            o3[i..end].copy_from_slice(&t[2]);
+            o4[i..end].copy_from_slice(&t[3]);
+            i = end;
+        }
+
+        // Each stream finishes on its own.
+        for (b, o) in [(b1, o1), (b2, o2), (b3, o3), (b4, o4)] {
+            let mut b = b;
+            for x in &mut o[i..] {
+                *x = self.step_checked(&mut b)?;
+            }
+            if !b.finished() {
+                return Err(Error::Corrupt);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -103,28 +250,28 @@ fn table_from_lengths(lengths: &[u8]) -> Result<HuffTable, Error> {
     // After this loop, next_code[1..=max_bits] are all populated.
 
     // Allocate the lookup table.
-    let size = 1usize << max_bits;
-    let mut lookup = vec![(0u8, 0u8); size];
+    let mut lookup = alloc::boxed::Box::new([0u16; LOOKUP_SIZE]);
 
-    // Sort symbols by (length desc, symbol asc) so equal-length symbols
-    // keep natural numerical order. We just iterate symbols in ascending
-    // order grouped by length.
-    for current_len in (1..=max_bits).rev() {
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len != current_len {
-                continue;
-            }
-            let code = next_code[len as usize];
-            next_code[len as usize] += 1;
-            // Place this code in the `max_bits`-wide lookup table. The top
-            // `len` bits of the index = `code`.
-            let shift = max_bits - len;
-            let start = (code << shift) as usize;
-            let count = 1usize << shift;
-            for slot in &mut lookup[start..start + count] {
-                *slot = (sym as u8, len);
-            }
+    // Codes of one length go to the symbols in ascending order, so a single
+    // ascending pass over the symbols hands out every length's codes in
+    // turn.
+    for (sym, &len) in lengths.iter().enumerate() {
+        if len == 0 {
+            continue;
         }
+        let code = next_code[len as usize];
+        next_code[len as usize] += 1;
+        // Place this code in the 11-bit-wide lookup table. The top
+        // `len` bits of the index = `code`. Kraft equality above keeps
+        // every code inside the table and fills all of it.
+        let shift = LOOKUP_BITS - u32::from(len);
+        let start = (code << shift) as usize;
+        let count = 1usize << shift;
+        let entry = sym as u16 | u16::from(len) << 8;
+        lookup
+            .get_mut(start..start + count)
+            .ok_or(Error::Corrupt)?
+            .fill(entry);
     }
 
     Ok(HuffTable { max_bits, lookup })
@@ -337,12 +484,11 @@ mod tests {
         };
         let t = table_from_lengths(&lengths).unwrap();
         assert_eq!(t.max_bits, 2);
-        // lookup size = 4.
-        assert_eq!(t.lookup.len(), 4);
-        // Codes: sym0=00, sym1=01, sym2=10, sym3=11
-        assert_eq!(t.lookup[0], (0, 2));
-        assert_eq!(t.lookup[1], (1, 2));
-        assert_eq!(t.lookup[2], (2, 2));
-        assert_eq!(t.lookup[3], (3, 2));
+        // Codes: sym0=00, sym1=01, sym2=10, sym3=11, each spanning 2^9
+        // entries of the 11-bit index.
+        assert_eq!(t.entry(0), (0, 2));
+        assert_eq!(t.entry(1 << 9), (1, 2));
+        assert_eq!(t.entry(2 << 9), (2, 2));
+        assert_eq!(t.entry((3 << 9) + 511), (3, 2));
     }
 }
