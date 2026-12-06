@@ -205,6 +205,34 @@ impl<A: BcjArch, const ENCODE: bool> Bcj<A, ENCODE> {
                 }
             }
 
+            // 2a. Nothing converted is queued: convert `hold` and a whole
+            //     run of input in place in `output` (the converters' result
+            //     does not depend on how the stream is split) and take what
+            //     came out final. The rest — a few raw bytes of a possible
+            //     instruction — stays in `hold`/`input` for later.
+            if self.head >= self.pending.len() {
+                let held = self.hold.len();
+                let n = (held + input.len() - consumed).min(output.len() - written);
+                if n >= 4 * MAX_INSN {
+                    let out = &mut output[written..written + n];
+                    out[..held].copy_from_slice(&self.hold);
+                    out[held..].copy_from_slice(&input[consumed..consumed + n - held]);
+                    let processed = A::convert(out, self.ip, ENCODE, &mut self.state).min(n);
+                    // Converters only rewrite bytes before `processed`.
+                    if processed >= held {
+                        self.hold.clear();
+                        consumed += processed - held;
+                    } else {
+                        self.hold.drain(..processed);
+                    }
+                    self.ip = self.ip.wrapping_add(processed as u32);
+                    written += processed;
+                    if processed > 0 {
+                        continue;
+                    }
+                }
+            }
+
             // 2. Refill the raw hold buffer up to a full instruction window.
             let before = consumed;
             while self.hold.len() < MAX_INSN && consumed < input.len() {

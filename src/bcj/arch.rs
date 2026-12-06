@@ -56,6 +56,38 @@ fn x86_test86(b: u8) -> bool {
     b == 0x00 || b == 0xFF
 }
 
+/// The first position in `pos..=limit` holding `E8` or `E9`, or
+/// `limit + 1` if none does (`limit + 4 < data.len()`). Tests 8 bytes at a
+/// time: a byte is a candidate when clearing its low bit gives `E8`, i.e.
+/// when `(b & 0xFE) ^ 0xE8` is zero, and the lowest zero byte of a word is
+/// found exactly by the usual `(x - 0x01..) & !x & 0x80..` test.
+#[inline]
+fn x86_next_opcode(data: &[u8], mut pos: usize, limit: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    while pos + 8 <= limit + 1 {
+        let w = u64::from_le_bytes([
+            data[pos],
+            data[pos + 1],
+            data[pos + 2],
+            data[pos + 3],
+            data[pos + 4],
+            data[pos + 5],
+            data[pos + 6],
+            data[pos + 7],
+        ]);
+        let x = (w & (ONES * 0xFE)) ^ (ONES * 0xE8);
+        let zero = x.wrapping_sub(ONES) & !x & (ONES * 0x80);
+        if zero != 0 {
+            return pos + (zero.trailing_zeros() / 8) as usize;
+        }
+        pos += 8;
+    }
+    while pos <= limit && data[pos] & 0xFE != 0xE8 {
+        pos += 1;
+    }
+    pos
+}
+
 // Mask helper tables, indexed by `prev_mask >> 1` (xz `simple/x86.c`).
 const X86_MASK_TO_ALLOWED: [bool; 8] = [true, true, true, false, true, false, false, false];
 const X86_MASK_TO_BIT_NUMBER: [u32; 8] = [0, 1, 2, 2, 3, 3, 3, 3];
@@ -88,9 +120,9 @@ impl X86 {
         let limit = len - 5;
         let mut buffer_pos = 0usize;
         while buffer_pos <= limit {
-            let b = data[buffer_pos];
-            if b != 0xE8 && b != 0xE9 {
-                buffer_pos += 1;
+            if data[buffer_pos] & 0xFE != 0xE8 {
+                // Nothing changes until the next opcode: find it fast.
+                buffer_pos = x86_next_opcode(data, buffer_pos + 1, limit);
                 continue;
             }
 
