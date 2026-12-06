@@ -852,7 +852,7 @@ fn main_sort(
     }
 }
 
-// ─── inverse BWT (unchanged from previous implementation) ─────────────
+// ─── inverse BWT ───────────────────────────────────────────────────────
 
 /// Compute the inverse BWT given the L column and the origin row.
 ///
@@ -866,7 +866,8 @@ fn main_sort(
 /// 4. Walk: `i = origin; for _ in 0..n: emit L[i]; i = next[i]`.
 ///
 /// Equivalently many texts express this as walking `F` and using
-/// `prev` — both produce the same byte stream.
+/// `prev` — both produce the same byte stream. Large blocks walk two
+/// ways at once, see [`two_way`].
 pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
     let n = l.len();
     if n == 0 {
@@ -897,6 +898,10 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
     // memory location instead of two.
     let mut cursor = start;
     let mut out = vec![0u8; n];
+    if (TWO_WAY_MIN..=1 << 24).contains(&n) && !few_runs(l) {
+        two_way(l, origin as usize, cursor, &mut out);
+        return out;
+    }
     if n <= 1 << 24 {
         let mut tt = vec![0u32; n];
         // The cursor of the current byte stays in a register through a
@@ -937,6 +942,94 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Blocks at least this long take the [`two_way`] walk, unless their
+/// column has only a few runs: a single walk then streams through
+/// memory in order, prefetched, and building the second map costs more
+/// than it saves.
+const TWO_WAY_MIN: usize = 4096;
+
+/// Whether `col` has at most 16 runs of equal bytes (stops early).
+/// Inside a run, eight bytes are checked at a time.
+fn few_runs(col: &[u8]) -> bool {
+    let mut runs = 1usize;
+    let mut prev = col[0];
+    let (chunks, rest) = col.as_chunks::<8>();
+    for c in chunks {
+        if u64::from_ne_bytes(*c) == u64::from_ne_bytes([prev; 8]) {
+            continue;
+        }
+        for &b in c {
+            if b != prev {
+                runs += 1;
+                prev = b;
+            }
+        }
+        if runs > 16 {
+            return false;
+        }
+    }
+    for &b in rest {
+        if b != prev {
+            runs += 1;
+            prev = b;
+        }
+    }
+    runs <= 16
+}
+
+/// The inverse walk as two independent chains, for twice the memory
+/// parallelism (each step of one chain waits on its previous load,
+/// a cache miss on a large block): from the origin row, the LF mapping
+/// gives the block backwards from its last byte, and its inverse `psi`
+/// forwards from its first, so each chain does half the block.
+///
+/// Both maps are built in the one pass over `l`, each link carrying the
+/// byte to emit in its top 8 bits (rows fit in 24 bits): `lf[i]` is
+/// `LF(i)` with `l[i]`, and `psi[r]` is `psi(r)` with `l[psi(r)]`.
+///
+/// For a genuine BWT both chains are one cycle through all the rows
+/// and this gives what a single walk gives. (A corrupt column may map
+/// to several cycles; the output is then garbage either way, and the
+/// block CRC rejects it.)
+fn two_way(l: &[u8], origin: usize, mut cursor: [u32; 256], out: &mut [u8]) {
+    const M: u32 = 0x00FF_FFFF;
+    let n = l.len();
+    let mut lf = vec![0u32; n];
+    let mut psi = vec![0u32; n];
+    // The cursor of the current byte stays in a register through a run
+    // of it.
+    let mut cur_b = l[0];
+    let mut cur = cursor[cur_b as usize];
+    for (i, (t, &b)) in lf.iter_mut().zip(l).enumerate() {
+        if b != cur_b {
+            cursor[cur_b as usize] = cur;
+            cur_b = b;
+            cur = cursor[b as usize];
+        }
+        let tag = (b as u32) << 24;
+        *t = cur | tag;
+        psi[cur as usize] = i as u32 | tag;
+        cur += 1;
+    }
+    let half = n / 2;
+    let (front, back) = out.split_at_mut(half);
+    // `front` gets `half` bytes forwards, `back` the other `n - half`
+    // (one more for odd `n`) backwards.
+    let mut f = psi[origin];
+    let mut b = origin as u32;
+    let back_len = back.len();
+    for (k, o) in front.iter_mut().enumerate() {
+        *o = (f >> 24) as u8;
+        f = psi[(f & M) as usize];
+        let v = lf[b as usize];
+        back[back_len - 1 - k] = (v >> 24) as u8;
+        b = v & M;
+    }
+    if back_len > half {
+        back[0] = (lf[b as usize] >> 24) as u8;
+    }
 }
 
 #[cfg(test)]
@@ -1029,6 +1122,24 @@ mod tests {
     }
 
     #[test]
+    fn round_trip_two_way_walk() {
+        // Long enough for the two-chain inverse walk, odd and even
+        // lengths, primitive and periodic (several cycles of equal
+        // rotations), with many runs in the column.
+        let unit = b"the quick brown fox jumps over the lazy dog 0123456789";
+        for len in [4096usize, 4097, 9999, 20_000, unit.len() * 200] {
+            let data: Vec<u8> = unit.iter().cycle().take(len).copied().collect();
+            let (l, origin) = bwt_forward(&data);
+            assert!(!few_runs(&l));
+            assert_eq!(bwt_inverse(&l, origin), data, "len {len}");
+            let mut noisy = data.clone();
+            noisy[len / 3] ^= 0x55;
+            let (l, origin) = bwt_forward(&noisy);
+            assert_eq!(bwt_inverse(&l, origin), noisy, "len {len}");
+        }
+    }
+
+    #[test]
     fn round_trip_pseudo_random_4k() {
         let mut data = Vec::with_capacity(4096);
         let mut state: u32 = 0xDEAD_BEEF;
@@ -1075,6 +1186,16 @@ sed do eiusmod tempor incididunt ut labore et dolore magna aliqua. ";
             }
             let mbps = (n as f64) / best / 1e6;
             std::eprintln!("BWT {name}: {:.2} ms  {:.1} MB/s", best * 1e3, mbps);
+            let (l, o) = bwt_forward(data);
+            let mut best = f64::MAX;
+            for _ in 0..5 {
+                let t = std::time::Instant::now();
+                let back = bwt_inverse(&l, o);
+                let el = t.elapsed().as_secs_f64();
+                std::hint::black_box(&back);
+                best = best.min(el);
+            }
+            std::eprintln!("inverse {name}: {:.2} ms", best * 1e3);
         }
     }
 

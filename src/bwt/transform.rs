@@ -97,44 +97,69 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
         acc += counts[c];
     }
 
-    // `next[i]` links row `i` of the last column to the row whose first-column
-    // entry is the same physical symbol. Walking `next` from the primary index
-    // yields the original bytes in order.
+    // `next[r]` links row `r` to the row of the rotation one byte further
+    // into the block (`psi`, the inverse of the LF mapping). Walking it
+    // from the primary row yields the block in order.
     //
-    // When rows fit in 24 bits, each row's byte can ride in the top 8 bits
-    // of its link, so that a step of the walk is one random memory access.
-    // Not worth it for a column of a few runs (a block of one repeated
-    // byte, say): the walk then goes through memory in order, the hardware
-    // prefetches both arrays, and the critical path is shorter without the
-    // mask.
-    let packed = n <= 1 << 24 && !few_runs(last_col);
-    let tag_mask = if packed { u32::MAX } else { 0 };
+    // When rows fit in 24 bits, each link carries the byte to emit in its
+    // top 8 bits, so that a step of the walk is one random memory access,
+    // and the walk runs as two independent chains for twice the memory
+    // parallelism: `psi` forwards from the first byte and LF backwards
+    // from the last, half the block each. Not worth it for a column of a
+    // few runs (a block of one repeated byte, say): a single plain walk
+    // then goes through memory in order, the hardware prefetches both
+    // arrays, and the critical path is shorter without the mask.
+    let two_way = n <= 1 << 24 && !few_runs(last_col);
     let mut next = vec![0u32; n];
     // Keep the current byte's cursor in a register through a run of it,
     // instead of each step waiting on the previous one's store.
     let mut cursor = start;
     let mut cur_b = last_col[0];
     let mut cur = cursor[cur_b as usize];
-    for (i, &b) in last_col.iter().enumerate() {
-        if b != cur_b {
-            cursor[cur_b as usize] = cur;
-            cur_b = b;
-            cur = cursor[b as usize];
-        }
-        next[cur] = i as u32 | ((b as u32) << 24 & tag_mask);
-        cur += 1;
-    }
     let base = out.len();
     out.resize(base + n, 0);
-    if packed {
-        let mut v = next[primary];
-        for o in out[base..].iter_mut() {
-            *o = (v >> 24) as u8;
-            v = next[(v & 0x00FF_FFFF) as usize];
+    let out = &mut out[base..];
+    if two_way {
+        const M: u32 = 0x00FF_FFFF;
+        let mut lf = vec![0u32; n];
+        for (i, (t, &b)) in lf.iter_mut().zip(last_col).enumerate() {
+            if b != cur_b {
+                cursor[cur_b as usize] = cur;
+                cur_b = b;
+                cur = cursor[b as usize];
+            }
+            let tag = (b as u32) << 24;
+            next[cur] = i as u32 | tag;
+            *t = cur as u32 | tag;
+            cur += 1;
+        }
+        let half = n / 2;
+        let (front, back) = out.split_at_mut(half);
+        let back_len = back.len();
+        let mut f = next[primary];
+        let mut r = primary as u32;
+        for (k, o) in front.iter_mut().enumerate() {
+            *o = (f >> 24) as u8;
+            f = next[(f & M) as usize];
+            let v = lf[r as usize];
+            back[back_len - 1 - k] = (v >> 24) as u8;
+            r = v & M;
+        }
+        if back_len > half {
+            back[0] = (lf[r as usize] >> 24) as u8;
         }
     } else {
+        for (i, &b) in last_col.iter().enumerate() {
+            if b != cur_b {
+                cursor[cur_b as usize] = cur;
+                cur_b = b;
+                cur = cursor[b as usize];
+            }
+            next[cur] = i as u32;
+            cur += 1;
+        }
         let mut p = next[primary] as usize;
-        for o in out[base..].iter_mut() {
+        for o in out.iter_mut() {
             *o = last_col[p];
             p = next[p] as usize;
         }
@@ -251,6 +276,18 @@ mod transform_tests {
         assert_eq!(l, block);
         assert_eq!(p, 0);
         roundtrip(&block);
+    }
+
+    #[test]
+    fn two_way_walk_periodic() {
+        // Periodic blocks (equal rotations) and odd lengths through the
+        // two-chain inverse walk.
+        let unit = b"the quick brown fox jumps over the lazy dog 0123456789";
+        for len in [unit.len() * 40, unit.len() * 40 + 1, 4097, 4096] {
+            let block: Vec<u8> = unit.iter().cycle().take(len).copied().collect();
+            assert!(!few_runs(&forward(&block).0));
+            roundtrip(&block);
+        }
     }
 
     #[test]
