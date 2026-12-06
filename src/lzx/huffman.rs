@@ -153,7 +153,39 @@ impl<const N: usize> LzxHuffman<N> {
     /// Attempt to decode one symbol. Returns `Ok(Some(sym))` on success,
     /// `Ok(None)` if `reader` doesn't have enough bits yet (reader untouched),
     /// or `Err(InvalidHuffmanTree)` on a malformed code.
+    /// The symbol and code length of the next code if the primary table
+    /// resolves it, without consuming it. Needs `PRIMARY_BITS` buffered.
+    #[inline(always)]
+    pub fn peek_primary(&self, reader: &BitReader) -> Option<(u16, u32)> {
+        debug_assert!(reader.bits_available() >= PRIMARY_BITS);
+        let entry = self.lut[reader.peek(PRIMARY_BITS) as usize];
+        let len = (entry >> LUT_LEN_SHIFT) as u32;
+        if len > 0 {
+            Some((entry & LUT_SYM_MASK, len))
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
     pub fn decode(&self, reader: &mut BitReader) -> Result<Option<u16>, Error> {
+        // Fast path: a full primary-table index is buffered and the code
+        // fits the table. (Every primary-table slot of a code of length
+        // `len` holds it, so indexing with all `PRIMARY_BITS` bits finds
+        // what indexing with fewer would; an empty tree's table is empty.)
+        if reader.bits_available() >= PRIMARY_BITS {
+            let entry = self.lut[reader.peek(PRIMARY_BITS) as usize];
+            let len = (entry >> LUT_LEN_SHIFT) as u32;
+            if len > 0 {
+                reader.drop_bits(len);
+                return Ok(Some(entry & LUT_SYM_MASK));
+            }
+        }
+        self.decode_slow(reader)
+    }
+
+    #[inline(never)]
+    fn decode_slow(&self, reader: &mut BitReader) -> Result<Option<u16>, Error> {
         if self.max_length == 0 {
             return Err(Error::InvalidHuffmanTree);
         }

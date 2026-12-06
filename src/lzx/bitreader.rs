@@ -70,6 +70,39 @@ impl BitReader {
         }
     }
 
+    /// Feed as many bytes of `input` as fit, as [`feed`](Self::feed) would
+    /// one at a time; returns how many were taken.
+    #[inline]
+    pub fn feed_from(&mut self, input: &[u8]) -> usize {
+        let mut taken = 0;
+        if self.half.pending_low.is_some() {
+            if !self.can_accept_word() || input.is_empty() {
+                return 0;
+            }
+            self.feed(input[0]);
+            taken = 1;
+        }
+        // Whole words straight into the accumulator.
+        while self.nbits <= 48 && taken + 2 <= input.len() {
+            let word = u16::from_le_bytes([input[taken], input[taken + 1]]) as u64;
+            self.acc |= word << (48 - self.nbits);
+            self.nbits += 16;
+            taken += 2;
+        }
+        // A lone trailing byte waits as the low half of the next word.
+        if self.nbits <= 48 && taken < input.len() {
+            self.feed(input[taken]);
+            taken += 1;
+        }
+        taken
+    }
+
+    /// True when nothing at all is buffered: no bits and no half word.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.nbits == 0 && self.half.pending_low.is_none()
+    }
+
     /// True if a 16-bit word is half-buffered (low byte received, high byte
     /// still pending). Used by `finish` to detect a truncated stream.
     #[allow(dead_code)]

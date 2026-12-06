@@ -333,15 +333,9 @@ impl RawDecoder for Decoder {
                         continue;
                     }
 
-                    // Refill the bit reader.
-                    while ctx.bit_reader.can_accept_word() && consumed < input.len() {
-                        ctx.bit_reader.feed(input[consumed]);
-                        consumed += 1;
-                    }
-
-                    // Run the state machine — but only if we made progress or
-                    // there is buffered work.
-                    let res = step(ctx);
+                    // Run the state machine; it refills the bit reader from
+                    // `input` as it goes.
+                    let res = step(ctx, input, &mut consumed);
                     match res {
                         Ok(_) => {}
                         Err(e) => return Err(self.poison(e)),
@@ -453,7 +447,7 @@ fn finish_running(ctx: &mut RunCtx, output: &mut [u8], written: &mut usize) -> R
             ctx.bit_reader.pad_eof();
             ctx.eof_padded = true;
         }
-        let res = step(ctx);
+        let res = step(ctx, &[], &mut 0);
         // The pad is lookahead only. If any of it was consumed, the stream
         // ended before its data did — whatever those bits then decoded to
         // (output bytes, or some other error) is meaningless.
@@ -508,11 +502,96 @@ fn drain_frame(ctx: &mut RunCtx, output: &mut [u8], written: &mut usize) -> bool
 }
 
 /// Push a single byte into both the LZ sliding window and the current frame.
+#[inline]
 fn emit_window(ctx: &mut RunCtx, b: u8) {
-    let win_size = ctx.window.len();
     ctx.window[ctx.window_pos] = b;
-    ctx.window_pos = (ctx.window_pos + 1) % win_size;
+    ctx.window_pos += 1;
+    if ctx.window_pos == ctx.window.len() {
+        ctx.window_pos = 0;
+    }
     ctx.frame_buf.push(b);
+}
+
+/// Push `data` into both the LZ sliding window and the current frame.
+fn emit_slice(ctx: &mut RunCtx, data: &[u8]) {
+    let win_size = ctx.window.len();
+    let mut rest = data;
+    while !rest.is_empty() {
+        let n = rest.len().min(win_size - ctx.window_pos);
+        ctx.window[ctx.window_pos..ctx.window_pos + n].copy_from_slice(&rest[..n]);
+        ctx.window_pos += n;
+        if ctx.window_pos == win_size {
+            ctx.window_pos = 0;
+        }
+        rest = &rest[n..];
+    }
+    ctx.frame_buf.extend_from_slice(data);
+}
+
+/// Copy `n` bytes of a match `dist` bytes back (`1 <= dist <= window
+/// size`) into the window and the current frame, byte by byte in effect:
+/// the source may overlap the bytes being written.
+fn copy_match(ctx: &mut RunCtx, dist: usize, n: usize) {
+    let win_size = ctx.window.len();
+    let mut left = n;
+    while left > 0 {
+        let pos = ctx.window_pos;
+        let src = if pos >= dist {
+            pos - dist
+        } else {
+            pos + win_size - dist
+        };
+        let span = left.min(win_size - pos).min(win_size - src);
+        if span <= 32 {
+            // Short: a plain forward byte copy (the overlapping-copy
+            // semantics as it stands) beats two library calls, and hands
+            // each byte to the frame as it goes rather than reading the
+            // fresh stores back.
+            for i in 0..span {
+                let b = ctx.window[src + i];
+                ctx.window[pos + i] = b;
+                ctx.frame_buf.push(b);
+            }
+            ctx.window_pos = pos + span;
+            if ctx.window_pos == win_size {
+                ctx.window_pos = 0;
+            }
+            left -= span;
+            continue;
+        } else if src > pos || src + span <= pos {
+            // Either the source lies ahead of the destination (a forward
+            // copy reads each byte before overwriting it, as memmove
+            // does), or the two do not overlap.
+            ctx.window.copy_within(src..src + span, pos);
+        } else if dist == 1 {
+            let b = ctx.window[src];
+            ctx.window[pos..pos + span].fill(b);
+        } else {
+            // `[src, pos + done)` repeats with period `dist`: copy forward
+            // a doubling span at a time.
+            let mut done = 0;
+            while done < span {
+                let k = (dist + done).min(span - done);
+                ctx.window.copy_within(src..src + k, pos + done);
+                done += k;
+            }
+        }
+        ctx.frame_buf
+            .extend_from_slice(&ctx.window[pos..pos + span]);
+        ctx.window_pos = pos + span;
+        if ctx.window_pos == win_size {
+            ctx.window_pos = 0;
+        }
+        left -= span;
+    }
+}
+
+/// Top the bit reader up from `input`.
+#[inline]
+fn refill(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) {
+    if *consumed < input.len() && ctx.bit_reader.can_accept_word() {
+        *consumed += ctx.bit_reader.feed_from(&input[*consumed..]);
+    }
 }
 
 /// The current frame is finished: it holds a whole 32 KiB, or the stream's
@@ -527,8 +606,9 @@ fn frame_complete(ctx: &RunCtx) -> bool {
 
 /// Run one or more state-machine substeps. Returns Ok when progress is
 /// blocked on more input or the frame buffer is full (callers re-enter).
-fn step(ctx: &mut RunCtx) -> Result<(), Error> {
+fn step(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<(), Error> {
     loop {
+        refill(ctx, input, consumed);
         // A finished frame must be drained before decoding continues.
         if ctx.frame_ready {
             return Ok(());
@@ -718,6 +798,32 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
                     let b = match carry.take() {
                         Some(b) => b,
                         None => {
+                            if ctx.bit_reader.is_empty() && *consumed < input.len() {
+                                // Nothing buffered: the payload is the raw
+                                // input bytes, word-aligned. Copy whole
+                                // words straight across; an odd last byte
+                                // (or room for just one) takes the word
+                                // path below.
+                                let frame_room = FRAME_SIZE - ctx.frame_buf.len();
+                                let total_room = ctx.output_total
+                                    - ctx.output_so_far
+                                    - ctx.frame_buf.len() as u64;
+                                let n = (remaining as usize)
+                                    .min(frame_room)
+                                    .min(total_room.min(usize::MAX as u64) as usize)
+                                    .min(input.len() - *consumed)
+                                    & !1;
+                                if n > 0 {
+                                    let start = *consumed;
+                                    emit_slice(ctx, &input[start..start + n]);
+                                    *consumed += n;
+                                    remaining -= n as u32;
+                                    continue;
+                                }
+                                // Fewer than two bytes of room or input: feed
+                                // the reader and go on word by word.
+                                refill(ctx, input, consumed);
+                            }
                             if ctx.bit_reader.bits_available() < 16 {
                                 break;
                             }
@@ -760,14 +866,14 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
 
             BlockState::Verbatim { remaining, ph } => {
                 ctx.block = BlockState::Verbatim { remaining, ph };
-                let made = step_huff(ctx)?;
+                let made = step_huff(ctx, input, consumed)?;
                 if !made {
                     return Ok(());
                 }
             }
             BlockState::Aligned { remaining, ph } => {
                 ctx.block = BlockState::Aligned { remaining, ph };
-                let made = step_huff(ctx)?;
+                let made = step_huff(ctx, input, consumed)?;
                 if !made {
                     return Ok(());
                 }
@@ -780,7 +886,7 @@ fn step(ctx: &mut RunCtx) -> Result<(), Error> {
 /// progress happened. The block-level `remaining` counter is updated whenever
 /// a literal or match completes (counted in *output bytes*, matching the LZX
 /// spec's BLOCK_SIZE semantics).
-fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
+fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<bool, Error> {
     let is_aligned = matches!(ctx.block, BlockState::Aligned { .. });
     let (mut remaining, mut ph) =
         match core::mem::replace(&mut ctx.block, BlockState::AwaitBlockHeader) {
@@ -831,6 +937,9 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
     }
 
     loop {
+        if ctx.bit_reader.bits_available() < 32 {
+            refill(ctx, input, consumed);
+        }
         // Take ownership of the current phase for this iteration.
         let cur = ph;
         match cur {
@@ -862,6 +971,8 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
                             if frame_complete(ctx) {
                                 yield_progress!(HuffPhase::NextMain);
                             }
+                            // Literals tend to come in runs.
+                            literal_run(ctx, input, consumed, &mut remaining);
                             ph = HuffPhase::NextMain;
                             continue;
                         }
@@ -997,55 +1108,12 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
                     if remaining == 0 {
                         return Err(Error::Corrupt);
                     }
-                    let win_size = ctx.window.len();
                     let frame_room = FRAME_SIZE - ctx.frame_buf.len();
                     let avail = (length - copied) as usize;
                     let chunk = avail.min(frame_room).min(remaining as usize);
-                    let dist = distance as usize;
-                    // Fast path: non-overlapping AND source range does not
-                    // wrap the circular window AND destination range does
-                    // not wrap either. We can slice-copy.
-                    if chunk > 1 && dist >= chunk {
-                        let src = (ctx.window_pos + win_size - dist) % win_size;
-                        if src != ctx.window_pos
-                            && src + chunk <= win_size
-                            && ctx.window_pos + chunk <= win_size
-                            // Ensure the two sub-ranges are non-overlapping so
-                            // the split_at_mut slices stay in bounds. In the
-                            // wrap case (src > window_pos) this guarantees
-                            // dst_start + chunk <= lo_start; without it the
-                            // a[dst_start..dst_start + chunk] slice runs off the
-                            // end of the lower half (len == src) and panics.
-                            // When this fails we fall through to the correct
-                            // byte-by-byte copy loop below.
-                            && chunk + dist <= win_size
-                        {
-                            let (lo_start, dst_start) = (src, ctx.window_pos);
-                            let (lo, hi) = if lo_start < dst_start {
-                                let (a, b) = ctx.window.split_at_mut(dst_start);
-                                (&a[lo_start..lo_start + chunk], &mut b[..chunk])
-                            } else {
-                                // lo_start > dst_start: split at lo_start.
-                                let (a, b) = ctx.window.split_at_mut(lo_start);
-                                (&b[..chunk], &mut a[dst_start..dst_start + chunk])
-                            };
-                            hi.copy_from_slice(lo);
-                            ctx.frame_buf.extend_from_slice(hi);
-                            ctx.window_pos = (ctx.window_pos + chunk) % win_size;
-                            copied += chunk as u16;
-                            remaining -= chunk as u32;
-                            if remaining == 0 {
-                                ctx.block = BlockState::AwaitBlockHeader;
-                                return Ok(true);
-                            }
-                            continue;
-                        }
-                    }
-                    let src = (ctx.window_pos + win_size - dist) % win_size;
-                    let b = ctx.window[src];
-                    emit_window(ctx, b);
-                    copied += 1;
-                    remaining -= 1;
+                    copy_match(ctx, distance as usize, chunk);
+                    copied += chunk as u16;
+                    remaining -= chunk as u32;
                     if remaining == 0 {
                         ctx.block = BlockState::AwaitBlockHeader;
                         return Ok(true);
@@ -1080,6 +1148,70 @@ fn step_huff(ctx: &mut RunCtx) -> Result<bool, Error> {
             }
         }
     }
+}
+
+/// Decode a run of literals with the bit buffer and window in locals,
+/// stopping before anything the general symbol loop must see: a match
+/// symbol, a code the primary table does not resolve, too few bits, or a
+/// literal that would end the block, fill the frame or reach the declared
+/// total. Decodes exactly what that loop would.
+#[inline(never)]
+fn literal_run(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize, remaining: &mut u32) {
+    let RunCtx {
+        bit_reader,
+        window,
+        window_pos,
+        frame_buf,
+        main_tree,
+        output_so_far,
+        output_total,
+        ..
+    } = ctx;
+    let Some(mt) = main_tree.as_deref() else {
+        return;
+    };
+    let frame_room = (FRAME_SIZE - 1).saturating_sub(frame_buf.len());
+    let total_room = output_total
+        .saturating_sub(*output_so_far + frame_buf.len() as u64)
+        .saturating_sub(1);
+    let limit = (remaining.saturating_sub(1) as usize)
+        .min(frame_room)
+        .min(total_room.min(FRAME_SIZE as u64) as usize);
+    if limit == 0 {
+        return;
+    }
+    let mut br = *bit_reader;
+    let mut pos = *window_pos;
+    let win_size = window.len();
+    let mut n = 0;
+    while n < limit {
+        if br.bits_available() < 16 {
+            if *consumed < input.len() {
+                *consumed += br.feed_from(&input[*consumed..]);
+            }
+            if br.bits_available() < 16 {
+                break;
+            }
+        }
+        let Some((sym, len)) = mt.peek_primary(&br) else {
+            break;
+        };
+        if sym as usize >= NUM_CHARS {
+            break;
+        }
+        br.drop_bits(len);
+        let b = sym as u8;
+        window[pos] = b;
+        pos += 1;
+        if pos == win_size {
+            pos = 0;
+        }
+        frame_buf.push(b);
+        n += 1;
+    }
+    *bit_reader = br;
+    *window_pos = pos;
+    *remaining -= n as u32;
 }
 
 fn start_offset_decode_verbatim(
