@@ -117,15 +117,50 @@ fn count_log2(c: u32) -> u64 {
     }
 }
 
+/// Set of symbols with a non-zero count in a histogram (bit `s` of the
+/// 256-bit mask is symbol `s`).
+type SymMask = [u64; 4];
+
+fn sym_mask(hist: &[u32; 256]) -> SymMask {
+    let mut m = [0u64; 4];
+    for (s, &c) in hist.iter().enumerate() {
+        if c != 0 {
+            m[s / 64] |= 1 << (s % 64);
+        }
+    }
+    m
+}
+
 /// Combined bit cost of two histograms merged into one (same identity as
-/// [`histogram_bits`]).
-fn merged_bits(a: &[u32; 256], at: u32, b: &[u32; 256], bt: u32) -> u64 {
+/// [`histogram_bits`]). `used` must cover every symbol non-zero in `a`
+/// or `b` (e.g. the union of their [`sym_mask`]s): sparse histograms —
+/// few literals spread over 64 contexts — are summed over those symbols
+/// only, which gives the same integer as the full 256-symbol sum.
+fn merged_bits(a: &[u32; 256], at: u32, b: &[u32; 256], bt: u32, used: &SymMask) -> u64 {
     let total = at + bt;
     if total == 0 {
         return 0;
     }
-    let sum: u64 = a.iter().zip(b).map(|(&x, &y)| count_log2(x + y)).sum();
+    let nused: u32 = used.iter().map(|w| w.count_ones()).sum();
+    let sum: u64 = if nused > 64 {
+        a.iter().zip(b).map(|(&x, &y)| count_log2(x + y)).sum()
+    } else {
+        let mut sum = 0u64;
+        for (wi, &word) in used.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                let s = wi * 64 + w.trailing_zeros() as usize;
+                sum += count_log2(a[s] + b[s]);
+                w &= w - 1;
+            }
+        }
+        sum
+    };
     count_log2(total) - sum
+}
+
+fn mask_union(a: &SymMask, b: &SymMask) -> SymMask {
+    [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]]
 }
 
 /// Rough fixed-point (bits×256) allowance for one literal prefix-code
@@ -191,14 +226,22 @@ pub(crate) fn cluster(
     }
     // `delta[ci][cj]` for `ci < cj`; valid only for currently-active pairs.
     let mut delta = alloc::vec![alloc::vec![0i64; NUM_CONTEXTS]; NUM_CONTEXTS];
-    let pair_delta = |ci: usize, cj: usize, sb: &[u64], hs: &[[u32; 256]], ts: &[u32]| -> i64 {
-        let bm = merged_bits(&hs[ci], ts[ci], &hs[cj], ts[cj]);
+    let mut masks: Vec<SymMask> = histograms.iter().map(sym_mask).collect();
+    let pair_delta = |ci: usize,
+                      cj: usize,
+                      sb: &[u64],
+                      hs: &[[u32; 256]],
+                      ts: &[u32],
+                      ms: &[SymMask]|
+     -> i64 {
+        let used = mask_union(&ms[ci], &ms[cj]);
+        let bm = merged_bits(&hs[ci], ts[ci], &hs[cj], ts[cj], &used);
         bm as i64 - sb[ci] as i64 - sb[cj] as i64 - HEADER_COST_BITS as i64
     };
     for ai in 0..active.len() {
         for aj in (ai + 1)..active.len() {
             let (ci, cj) = (active[ai], active[aj]);
-            delta[ci][cj] = pair_delta(ci, cj, &self_bits, &histograms, &totals);
+            delta[ci][cj] = pair_delta(ci, cj, &self_bits, &histograms, &totals, &masks);
         }
     }
 
@@ -236,6 +279,7 @@ pub(crate) fn cluster(
             *dst += *s;
         }
         totals[ci] += totals[cj];
+        masks[ci] = mask_union(&masks[ci], &masks[cj]);
         for slot in cluster_of.iter_mut() {
             if *slot == cj as i32 {
                 *slot = ci as i32;
@@ -248,7 +292,7 @@ pub(crate) fn cluster(
         for &ck in &active {
             if ck != ci {
                 let (lo, hi) = if ci < ck { (ci, ck) } else { (ck, ci) };
-                delta[lo][hi] = pair_delta(lo, hi, &self_bits, &histograms, &totals);
+                delta[lo][hi] = pair_delta(lo, hi, &self_bits, &histograms, &totals, &masks);
             }
         }
     }
@@ -322,10 +366,13 @@ mod tests {
             let mut a = [0u32; 256];
             let mut b = [0u32; 256];
             for i in 0..256 {
-                if next() % 4 != 0 || round % 8 < 4 {
+                // Every third round is sparse (a handful of symbols),
+                // which takes the masked path of `merged_bits`.
+                let sparse = round % 3 == 0 && next() % 16 != 0;
+                if !sparse && (next() % 4 != 0 || round % 8 < 4) {
                     a[i] = next() % scale;
                 }
-                if next() % 3 == 0 {
+                if !sparse && next() % 3 == 0 {
                     b[i] = next() % scale;
                 }
             }
@@ -335,7 +382,11 @@ mod tests {
             for i in 0..256 {
                 m[i] = a[i] + b[i];
             }
-            assert_eq!(merged_bits(&a, at, &b, bt), bits_per_symbol(&m, at + bt));
+            let used = mask_union(&sym_mask(&a), &sym_mask(&b));
+            assert_eq!(
+                merged_bits(&a, at, &b, bt, &used),
+                bits_per_symbol(&m, at + bt)
+            );
         }
         for c in 0..COUNT_LOG2_TABLE as u32 + 4 {
             assert_eq!(count_log2(c), c as u64 * log2_fixed(c.max(1) as u64));
