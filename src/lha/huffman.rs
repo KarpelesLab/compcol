@@ -53,7 +53,7 @@ pub struct HuffTable {
 #[derive(Clone, Copy)]
 struct TableEntry {
     /// Decoded symbol (if `len <= table_bits`) or root overflow node index.
-    sym: u32,
+    sym: u16,
     /// Code length; `0` = unused slot, `> table_bits` = overflow.
     len: u8,
 }
@@ -149,7 +149,7 @@ impl HuffTable {
                     return Err(Error::InvalidHuffmanTree);
                 }
                 for slot in &mut table[start..start + span] {
-                    slot.sym = sym as u32;
+                    slot.sym = sym as u16;
                     slot.len = l as u8;
                 }
             } else {
@@ -163,7 +163,10 @@ impl HuffTable {
                 if table[top].len as u32 <= table_bits {
                     // Allocate a fresh overflow root.
                     long.push([0, 0]);
-                    table[top].sym = (long.len() - 1) as u32;
+                    // At most one overflow node per bit of each code: far
+                    // fewer than 2^16 for any LHA alphabet.
+                    table[top].sym =
+                        u16::try_from(long.len() - 1).map_err(|_| Error::InvalidHuffmanTree)?;
                     table[top].len = (table_bits + 1) as u8; // marker > table_bits
                 }
                 let mut node = table[top].sym as usize;
@@ -239,7 +242,7 @@ impl HuffTable {
             if entry.len != 0 && (entry.len as u32) <= self.table_bits {
                 br.consume(entry.len as u32);
                 // Entries are built only for symbols of the alphabet.
-                return Ok(entry.sym as u16);
+                return Ok(entry.sym);
             }
         }
         self.decode_slow(br)
@@ -266,7 +269,7 @@ impl HuffTable {
             if sym >= self.num_symbols {
                 return Err(Error::Corrupt);
             }
-            return Ok(entry.sym as u16);
+            return Ok(entry.sym);
         }
         // Over-long: consume the prefix, then walk the overflow tree.
         br.consume(self.table_bits);
