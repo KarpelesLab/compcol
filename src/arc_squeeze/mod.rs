@@ -99,6 +99,11 @@ const MAX_NODES: usize = 2 * NUM_SYMBOLS;
 /// node table bit by bit and accepts any depth the table can express.)
 const MAX_CODE_LEN: u8 = 16;
 
+/// Bits the decoder's root lookup table resolves at once.
+const FAST_BITS: u32 = 10;
+/// [`Decoder::fast`] entry flag: a leaf.
+const FAST_LEAF: u32 = 1 << 31;
+
 /// One Huffman tree node: `(left, right)` children in the SQ encoding
 /// (non-negative = child node index, negative `c` = leaf for `-(c) - 1`).
 type Node = (i16, i16);
@@ -179,9 +184,7 @@ impl RleDecoder {
                 if !self.have_last {
                     return Err(Error::Corrupt);
                 }
-                for _ in 1..b {
-                    out.push(self.last);
-                }
+                out.resize(out.len() + (b as usize - 1), self.last);
             }
             return Ok(());
         }
@@ -477,19 +480,19 @@ impl Encoder {
         }
 
         // 4. Emit Huffman bitstream (LSB-first) for each RLE byte, then SPEOF.
-        // At most 7 bits are pending between symbols and a code is at most
-        // `MAX_CODE_LEN` (16) bits, so the 64-bit accumulator cannot lose
-        // high bits.
+        // Fewer than 32 bits are pending between symbols and a code is at
+        // most `MAX_CODE_LEN` (16) bits, so the 64-bit accumulator cannot
+        // lose high bits; whole 32-bit words are stored at once.
         let mut bit_acc: u64 = 0;
-        let mut bit_count: u8 = 0;
+        let mut bit_count: u32 = 0;
         let mut emit = |bits: u32, len: u8, out: &mut Vec<u8>| {
             debug_assert!((1..=MAX_CODE_LEN).contains(&len));
             bit_acc |= (bits as u64) << bit_count;
-            bit_count += len;
-            while bit_count >= 8 {
-                out.push(bit_acc as u8);
-                bit_acc >>= 8;
-                bit_count -= 8;
+            bit_count += len as u32;
+            if bit_count >= 32 {
+                out.extend_from_slice(&(bit_acc as u32).to_le_bytes());
+                bit_acc >>= 32;
+                bit_count -= 32;
             }
         };
         for &b in &rle {
@@ -498,8 +501,10 @@ impl Encoder {
         }
         let (eb, el) = codes[SPEOF as usize];
         emit(eb, el, &mut out);
-        if bit_count > 0 {
+        while bit_count > 0 {
             out.push(bit_acc as u8);
+            bit_acc >>= 8;
+            bit_count = bit_count.saturating_sub(8);
         }
 
         self.out = out;
@@ -582,8 +587,14 @@ pub struct Decoder {
     empty_stream: bool,
 
     // ── bit reader ──
-    bit_acc: u32,
-    bit_count: u8,
+    /// Buffered input bits, next bit lowest (`bit_count` of them).
+    bit_acc: u64,
+    bit_count: u32,
+    /// The walk from the root over every `FAST_BITS`-bit pattern (next bit
+    /// lowest): a leaf reached within them ([`FAST_LEAF`] set: value in the
+    /// low bits, bits used in bits 16..24), or the node reached after all
+    /// of them. Built with the node table.
+    fast: Vec<u32>,
     /// Current walk position in the tree (node index).
     cur_node: i16,
 
@@ -609,6 +620,7 @@ impl Decoder {
             empty_stream: false,
             bit_acc: 0,
             bit_count: 0,
+            fast: Vec::new(),
             cur_node: 0,
             rle: RleDecoder::default(),
             emit_buf: Vec::new(),
@@ -679,8 +691,30 @@ impl Decoder {
                 }
             }
         }
+        self.build_fast();
         self.header_done = true;
         Ok(true)
+    }
+
+    /// Build [`fast`](Self::fast) from the validated node table.
+    fn build_fast(&mut self) {
+        self.fast.clear();
+        self.fast.reserve(1 << FAST_BITS);
+        for pattern in 0..1u32 << FAST_BITS {
+            let mut node = 0usize;
+            let mut entry = None;
+            for i in 0..FAST_BITS {
+                let (l, r) = self.table[node];
+                let next = if pattern >> i & 1 == 0 { l } else { r };
+                if next < 0 {
+                    let val = (-(next as i32) - 1) as u32;
+                    entry = Some(FAST_LEAF | (i + 1) << 16 | val);
+                    break;
+                }
+                node = next as usize;
+            }
+            self.fast.push(entry.unwrap_or(node as u32));
+        }
     }
 
     /// Pull bits and walk the tree, expanding through the RLE stage into
@@ -699,6 +733,34 @@ impl Decoder {
                 return Ok(());
             }
 
+            if self.bit_count < FAST_BITS {
+                self.refill();
+            }
+            // From the root with enough bits buffered: one lookup does the
+            // first `FAST_BITS` steps of the walk (all of it for a short
+            // code).
+            if self.cur_node == 0 && self.bit_count >= FAST_BITS {
+                let e = self.fast[(self.bit_acc & ((1 << FAST_BITS) - 1)) as usize];
+                if e & FAST_LEAF != 0 {
+                    let used = e >> 16 & 0xff;
+                    self.bit_acc >>= used;
+                    self.bit_count -= used;
+                    let leaf = (e & 0xffff) as u16;
+                    if leaf == SPEOF {
+                        self.eos = true;
+                        return Ok(());
+                    }
+                    if leaf > 255 {
+                        return Err(Error::InvalidHuffmanTree);
+                    }
+                    self.rle.feed(leaf as u8, &mut self.emit_buf)?;
+                    continue;
+                }
+                self.bit_acc >>= FAST_BITS;
+                self.bit_count -= FAST_BITS;
+                self.cur_node = e as i16;
+            }
+
             // Walk down the tree one bit at a time until we hit a leaf.
             let leaf = loop {
                 let node = self.cur_node;
@@ -707,12 +769,10 @@ impl Decoder {
                 }
                 // Need a bit.
                 if self.bit_count == 0 {
-                    if self.in_pos >= self.in_buf.len() {
+                    self.refill();
+                    if self.bit_count == 0 {
                         return Ok(()); // need more input
                     }
-                    self.bit_acc = self.in_buf[self.in_pos] as u32;
-                    self.bit_count = 8;
-                    self.in_pos += 1;
                 }
                 let bit = self.bit_acc & 1;
                 self.bit_acc >>= 1;
@@ -737,6 +797,16 @@ impl Decoder {
             }
             // Feed the Huffman-decoded byte through the RLE stage.
             self.rle.feed(leaf as u8, &mut self.emit_buf)?;
+        }
+    }
+
+    /// Move whole input bytes into the bit accumulator while they fit.
+    #[inline]
+    fn refill(&mut self) {
+        while self.bit_count <= 56 && self.in_pos < self.in_buf.len() {
+            self.bit_acc |= (self.in_buf[self.in_pos] as u64) << self.bit_count;
+            self.bit_count += 8;
+            self.in_pos += 1;
         }
     }
 
@@ -905,6 +975,7 @@ impl RawDecoder for Decoder {
         self.empty_stream = false;
         self.bit_acc = 0;
         self.bit_count = 0;
+        self.fast.clear();
         self.cur_node = 0;
         self.rle.reset();
         self.emit_buf.clear();
