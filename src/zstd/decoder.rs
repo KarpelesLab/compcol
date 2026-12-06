@@ -1093,11 +1093,27 @@ impl RawDecoder for Decoder {
     }
 
     fn raw_reset(&mut self) {
-        // Configuration survives a reset.
+        // Configuration survives a reset, and so do the buffers' allocations
+        // (their content is dead: every length that matters starts at 0), so
+        // a decoder reused for stream after stream does not page in a fresh
+        // window each time.
+        let history = core::mem::take(&mut self.history);
+        let comp_buf = core::mem::take(&mut self.comp_buf);
+        let lits = core::mem::take(&mut self.lits);
+        let pend_seqs = core::mem::take(&mut self.pend_seqs);
+        let mut seq_state = core::mem::take(&mut self.seq_state);
+        seq_state.reset();
         *self = Self::with_config(DecoderConfig {
             max_window_size: self.max_window_size,
             multi_frame: self.multi_frame,
         });
+        self.history = history;
+        self.comp_buf = comp_buf;
+        self.comp_buf.clear();
+        self.lits = lits;
+        self.pend_seqs = pend_seqs;
+        self.pend_seqs.clear();
+        self.seq_state = seq_state;
     }
 }
 
@@ -1275,6 +1291,10 @@ impl Decoder {
         if self.mode == Mode::Windowed || filled > output_len || filled as u64 != self.contig_total
         {
             return Err(Error::Unsupported);
+        }
+        if self.mode == Mode::Unset {
+            // A history kept from before a reset is no use here.
+            self.history = Vec::new();
         }
         self.mode = Mode::Contiguous;
         Ok(())
