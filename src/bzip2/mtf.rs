@@ -16,7 +16,10 @@
 //!   of the above.
 
 extern crate alloc;
+use alloc::vec;
 use alloc::vec::Vec;
+
+use super::mtf_ops::Encoder;
 
 /// Encode `input` under MTF, given an initial list `alphabet` of the
 /// distinct bytes present in the block (sorted ascending — bzip2's
@@ -28,42 +31,21 @@ use alloc::vec::Vec;
 /// list.
 pub(crate) fn mtf_forward_reduced(input: &[u8], alphabet: &[u8]) -> Vec<u8> {
     debug_assert!(alphabet.len() <= 256);
-    // Local copy of the MTF list we mutate.
-    let mut list: [u8; 256] = [0u8; 256];
-    let n = alphabet.len();
-    list[..n].copy_from_slice(alphabet);
-
-    let mut out = Vec::with_capacity(input.len());
-    for &b in input {
-        if list[0] == b {
-            out.push(0);
-            continue;
-        }
-        // Linear scan to find b in list[..n], shifting each entry we
-        // pass one place right as we go (libbzip2's generateMTFValues),
-        // so finding b and moving it to the front is a single pass. For
-        // bzip2 block sizes the cache-friendliness of the linear scan
-        // beats any fancy structure; the alphabet is at most 256 long.
-        let mut carry = list[0];
-        let mut pos = 0;
-        loop {
-            pos += 1;
-            debug_assert!(pos < n, "byte {} not in MTF alphabet", b);
-            let cur = list[pos];
-            list[pos] = carry;
-            if cur == b {
-                break;
-            }
-            carry = cur;
-        }
-        list[0] = b;
-        out.push(pos as u8);
-    }
+    // Bring the alphabet to the front, in order; the bytes behind it
+    // never occur.
+    let mut list = Encoder::IDENTITY;
+    let mut scratch = [0u8; 256];
+    let rev: Vec<u8> = alphabet.iter().rev().copied().collect();
+    list.encode(&rev, &mut scratch[..rev.len()]);
+    let mut out = vec![0u8; input.len()];
+    list.encode(input, &mut out);
     out
 }
 
 /// Inverse of `mtf_forward_reduced`: turn a stream of MTF indices back
-/// into the original byte stream.
+/// into the original byte stream. (The decoder inverts MTF inline as
+/// it decodes symbols; this is the reference for the tests.)
+#[cfg(test)]
 pub(crate) fn mtf_inverse_reduced(indices: &[u8], alphabet: &[u8]) -> Vec<u8> {
     debug_assert!(alphabet.len() <= 256);
     let mut list: [u8; 256] = [0u8; 256];

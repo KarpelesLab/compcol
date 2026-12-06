@@ -71,7 +71,13 @@ mod decoder;
 mod encoder;
 mod huffman;
 mod mtf;
+// The MTF list operations are shared with the standalone `mtf` codec.
+#[path = "../mtf/ops.rs"]
+mod mtf_ops;
 mod rle;
+// The rotation sort is shared with the standalone `bwt` codec.
+#[path = "../bwt/sais.rs"]
+mod sais;
 
 // Silence "unused" if a downstream branch ever decouples; the public
 // surface is re-exported below.

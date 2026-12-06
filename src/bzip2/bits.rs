@@ -109,6 +109,30 @@ impl<'a> BitReader<'a> {
         Ok(v)
     }
 
+    /// The next 32 bits, MSB-first, without consuming them, and how many
+    /// of them the buffer actually holds (bits past the end read as 0).
+    #[inline(always)]
+    pub(crate) fn peek32(&self) -> (u32, usize) {
+        let byte = self.bit_pos >> 3;
+        let shift = (self.bit_pos & 7) as u32;
+        if let Some(src) = self.buf.get(byte..byte + 8) {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(src);
+            return (((u64::from_be_bytes(w) << shift) >> 32) as u32, 32);
+        }
+        let mut w = [0u8; 8];
+        let tail = self.buf.get(byte..).unwrap_or(&[]);
+        w[..tail.len()].copy_from_slice(tail);
+        let avail = (tail.len() * 8).saturating_sub(shift as usize).min(32);
+        (((u64::from_be_bytes(w) << shift) >> 32) as u32, avail)
+    }
+
+    /// Consume `n` bits already seen through [`peek32`](Self::peek32).
+    #[inline(always)]
+    pub(crate) fn skip(&mut self, n: usize) {
+        self.bit_pos += n;
+    }
+
     /// Read 48 bits in MSB-first order; used for the block and stream
     /// magic numbers.
     pub(crate) fn read_bits_48(&mut self) -> Result<u64, Error> {

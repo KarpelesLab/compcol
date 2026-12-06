@@ -59,7 +59,17 @@ pub(crate) struct DecodeTable {
     /// Min and max non-zero lengths.
     min_len: u8,
     max_len: u8,
+    /// What [`decode_symbol`](Self::decode_symbol) concludes from the
+    /// first [`FAST_BITS`] bits of a code, indexed by them: 0 when it
+    /// needs more bits, else `len << 16 | symbol`, with symbol
+    /// [`FAST_INVALID`] for a pattern no symbol owns.
+    fast: Vec<u32>,
 }
+
+/// Bits resolved by one lookup in [`DecodeTable::fast`].
+const FAST_BITS: usize = 10;
+/// Symbol value marking an invalid code in [`DecodeTable::fast`].
+const FAST_INVALID: u32 = 0xFFFF;
 
 impl DecodeTable {
     /// Build a decode table from a per-symbol code-length array.
@@ -164,6 +174,24 @@ impl DecodeTable {
             cursor[len] += 1;
         }
 
+        // Run the canonical decode on every FAST_BITS-bit prefix.
+        let mut fast = vec![0u32; 1 << FAST_BITS];
+        for (x, slot) in fast.iter_mut().enumerate() {
+            for len in (min_len as usize)..=FAST_BITS {
+                let code = (x >> (FAST_BITS - len)) as i32;
+                if code <= limit[len] {
+                    let pos = code - base[len];
+                    let sym = if pos < 0 || pos as usize >= n {
+                        FAST_INVALID
+                    } else {
+                        perm[pos as usize] as u32
+                    };
+                    *slot = (len as u32) << 16 | sym;
+                    break;
+                }
+            }
+        }
+
         Ok(Self {
             n,
             base,
@@ -171,7 +199,52 @@ impl DecodeTable {
             perm,
             min_len,
             max_len,
+            fast,
         })
+    }
+
+    /// [`decode_symbol`](Self::decode_symbol) on the 32-bit window `w`
+    /// of which the first `avail` bits exist, returning the symbol and
+    /// its length (the caller consumes it). Same results, errors
+    /// included, as reading the bits one at a time.
+    #[inline(always)]
+    pub(crate) fn decode_window(&self, w: u32, avail: usize) -> Result<(u16, usize), Error> {
+        let e = self.fast[(w >> (32 - FAST_BITS)) as usize];
+        if e != 0 {
+            let len = (e >> 16) as usize;
+            if len > avail {
+                return Err(Error::UnexpectedEnd);
+            }
+            let sym = e & 0xFFFF;
+            if sym == FAST_INVALID {
+                return Err(Error::InvalidHuffmanTree);
+            }
+            return Ok((sym as u16, len));
+        }
+        self.decode_window_long(w, avail)
+    }
+
+    #[cold]
+    fn decode_window_long(&self, w: u32, avail: usize) -> Result<(u16, usize), Error> {
+        let start = (self.min_len as usize).max(FAST_BITS + 1);
+        for len in start..=MAX_CODE_LEN {
+            if len > avail {
+                return Err(Error::UnexpectedEnd);
+            }
+            let code = (w >> (32 - len)) as i32;
+            if code <= self.limit[len] {
+                let pos = code - self.base[len];
+                if pos < 0 || pos as usize >= self.n {
+                    return Err(Error::InvalidHuffmanTree);
+                }
+                return Ok((self.perm[pos as usize], len));
+            }
+        }
+        // The bit-at-a-time loop reads one more bit before giving up.
+        if MAX_CODE_LEN + 1 > avail {
+            return Err(Error::UnexpectedEnd);
+        }
+        Err(Error::InvalidHuffmanTree)
     }
 
     /// Decode one symbol from a bit reader.

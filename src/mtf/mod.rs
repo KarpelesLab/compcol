@@ -57,6 +57,8 @@
 use crate::error::Error;
 use crate::traits::{Algorithm, RawDecoder, RawEncoder, RawProgress};
 
+mod ops;
+
 /// Zero-sized marker type implementing [`Algorithm`] for the MTF filter.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Mtf;
@@ -105,49 +107,10 @@ impl Table {
         }
     }
 
-    /// Encode one byte: return its current rank and move it to the front.
-    ///
-    /// Combines the find-rank scan and the move-to-front shift into a single
-    /// pass: as we walk the table looking for `b` we slide each scanned entry
-    /// back one slot (carrying the previous value forward), so each element is
-    /// touched exactly once. This replaces the previous scan-then-`copy_within`
-    /// (two passes over the prefix) and is what makes the encode hot loop fast
-    /// on the small-rank-dominated streams MTF is built for.
-    fn encode_byte(&mut self, b: u8) -> u8 {
-        // `b` is always present (the table is a permutation of all 256 byte
-        // values), so the loop always terminates before running off the end.
-        let mut carry = self.table[0];
-        if carry == b {
-            return 0;
-        }
-        self.table[0] = b;
-        let mut rank = 1usize;
-        loop {
-            let next = self.table[rank];
-            self.table[rank] = carry;
-            if next == b {
-                return rank as u8;
-            }
-            carry = next;
-            rank += 1;
-        }
-    }
-
     /// Decode one byte: return the symbol at `rank` and move it to the front.
+    #[inline(always)]
     fn decode_byte(&mut self, rank: u8) -> u8 {
-        let b = self.table[rank as usize];
-        self.move_to_front(rank as usize);
-        b
-    }
-
-    /// Move the entry at `rank` to the front, shifting `[0, rank)` back one.
-    fn move_to_front(&mut self, rank: usize) {
-        if rank == 0 {
-            return;
-        }
-        let b = self.table[rank];
-        self.table.copy_within(0..rank, 1);
-        self.table[0] = b;
+        ops::decode(&mut self.table, rank)
     }
 }
 
@@ -156,14 +119,14 @@ impl Table {
 /// Streaming MTF-filter encoder.
 #[derive(Debug, Clone)]
 pub struct Encoder {
-    table: Table,
+    table: ops::Encoder,
 }
 
 impl Encoder {
     /// Construct an encoder with a fresh identity table.
     pub const fn new() -> Self {
         Self {
-            table: Table::new(),
+            table: ops::Encoder::IDENTITY,
         }
     }
 }
@@ -177,9 +140,7 @@ impl Default for Encoder {
 impl RawEncoder for Encoder {
     fn raw_encode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let n = input.len().min(output.len());
-        for i in 0..n {
-            output[i] = self.table.encode_byte(input[i]);
-        }
+        self.table.encode(&input[..n], &mut output[..n]);
         Ok(RawProgress {
             consumed: n,
             written: n,
@@ -198,7 +159,7 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_reset(&mut self) {
-        self.table.reset();
+        self.table = ops::Encoder::IDENTITY;
     }
 }
 

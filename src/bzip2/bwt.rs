@@ -30,6 +30,12 @@
 //! reported as the origin depends on the exact sequence of partitions
 //! and insertion sorts. Any choice decodes, but only this one matches.
 //!
+//! The port is only needed for such blocks, though: when all rotations
+//! are distinct the order is unique, and [`block_sort`] takes whichever
+//! sort is fastest — `mainSort` on a short budget, then a linear-time
+//! suffix sort (`src/bwt/sais.rs`) — and replays libbzip2's exact
+//! sequence only for a periodic block.
+//!
 //! ## Inverse
 //!
 //! Classic O(n) algorithm: build the "next-row" permutation from L
@@ -108,27 +114,67 @@ fn block_sort(block: &[u8], work_factor: u8) -> Vec<u32> {
     };
     let wf = i32::from(wf).clamp(1, 100);
     let nblock = block.len();
-    let mut ptr = vec![0u32; nblock];
-    if nblock < 10000 {
-        fallback_sort(&mut ptr, block);
-    } else {
-        let mut blk = Vec::with_capacity(nblock + N_OVERSHOOT);
-        blk.extend_from_slice(block);
-        blk.resize(nblock + N_OVERSHOOT, 0);
-        let mut quadrant = vec![0u16; nblock + N_OVERSHOOT];
-        let mut budget = nblock as i32 * ((wf - 1) / 3);
-        main_sort(
-            &mut ptr,
-            &mut blk,
-            &mut quadrant,
-            nblock as i32,
-            &mut budget,
-        );
-        if budget < 0 {
-            fallback_sort(&mut ptr, block);
+    let full_budget = nblock as i32 * ((wf - 1) / 3);
+    // Every route below gives libbzip2's exact output:
+    //
+    // * `mainSort` run with a budget no larger than libbzip2's performs
+    //   the very same steps as long as it does not run out, so if it
+    //   finishes, its result is libbzip2's whatever the block.
+    // * A primitive block (not a repetition `U^k`) has a unique rotation
+    //   order, which any correct sort finds, the linear-time suffix sort
+    //   included. Only a periodic block, whose equal rotations libbzip2
+    //   orders by the side effects of its sorts, needs the full port.
+    //
+    // So: try `mainSort` on a short leash (it is the fastest on data
+    // without long repeats), hand the block to the suffix sort when it
+    // runs out (it no longer cares how repetitive the data is), and
+    // replay libbzip2 in full only for a periodic block.
+    if nblock >= 10000 {
+        let quick = (nblock as i32 / QUICK_BUDGET_DIVISOR).min(full_budget);
+        if let Some(ptr) = main_sort_with_budget(block, quick) {
+            return ptr;
         }
     }
-    ptr
+    if let Ok(order) = super::sais::sort_rotations(block) {
+        return order;
+    }
+    if nblock < 10000 {
+        let mut ptr = vec![0u32; nblock];
+        fallback_sort(&mut ptr, block);
+        return ptr;
+    }
+    main_sort_with_budget(block, full_budget).unwrap_or_else(|| {
+        let mut ptr = vec![0u32; nblock];
+        fallback_sort(&mut ptr, block);
+        ptr
+    })
+}
+
+/// [`block_sort`] gives `mainSort` a budget of the block size divided by
+/// this before switching to the suffix sort (libbzip2's default allows
+/// 9 times the block size). Data without long repeats needs next to no
+/// budget, and on text that does need some the two sorts run about as
+/// fast, so the leash is short: on very repetitive data (where
+/// `mainSort` is hopeless) little time is lost finding that out.
+const QUICK_BUDGET_DIVISOR: i32 = 16;
+
+/// libbzip2's `mainSort` with the given budget (block of 10 000 bytes or
+/// more); `None` if it ran out.
+fn main_sort_with_budget(block: &[u8], mut budget: i32) -> Option<Vec<u32>> {
+    let nblock = block.len();
+    let mut ptr = vec![0u32; nblock];
+    let mut blk = Vec::with_capacity(nblock + N_OVERSHOOT);
+    blk.extend_from_slice(block);
+    blk.resize(nblock + N_OVERSHOOT, 0);
+    let mut quadrant = vec![0u16; nblock + N_OVERSHOOT];
+    main_sort(
+        &mut ptr,
+        &mut blk,
+        &mut quadrant,
+        nblock as i32,
+        &mut budget,
+    );
+    (budget >= 0).then_some(ptr)
 }
 
 // ─── fallbackSort: O(N log(N)^2), for repetitive blocks ─────────────────
@@ -867,27 +913,50 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
 
     // Step 3: build `next` permutation. We reuse `start` as the
     // running write-cursor: for each i, the next slot for byte L[i] is
-    // `start[L[i]]`, which we then increment.
-    let mut next = vec![0u32; n];
+    // `start[L[i]]`, which we then increment. Each entry also carries
+    // L[i] in its top byte (rows fit in 24 bits: bzip2 blocks are at
+    // most 900 000 bytes), so a step of the walk touches one random
+    // memory location instead of two.
     let mut cursor = start;
-    for (i, &b) in l.iter().enumerate() {
-        let c = b as usize;
-        next[i] = cursor[c];
-        cursor[c] += 1;
-    }
-
-    // Step 4: walk. The LF-mapping walk from `origin` yields the
-    // original string in REVERSE order: at each step we move "one
-    // character backward" in the original. So we walk and place the
-    // emitted byte into the buffer from the end backward.
-    //
-    // (Equivalently we could compute the inverse permutation and walk
-    // it forward, but that's more code and constant-factor slower.)
     let mut out = vec![0u8; n];
-    let mut i = origin as usize;
-    for k in (0..n).rev() {
-        out[k] = l[i];
-        i = next[i] as usize;
+    if n <= 1 << 24 {
+        let mut tt = vec![0u32; n];
+        // The cursor of the current byte stays in a register through a
+        // run of it (BWT output is full of runs), rather than making
+        // each step wait for the previous one's store to `cursor`.
+        let mut cur_b = l[0];
+        let mut cur = cursor[cur_b as usize];
+        for (t, &b) in tt.iter_mut().zip(l) {
+            if b != cur_b {
+                cursor[cur_b as usize] = cur;
+                cur_b = b;
+                cur = cursor[b as usize];
+            }
+            *t = cur | (b as u32) << 24;
+            cur += 1;
+        }
+        // Step 4: walk. The LF-mapping walk from `origin` yields the
+        // original string in REVERSE order: at each step we move "one
+        // character backward" in the original. So we walk and place the
+        // emitted byte into the buffer from the end backward.
+        let mut i = origin as usize;
+        for o in out.iter_mut().rev() {
+            let v = tt[i];
+            *o = (v >> 24) as u8;
+            i = (v & 0x00FF_FFFF) as usize;
+        }
+    } else {
+        let mut next = vec![0u32; n];
+        for (t, &b) in next.iter_mut().zip(l) {
+            let c = b as usize;
+            *t = cursor[c];
+            cursor[c] += 1;
+        }
+        let mut i = origin as usize;
+        for o in out.iter_mut().rev() {
+            *o = l[i];
+            i = next[i] as usize;
+        }
     }
     out
 }

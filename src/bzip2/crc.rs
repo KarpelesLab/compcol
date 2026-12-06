@@ -48,6 +48,26 @@ const TABLE: [u32; 256] = {
     t
 };
 
+/// Slice-by-8 tables: `TABLES[k][i]` is the register contribution of
+/// byte `i` followed by `k` more bytes (zeros), so eight input bytes are
+/// folded in with eight independent lookups instead of a chain of eight
+/// dependent ones. `TABLES[0]` is [`TABLE`].
+const TABLES: [[u32; 256]; 8] = {
+    let mut t = [[0u32; 256]; 8];
+    t[0] = TABLE;
+    let mut k = 1;
+    while k < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = t[k - 1][i];
+            t[k][i] = (prev << 8) ^ TABLE[(prev >> 24) as usize];
+            i += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
 /// Rolling CRC-32/MPEG-2 state.
 #[derive(Clone, Copy)]
 pub(crate) struct Crc32 {
@@ -63,7 +83,19 @@ impl Crc32 {
     /// Feed a slice of bytes through the register.
     pub(crate) fn update(&mut self, bytes: &[u8]) {
         let mut s = self.state;
-        for &b in bytes {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let w = s ^ u32::from_be_bytes([c[0], c[1], c[2], c[3]]);
+            s = TABLES[7][(w >> 24) as usize]
+                ^ TABLES[6][((w >> 16) & 0xFF) as usize]
+                ^ TABLES[5][((w >> 8) & 0xFF) as usize]
+                ^ TABLES[4][(w & 0xFF) as usize]
+                ^ TABLES[3][c[4] as usize]
+                ^ TABLES[2][c[5] as usize]
+                ^ TABLES[1][c[6] as usize]
+                ^ TABLES[0][c[7] as usize];
+        }
+        for &b in chunks.remainder() {
             // Non-reflected (MSB-first) byte-at-a-time update.
             let idx = ((s >> 24) ^ b as u32) & 0xFF;
             s = (s << 8) ^ TABLE[idx as usize];
@@ -107,5 +139,20 @@ mod tests {
         assert_eq!(crc32_mpeg2(b"123456789"), 0xFC89_1918);
         // Cross-check against reference bzip2 output for "hello world".
         assert_eq!(crc32_mpeg2(b"hello world"), 0x44F7_1378);
+    }
+
+    #[test]
+    fn sliced_matches_bytewise() {
+        let data: [u8; 1000] = core::array::from_fn(|i| ((i * 7919) >> 3) as u8);
+        for split in [0, 1, 7, 8, 9, 500, 999, 1000] {
+            let mut want = 0xFFFF_FFFFu32;
+            for &b in &data {
+                want = (want << 8) ^ TABLE[(((want >> 24) ^ b as u32) & 0xFF) as usize];
+            }
+            let mut c = Crc32::new();
+            c.update(&data[..split]);
+            c.update(&data[split..]);
+            assert_eq!(c.value(), want ^ 0xFFFF_FFFF);
+        }
     }
 }
