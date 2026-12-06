@@ -63,26 +63,25 @@ pub(crate) struct LiteralContextModel {
 /// Shannon-style bit cost of a histogram: `Σ count·log2(total/count)`.
 /// Returned in fixed-point (bits × 256) to stay in integer arithmetic
 /// (this is a no_std crate; `f64::log2` is unavailable without `std`).
+///
+/// Computed as `total·log2(total) − Σ count·log2(count)`, which is the
+/// same integer as the per-symbol sum because `Σ count = total` (and
+/// `log2_fixed` is monotonic, so no term of the original form is
+/// negative). Every operand is an integer, so the result is exact, not an
+/// approximation of the per-symbol form.
 fn histogram_bits(hist: &[u32; 256], total: u32) -> u64 {
     if total == 0 {
         return 0;
     }
-    let log_total = log2_fixed(total as u64);
-    let mut bits: u64 = 0;
-    for &c in hist.iter() {
-        if c != 0 {
-            // count * (log2(total) - log2(count))
-            bits += (c as u64) * (log_total - log2_fixed(c as u64));
-        }
-    }
-    bits
+    let sum: u64 = hist.iter().map(|&c| count_log2(c)).sum();
+    count_log2(total) - sum
 }
 
 /// `log2(x) * 256` for `x ≥ 1`, integer math. Combines an integer
 /// floor-log2 with a small fractional interpolation table.
-fn log2_fixed(x: u64) -> u64 {
+const fn log2_fixed(x: u64) -> u64 {
     debug_assert!(x >= 1);
-    if x == 1 {
+    if x <= 1 {
         return 0;
     }
     let floor = 63 - x.leading_zeros() as u64; // floor(log2(x))
@@ -93,21 +92,40 @@ fn log2_fixed(x: u64) -> u64 {
     floor * 256 + frac
 }
 
-/// Combined bit cost of two histograms merged into one.
+/// Counts below this take `count · log2_fixed(count)` from [`COUNT_LOG2`].
+/// Clustering evaluates thousands of 256-symbol merges per meta-block, and
+/// on dense histograms (incompressible input) nearly every count is small.
+const COUNT_LOG2_TABLE: usize = 1024;
+
+/// `COUNT_LOG2[c] = c · log2_fixed(c)` (0 for `c = 0`).
+static COUNT_LOG2: [u64; COUNT_LOG2_TABLE] = {
+    let mut t = [0u64; COUNT_LOG2_TABLE];
+    let mut c = 1;
+    while c < COUNT_LOG2_TABLE {
+        t[c] = c as u64 * log2_fixed(c as u64);
+        c += 1;
+    }
+    t
+};
+
+/// `c · log2_fixed(c)`, 0 for `c = 0`.
+#[inline]
+fn count_log2(c: u32) -> u64 {
+    match COUNT_LOG2.get(c as usize) {
+        Some(&v) => v,
+        None => c as u64 * log2_fixed(c as u64),
+    }
+}
+
+/// Combined bit cost of two histograms merged into one (same identity as
+/// [`histogram_bits`]).
 fn merged_bits(a: &[u32; 256], at: u32, b: &[u32; 256], bt: u32) -> u64 {
     let total = at + bt;
     if total == 0 {
         return 0;
     }
-    let log_total = log2_fixed(total as u64);
-    let mut bits: u64 = 0;
-    for i in 0..256 {
-        let c = a[i] + b[i];
-        if c != 0 {
-            bits += (c as u64) * (log_total - log2_fixed(c as u64));
-        }
-    }
-    bits
+    let sum: u64 = a.iter().zip(b).map(|(&x, &y)| count_log2(x + y)).sum();
+    count_log2(total) - sum
 }
 
 /// Rough fixed-point (bits×256) allowance for one literal prefix-code
@@ -272,4 +290,55 @@ pub(crate) fn cluster(
 #[inline]
 pub(crate) fn context_id(mode: ContextMode, prev1: u8, prev2: u8) -> u8 {
     context::literal_context(mode, prev1, prev2)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The per-symbol form the cost helpers replaced.
+    fn bits_per_symbol(hist: &[u32; 256], total: u32) -> u64 {
+        if total == 0 {
+            return 0;
+        }
+        let log_total = log2_fixed(total as u64);
+        hist.iter()
+            .filter(|&&c| c != 0)
+            .map(|&c| c as u64 * (log_total - log2_fixed(c as u64)))
+            .sum()
+    }
+
+    #[test]
+    fn cost_helpers_equal_per_symbol_form() {
+        let mut s: u32 = 0x9E37_79B9;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            s >> 8
+        };
+        for round in 0..400u32 {
+            // Sparse to dense, small counts to block-sized ones, so both
+            // the table and the computed path are covered.
+            let scale = [3u32, 40, 1500, 70_000][round as usize % 4];
+            let mut a = [0u32; 256];
+            let mut b = [0u32; 256];
+            for i in 0..256 {
+                if next() % 4 != 0 || round % 8 < 4 {
+                    a[i] = next() % scale;
+                }
+                if next() % 3 == 0 {
+                    b[i] = next() % scale;
+                }
+            }
+            let (at, bt): (u32, u32) = (a.iter().sum(), b.iter().sum());
+            assert_eq!(histogram_bits(&a, at), bits_per_symbol(&a, at));
+            let mut m = [0u32; 256];
+            for i in 0..256 {
+                m[i] = a[i] + b[i];
+            }
+            assert_eq!(merged_bits(&a, at, &b, bt), bits_per_symbol(&m, at + bt));
+        }
+        for c in 0..COUNT_LOG2_TABLE as u32 + 4 {
+            assert_eq!(count_log2(c), c as u64 * log2_fixed(c.max(1) as u64));
+        }
+    }
 }
