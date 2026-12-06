@@ -118,6 +118,7 @@ impl<'a> FseBits<'a> {
     pub(crate) fn refill(&mut self) {}
 
     /// Pull `n` bits (`n <= 32`) from the top of the remaining stream.
+    #[inline]
     pub(crate) fn pull(&mut self, n: u32) -> Result<u64, Error> {
         debug_assert!(n <= 32);
         let n = n as usize;
@@ -128,6 +129,14 @@ impl<'a> FseBits<'a> {
             return Err(Error::Corrupt);
         }
         let lo = self.pos - n;
+        // `n <= 32` bits starting `lo % 8 <= 7` bits into byte `lo / 8`
+        // span at most 5 bytes; when 8 are there, load them as one word.
+        // Bits past `pos` are masked off either way.
+        if let Some(b) = self.payload.get(lo / 8..lo / 8 + 8) {
+            let word = u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            self.pos = lo;
+            return Ok((word >> (lo % 8)) & ((1u64 << n) - 1));
+        }
         let mut word = 0u64;
         for (i, &b) in self.payload[lo / 8..=(self.pos - 1) / 8].iter().enumerate() {
             word |= (b as u64) << (8 * i);

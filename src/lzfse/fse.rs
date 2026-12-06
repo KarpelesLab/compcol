@@ -165,6 +165,7 @@ pub(crate) fn build_lmd_decoder(
 }
 
 /// Pull one literal from the FSE stream. Returns `(symbol, next_state)`.
+#[inline]
 pub(crate) fn fse_decode_literal(
     state: u32,
     table: &[FseEntry],
@@ -182,6 +183,7 @@ pub(crate) fn fse_decode_literal(
 }
 
 /// Pull one L/M/D value from the FSE stream. Returns `(value, next_state)`.
+#[inline(always)]
 pub(crate) fn fse_decode_lmd(
     state: u32,
     table: &[LmdVEntry],

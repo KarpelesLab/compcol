@@ -398,7 +398,77 @@ pub(crate) fn decode_block(
 
     let n_raw = hdr.n_raw_bytes as usize;
     let start_len = out.len();
-    out.reserve(n_raw.min(out_cap_hint));
+    // `out` past `start_len` is zero-filled scratch from here on: `op` is
+    // the real output length, and `out` is cut back to it below, whether
+    // the block decodes or fails (so on failure it holds exactly the
+    // output produced before the failing command, as an appending decoder
+    // would leave it).
+    let first = start_len
+        .saturating_add(n_raw.min(out_cap_hint))
+        .saturating_add(LZ_SLACK);
+    grow_scratch(out, first, start_len, n_raw)?;
+    let mut op = start_len;
+    let res = execute_commands(
+        &hdr,
+        lmd_payload,
+        &literals[..],
+        [&l_table[..], &m_table[..], &d_table[..]],
+        out,
+        &mut op,
+    );
+    out.truncate(op);
+    res?;
+
+    // Every output literal is emitted by some command's L. Apple's encoder
+    // pads the literal stream to a multiple of four, so literals left past
+    // `lit_pos` are padding, not output.
+    if out.len() - start_len != n_raw {
+        return Err(Error::Corrupt);
+    }
+
+    Ok(total)
+}
+
+/// Bytes kept in the scratch output past the furthest byte a command can
+/// write, so short literal runs and matches move whole 16-byte chunks and
+/// overshoot their end; later commands overwrite the overshoot and the
+/// buffer is cut back to the real output at the end.
+const LZ_SLACK: usize = 32;
+
+/// Grow the zero-filled scratch `out` to at least `needed` bytes,
+/// geometrically, but never past the block's end (`start_len + n_raw`)
+/// plus [`LZ_SLACK`].
+#[cold]
+fn grow_scratch(
+    out: &mut Vec<u8>,
+    needed: usize,
+    start_len: usize,
+    n_raw: usize,
+) -> Result<(), Error> {
+    let cap = start_len.saturating_add(n_raw).saturating_add(LZ_SLACK);
+    let target = out.len().saturating_mul(2).min(cap).max(needed.min(cap));
+    if target > out.len() {
+        out.try_reserve_exact(target - out.len())
+            .map_err(|_| Error::Corrupt)?;
+        out.resize(target, 0);
+    }
+    Ok(())
+}
+
+/// Decode the block's L/M/D commands and run them, writing at `*op` in
+/// the scratch `out` (see [`decode_block`]). `*op` always holds the output
+/// length produced so far, also when this returns an error.
+fn execute_commands(
+    hdr: &V2Header,
+    lmd_payload: &[u8],
+    literals: &[u8],
+    [l_table, m_table, d_table]: [&[fse::LmdVEntry]; 3],
+    out: &mut Vec<u8>,
+    op: &mut usize,
+) -> Result<(), Error> {
+    let n_literals = literals.len();
+    let n_raw = hdr.n_raw_bytes as usize;
+    let start_len = *op;
 
     let mut lmd = FseBits::new_with_stub(lmd_payload, hdr.lmd_bits)?;
     let mut l_state = hdr.l_state;
@@ -411,9 +481,9 @@ pub(crate) fn decode_block(
 
     for _ in 0..n_matches {
         // The encoder pushed streams so the decoder pulls L, then M, then D.
-        let (l_val, l_next) = fse::fse_decode_lmd(l_state, &l_table, &mut lmd)?;
-        let (m_val, m_next) = fse::fse_decode_lmd(m_state, &m_table, &mut lmd)?;
-        let (d_val, d_next) = fse::fse_decode_lmd(d_state, &d_table, &mut lmd)?;
+        let (l_val, l_next) = fse::fse_decode_lmd(l_state, l_table, &mut lmd)?;
+        let (m_val, m_next) = fse::fse_decode_lmd(m_state, m_table, &mut lmd)?;
+        let (d_val, d_next) = fse::fse_decode_lmd(d_state, d_table, &mut lmd)?;
         l_state = l_next;
         m_state = m_next;
         d_state = d_next;
@@ -439,12 +509,24 @@ pub(crate) fn decode_block(
         // Compare against the room left in the block rather than adding to
         // `start_len + n_raw`, which overflows `usize` on 32-bit targets when
         // a hostile `n_raw_bytes` is near `u32::MAX` and history is present.
-        // `out.len() - start_len <= n_raw` holds throughout the loop.
-        if l > n_raw - (out.len() - start_len) {
+        // `*op - start_len <= n_raw` holds throughout the loop.
+        if l > n_raw - (*op - start_len) {
             return Err(Error::Corrupt);
         }
-        out.extend_from_slice(&literals[lit_pos..lit_pos + l]);
+        // Room for the literals and the match (each bounded by the block's
+        // remaining `n_raw`, checked before it is written), plus the slack.
+        let needed = (*op + l).saturating_add(m).saturating_add(LZ_SLACK);
+        if needed > out.len() {
+            grow_scratch(out, needed, start_len, n_raw)?;
+        }
+        let o = *op;
+        if l <= 16 && n_literals - lit_pos >= 16 {
+            out[o..o + 16].copy_from_slice(&literals[lit_pos..lit_pos + 16]);
+        } else {
+            out[o..o + l].copy_from_slice(&literals[lit_pos..lit_pos + l]);
+        }
         lit_pos += l;
+        *op = o + l;
 
         // Copy an M-byte match at distance d (may overlap). As in Apple's
         // decoder the distance may reach back into earlier blocks' output,
@@ -452,43 +534,45 @@ pub(crate) fn decode_block(
         if m == 0 {
             continue;
         }
-        if d > out.len() {
+        let o = *op;
+        if d > o {
             return Err(Error::Corrupt);
         }
-        if m > n_raw - (out.len() - start_len) {
+        if m > n_raw - (o - start_len) {
             return Err(Error::Corrupt);
         }
-        // Vectorized match copy. The two guards above already bound-check the
-        // whole copy. `d == 1` is a byte-splat; otherwise copy in growing
-        // chunks: a non-overlapping match (d >= m) collapses to one memcpy, and
-        // a self-overlapping one (1 < d < m) runs in O(log(m/d)) memcpys — each
-        // chunk `out[src..src+n]` is fully materialized before it is copied, so
-        // the emitted bytes are identical to the scalar push loop.
-        let src_pos = out.len() - d;
-        if d == 1 {
-            let b = out[src_pos];
-            out.resize(out.len() + m, b);
+        // The two guards above bound the whole copy, and `out` has room for
+        // it plus the slack.
+        let src = o - d;
+        if d >= 16 && m <= 64 {
+            // Whole 16-byte chunks, overshooting into the slack; each
+            // chunk's source ends before its destination starts, so it
+            // only reads final bytes.
+            let mut k = 0;
+            while k < m {
+                out.copy_within(src + k..src + k + 16, o + k);
+                k += 16;
+            }
+        } else if d >= m {
+            out.copy_within(src..src + m, o);
+        } else if d == 1 {
+            let b = out[src];
+            out[o..o + m].fill(b);
         } else {
-            let mut remaining = m;
-            let mut src = src_pos;
-            while remaining > 0 {
-                let avail = out.len() - src;
-                let n = remaining.min(avail);
-                out.extend_from_within(src..src + n);
-                src += n;
-                remaining -= n;
+            // Self-overlapping: `out[src..o + done]` repeats with period
+            // `d`, and every chunk is a whole number of periods, so each
+            // copy extends the run with the bytes a byte-by-byte copy would
+            // write. The chunk doubles each round.
+            let mut done = 0;
+            while done < m {
+                let n = (m - done).min(o + done - src);
+                out.copy_within(src..src + n, o + done);
+                done += n;
             }
         }
+        *op = o + m;
     }
-
-    // Every output literal is emitted by some command's L. Apple's encoder
-    // pads the literal stream to a multiple of four, so literals left past
-    // `lit_pos` are padding, not output.
-    if out.len() - start_len != n_raw {
-        return Err(Error::Corrupt);
-    }
-
-    Ok(total)
+    Ok(())
 }
 
 // ─────────────────────────────── encoder ─────────────────────────────────
