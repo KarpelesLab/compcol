@@ -47,6 +47,7 @@ use alloc::vec::Vec;
 
 use crate::error::Error;
 use crate::traits::{Flush, RawEncoder, RawProgress};
+use crate::zstd::dfast::{DfastParams, DoubleFast};
 use crate::zstd::encoder_bitwriter::RevBitWriter;
 use crate::zstd::encoder_fse::{
     DEFAULT_LL_ACCURACY_LOG, DEFAULT_LL_COUNTS, DEFAULT_ML_ACCURACY_LOG, DEFAULT_ML_COUNTS,
@@ -154,6 +155,9 @@ pub(crate) struct LevelParams {
     /// the whole block) instead of greedy/lazy. Enabled at high levels where
     /// the extra CPU is acceptable. Mirrors zstd's `btopt`/`btultra`.
     pub optimal: bool,
+    /// Table sizes of the double-fast matcher, which levels 3 and below use
+    /// instead of the hash chain.
+    pub dfast: Option<DfastParams>,
 }
 
 /// Lowest level at which the optimal parser is used.
@@ -223,6 +227,21 @@ impl LevelParams {
             // 22 (and clamp-from-above)
             _ => (16384, super::matcher::MAX_MATCH),
         };
+        let dfast = match level {
+            1 => Some(DfastParams {
+                long_log: 14,
+                short_log: 13,
+            }),
+            2 => Some(DfastParams {
+                long_log: 16,
+                short_log: 15,
+            }),
+            3 => Some(DfastParams {
+                long_log: 17,
+                short_log: 16,
+            }),
+            _ => None,
+        };
         Self {
             level,
             accel,
@@ -230,6 +249,7 @@ impl LevelParams {
             nice_match,
             lazy_search,
             optimal,
+            dfast,
         }
     }
 }
@@ -292,6 +312,9 @@ pub struct Encoder {
     /// block can reach into earlier blocks (cross-block matching within the
     /// advertised window). Its chains persist across blocks.
     matcher: MatchFinder,
+    /// The double-fast matcher of the low levels, built on first use (the
+    /// hash-chain `matcher` then stays empty).
+    dfast: Option<DoubleFast>,
     /// Have we written the frame header yet?
     header_written: bool,
     /// Repeat-offset ring (last three distinct match distances), carried across
@@ -335,6 +358,7 @@ impl Encoder {
             out_buf: Vec::new(),
             out_idx: 0,
             matcher: MatchFinder::new(BLOCK_SIZE),
+            dfast: None,
             header_written: false,
             prev_offsets: [1, 4, 8],
             prev_huff_lengths: None,
@@ -420,6 +444,36 @@ impl Encoder {
         let start = self.block_start;
         let buffer = self.window.as_slice();
         let buf_len = buffer.len();
+
+        if let Some(p) = self.params.dfast {
+            let df = self.dfast.get_or_insert_with(|| DoubleFast::new(p));
+            let mut sequences: Vec<Seq> = Vec::new();
+            let mut block_offsets = self.prev_offsets;
+            df.parse(
+                buffer,
+                start,
+                &mut block_offsets,
+                self.params.accel,
+                &mut sequences,
+            );
+            if sequences.is_empty() {
+                return None;
+            }
+            return finish_compressed_block(
+                buffer,
+                start,
+                &sequences,
+                block_offsets,
+                self.prev_huff_lengths.as_ref(),
+            )
+            .map(|(body, new_lengths, committed_offsets)| {
+                self.prev_offsets = committed_offsets;
+                if let Some(lengths) = new_lengths {
+                    self.prev_huff_lengths = Some(lengths);
+                }
+                body
+            });
+        }
 
         // Pre-index the retained history (`[0, start)`) so cross-block
         // back-references are findable; each parser then splices in the
@@ -647,49 +701,39 @@ fn finish_compressed_block(
 fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
     let n = sequences.len() as u32;
 
-    // Pre-compute (code, extra_bits, extra_val) for each sequence.
-    let mut ll_codes: Vec<u8> = Vec::with_capacity(sequences.len());
-    let mut ml_codes: Vec<u8> = Vec::with_capacity(sequences.len());
-    let mut of_codes: Vec<u8> = Vec::with_capacity(sequences.len());
-    let mut ll_extras: Vec<(u32, u32)> = Vec::with_capacity(sequences.len());
-    let mut ml_extras: Vec<(u32, u32)> = Vec::with_capacity(sequences.len());
-    let mut of_extras: Vec<(u32, u32)> = Vec::with_capacity(sequences.len());
-
+    // Code histograms; the codes themselves are cheap to recompute in the
+    // encoding loop below, so no per-sequence arrays are kept.
+    let mut ll_hist = [0u32; 36];
+    let mut of_hist = [0u32; 32];
+    let mut ml_hist = [0u32; 53];
     for s in sequences {
-        let (oc, oe_bits, oe_val) = of_code(s.offset_value);
-        of_codes.push(oc);
-        of_extras.push((oe_bits, oe_val));
-
-        let (lc, le_bits, le_val) = ll_code(s.literal_length);
-        ll_codes.push(lc);
-        ll_extras.push((le_bits, le_val));
-
-        let (mc, me_bits, me_val) = ml_code(s.match_length);
-        ml_codes.push(mc);
-        ml_extras.push((me_bits, me_val));
+        ll_hist[ll_code(s.literal_length).0 as usize] += 1;
+        of_hist[of_code(s.offset_value).0 as usize] += 1;
+        ml_hist[ml_code(s.match_length).0 as usize] += 1;
     }
+    let n_codes = sequences.len();
 
     // Pick per-table mode and build the encoders + any header bytes.
     let (ll_enc, ll_mode, ll_header) = pick_table(
-        &ll_codes,
+        &ll_hist,
+        n_codes,
         &DEFAULT_LL_COUNTS,
         DEFAULT_LL_ACCURACY_LOG,
         9,
-        35,
     );
     let (of_enc, of_mode, of_header) = pick_table(
-        &of_codes,
+        &of_hist,
+        n_codes,
         &DEFAULT_OF_COUNTS,
         DEFAULT_OF_ACCURACY_LOG,
         8,
-        31,
     );
     let (ml_enc, ml_mode, ml_header) = pick_table(
-        &ml_codes,
+        &ml_hist,
+        n_codes,
         &DEFAULT_ML_COUNTS,
         DEFAULT_ML_ACCURACY_LOG,
         9,
-        52,
     );
 
     // Build the sequences-section bytes.
@@ -703,13 +747,14 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
     out.extend_from_slice(&ml_header);
 
     // FSE-encode the symbol streams.
-    let mut writer = RevBitWriter::new();
+    let mut writer = RevBitWriter::with_capacity(sequences.len() * 4 + 16);
     let n_seq = sequences.len();
 
     // Reverse encoding pattern. Init states from the LAST sequence.
-    let mut ll_state = ll_enc.init_state(ll_codes[n_seq - 1] as usize);
-    let mut of_state = of_enc.init_state(of_codes[n_seq - 1] as usize);
-    let mut ml_state = ml_enc.init_state(ml_codes[n_seq - 1] as usize);
+    let last = &sequences[n_seq - 1];
+    let mut ll_state = ll_enc.init_state(ll_code(last.literal_length).0 as usize);
+    let mut of_state = of_enc.init_state(of_code(last.offset_value).0 as usize);
+    let mut ml_state = ml_enc.init_state(ml_code(last.match_length).0 as usize);
 
     // For each sequence (processed in reverse), write to the bitstream
     // in the EXACT REVERSE of the decoder's read order.
@@ -779,18 +824,22 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
     // So `encode_symbol(state_for_seq_iplus1, codes[i])` writes the
     // bits the decoder reads at the end of seq i to advance from
     // seq_i.state to seq_(i+1).state. ✓
-    for i in (0..n_seq).rev() {
-        if i == n_seq - 1 {
-            // No advance bits for the decoder's last sequence.
-        } else {
-            of_state = of_enc.encode_symbol(of_state, of_codes[i] as usize, &mut writer);
-            ml_state = ml_enc.encode_symbol(ml_state, ml_codes[i] as usize, &mut writer);
-            ll_state = ll_enc.encode_symbol(ll_state, ll_codes[i] as usize, &mut writer);
+    for (i, s) in sequences.iter().enumerate().rev() {
+        let (lc, le_bits, le_val) = ll_code(s.literal_length);
+        let (mc, me_bits, me_val) = ml_code(s.match_length);
+        let (oc, oe_bits, oe_val) = of_code(s.offset_value);
+        if i != n_seq - 1 {
+            of_state = of_enc.encode_symbol(of_state, oc as usize, &mut writer);
+            ml_state = ml_enc.encode_symbol(ml_state, mc as usize, &mut writer);
+            ll_state = ll_enc.encode_symbol(ll_state, lc as usize, &mut writer);
         }
-        // Extras: decoder reads OF, ML, LL — write LL, ML, OF.
-        writer.write_bits(ll_extras[i].1 as u64, ll_extras[i].0);
-        writer.write_bits(ml_extras[i].1 as u64, ml_extras[i].0);
-        writer.write_bits(of_extras[i].1 as u64, of_extras[i].0);
+        // Extras: decoder reads OF, ML, LL — write LL, ML, OF (the first two
+        // in one go: at most 16 + 16 bits).
+        writer.write_bits(
+            u64::from(le_val) | u64::from(me_val) << le_bits,
+            le_bits + me_bits,
+        );
+        writer.write_bits(u64::from(oe_val), oe_bits);
     }
 
     // Write final FSE states (decoder reads these via init in order
@@ -850,6 +899,9 @@ impl Encoder {
             // recorded by the same amount (those that fell off are dropped),
             // so the chains stay valid without re-indexing the history.
             self.matcher.rebase(drop);
+            if let Some(df) = &mut self.dfast {
+                df.rebase(drop);
+            }
         }
     }
 
@@ -862,6 +914,9 @@ impl Encoder {
         self.window.clear();
         self.block_start = 0;
         self.matcher.resize_for(1);
+        if let Some(df) = &mut self.dfast {
+            df.clear();
+        }
         self.prev_huff_lengths = None;
     }
 
@@ -1527,23 +1582,14 @@ fn best_at(
 /// bitstream bytes by at least a 4-byte threshold (to avoid noisy wins from
 /// short blocks).
 fn pick_table(
-    codes: &[u8],
+    hist: &[u32],
+    n: usize,
     default_counts: &[i16],
     default_al: u8,
     max_al: u8,
-    max_symbol: u16,
 ) -> (FseEncoder, u8, Vec<u8>) {
-    let alphabet = (max_symbol as usize) + 1;
-    let mut hist = vec![0u32; alphabet];
-    for &c in codes {
-        if (c as usize) < alphabet {
-            hist[c as usize] += 1;
-        }
-    }
-    let n = codes.len();
-
     // Predicted bits using predefined distribution.
-    let pred_bits_default = predict_fse_bits(default_counts, &hist, default_al);
+    let pred_bits_default = predict_fse_bits(default_counts, hist, default_al);
 
     // Pick an accuracy_log for custom: roughly log2(n) but capped.
     let mut al = max_al;
@@ -1555,9 +1601,9 @@ fn pick_table(
     }
 
     // Try to build normalised counts.
-    let custom = build_normalised_counts(&hist, n as u32, al);
+    let custom = build_normalised_counts(hist, n as u32, al);
     if let Some(counts) = custom {
-        let pred_bits_custom = predict_fse_bits(&counts, &hist, al);
+        let pred_bits_custom = predict_fse_bits(&counts, hist, al);
         let header = encode_fse_table_header(&counts, al);
         let custom_bytes = (pred_bits_custom / 8 + 1) as usize + header.len();
         let default_bytes = (pred_bits_default / 8 + 1) as usize;
@@ -1616,10 +1662,10 @@ fn all_same(s: &[u8]) -> bool {
 /// number the FSE/extra-bits encoder will emit — either `distance + 3` for a
 /// fresh offset, or `1..=3` aliasing one of the three previous offsets.
 #[derive(Clone, Copy, Debug)]
-struct Seq {
-    literal_length: u32,
-    match_length: u32,
-    offset_value: u32,
+pub(crate) struct Seq {
+    pub(crate) literal_length: u32,
+    pub(crate) match_length: u32,
+    pub(crate) offset_value: u32,
 }
 
 /// Build a Raw_Literals_Block section: literal-section header + raw bytes.
@@ -1912,7 +1958,7 @@ fn try_build_huffman_literals_section_with(
 /// code in 1..=3 — much shorter than `distance + 3` for any meaningful
 /// distance. The special case `LL == 0` makes code 1 alias the second offset
 /// (saving the slot when literal-less back-references repeat).
-fn assign_offset(distance: u32, literal_length: u32, prev: &mut [u32; 3]) -> u32 {
+pub(crate) fn assign_offset(distance: u32, literal_length: u32, prev: &mut [u32; 3]) -> u32 {
     debug_assert!(distance > 0);
     if literal_length > 0 {
         // Normal case.
@@ -2146,6 +2192,9 @@ impl RawEncoder for Encoder {
         self.out_buf.clear();
         self.out_idx = 0;
         self.matcher = MatchFinder::new(BLOCK_SIZE);
+        if let Some(df) = &mut self.dfast {
+            df.clear();
+        }
         self.header_written = false;
         self.prev_offsets = [1, 4, 8];
         self.prev_huff_lengths = None;

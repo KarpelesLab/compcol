@@ -134,6 +134,7 @@ use crate::huff0::bitreader;
 use crate::huff0::{fse, huffman};
 
 mod decoder;
+mod dfast;
 mod encoder;
 mod encoder_bitwriter;
 mod encoder_fse;

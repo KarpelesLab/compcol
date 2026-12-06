@@ -8,66 +8,76 @@
 
 use alloc::vec::Vec;
 
+/// Literal-length code baselines and extra-bit counts (RFC 8478 §3.1.1.3.2.1.1).
+const LL_BASE: [u32; 36] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48, 64,
+    128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
+];
+const LL_EXTRA: [u8; 36] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10, 11,
+    12, 13, 14, 15, 16,
+];
+/// Match-length code baselines and extra-bit counts.
+const ML_BASE: [u32; 53] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
+    28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515, 1027,
+    2051, 4099, 8195, 16387, 32771, 65539,
+];
+const ML_EXTRA: [u8; 53] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+];
+
+/// The code of every value below `N` whose code is found by scanning
+/// `base` (the largest code whose baseline is at most the value), offset by
+/// `bias` (the value of code 0).
+const fn small_codes<const N: usize>(base: &[u32], bias: u32) -> [u8; N] {
+    let mut out = [0u8; N];
+    let mut v = 0;
+    let mut c = 0;
+    while v < N {
+        while c + 1 < base.len() && base[c + 1] <= v as u32 + bias {
+            c += 1;
+        }
+        out[v] = c as u8;
+        v += 1;
+    }
+    out
+}
+
+/// Literal-length codes of the values below 64; above, the code is
+/// `19 + floor(log2(value))`.
+const LL_CODE: [u8; 64] = small_codes::<64>(&LL_BASE, 0);
+/// Match-length codes of `value - 3` below 128; above, the code is
+/// `36 + floor(log2(value - 3))`.
+const ML_CODE: [u8; 128] = small_codes::<128>(&ML_BASE, 3);
+
 /// Convert a literal-length value to its FSE code, extra-bit count, and
 /// extra-bit payload (the low bits to send after the FSE state).
+#[inline]
 pub fn ll_code(value: u32) -> (u8, u32, u32) {
-    // Tables from RFC 8478 §3.1.1.3.2.1.1 / Appendix A.
-    // Codes 0..=15 cover values 0..=15 directly (extra=0).
-    if value < 16 {
-        return (value as u8, 0, 0);
-    }
-    // Codes 16..=23 cover values via 1..=3-bit extras at specific bases.
-    let bases: [u32; 36] = [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 18, 20, 22, 24, 28, 32, 40, 48,
-        64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768, 65536,
-    ];
-    let extras: [u32; 36] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 6, 7, 8, 9, 10,
-        11, 12, 13, 14, 15, 16,
-    ];
-    // Linear scan from 16 — codes beyond 15 are at most 20 entries.
-    for c in (16..36).rev() {
-        if value >= bases[c] {
-            let extra_val = value - bases[c];
-            // sanity: must fit in `extras[c]` bits.
-            debug_assert!(extras[c] == 0 || extra_val < (1u32 << extras[c]));
-            return (c as u8, extras[c], extra_val);
-        }
-    }
-    // unreachable for value < 65536+...
-    (35, extras[35], value - bases[35])
+    let code = if value < 64 {
+        LL_CODE[value as usize]
+    } else {
+        (19 + (31 - value.leading_zeros())).min(35) as u8
+    };
+    let c = code as usize;
+    (code, u32::from(LL_EXTRA[c]), value - LL_BASE[c])
 }
 
 /// Convert a match-length value to its FSE code, extra-bit count, and
 /// extra-bit payload. ML in zstd starts at 3 (encoded as code 0).
+#[inline]
 pub fn ml_code(value: u32) -> (u8, u32, u32) {
-    // ml_value = ml_base[code] + extra_bits
-    if value < 3 {
-        // Should never happen — minimum match is 3.
-        return (0, 0, 0);
-    }
-    if value < 35 {
-        // Codes 0..=31 cover values 3..=34 directly (extra=0).
-        let code = (value - 3) as u8;
-        return (code, 0, 0);
-    }
-    let bases: [u32; 53] = [
-        3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26,
-        27, 28, 29, 30, 31, 32, 33, 34, 35, 37, 39, 41, 43, 47, 51, 59, 67, 83, 99, 131, 259, 515,
-        1027, 2051, 4099, 8195, 16387, 32771, 65539,
-    ];
-    let extras: [u32; 53] = [
-        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 0, 1, 1, 1, 1, 2, 2, 3, 3, 4, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
-    ];
-    for c in (32..53).rev() {
-        if value >= bases[c] {
-            let extra_val = value - bases[c];
-            debug_assert!(extras[c] == 0 || extra_val < (1u32 << extras[c]));
-            return (c as u8, extras[c], extra_val);
-        }
-    }
-    (52, extras[52], value - bases[52])
+    // Should never happen — minimum match is 3.
+    let v = value.max(3) - 3;
+    let code = if v < 128 {
+        ML_CODE[v as usize]
+    } else {
+        (36 + (31 - v.leading_zeros())).min(52) as u8
+    };
+    let c = code as usize;
+    (code, u32::from(ML_EXTRA[c]), value.max(3) - ML_BASE[c])
 }
 
 /// Convert an offset_value (the encoded one used in the bitstream, including
@@ -162,6 +172,20 @@ mod tests {
         for v in [3u32, 4, 10, 34, 35, 36, 100, 500, 65538] {
             let (code, _eb, ev) = ml_code(v);
             assert_eq!(ml_decode(code, ev), v, "v={}", v);
+        }
+    }
+
+    #[test]
+    fn ll_ml_round_trip_exhaustive() {
+        for v in 0..=131_071u32 {
+            let (code, eb, ev) = ll_code(v);
+            assert_eq!(ll_decode(code, ev), v, "v={}", v);
+            assert!(ev < 1 << eb || (eb == 0 && ev == 0), "v={}", v);
+        }
+        for v in 3..=131_074u32 {
+            let (code, eb, ev) = ml_code(v);
+            assert_eq!(ml_decode(code, ev), v, "v={}", v);
+            assert!(ev < 1 << eb || (eb == 0 && ev == 0), "v={}", v);
         }
     }
 

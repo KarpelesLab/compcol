@@ -168,6 +168,7 @@ impl FseEncoder {
     }
 
     /// One FSE encoding step. Returns the new state.
+    #[inline(always)]
     pub fn encode_symbol(&self, state: u16, symbol: usize, writer: &mut RevBitWriter) -> u16 {
         let tt = self.symbol_tt[symbol];
         // Reference algorithm operates on states in [table_size, 2*table_size).

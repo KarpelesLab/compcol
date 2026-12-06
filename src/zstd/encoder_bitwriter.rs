@@ -26,32 +26,46 @@ pub struct RevBitWriter {
 
 impl RevBitWriter {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    /// A writer whose buffer starts with room for `n` bytes.
+    pub fn with_capacity(n: usize) -> Self {
         Self {
-            buf: Vec::new(),
+            buf: Vec::with_capacity(n),
             acc: 0,
             n_bits: 0,
         }
     }
 
-    /// Write the low `n` bits of `value`. `n` must be ≤ 56 so we never
-    /// overflow the accumulator before a flush.
+    /// Write the low `n` bits of `value`. `n` must be ≤ 56.
+    #[inline(always)]
     pub fn write_bits(&mut self, value: u64, n: u32) {
         debug_assert!(n <= 56, "write_bits n={} > 56", n);
-        if n == 0 {
-            return;
+        if self.n_bits + n > 56 {
+            self.flush();
         }
-        let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+        let mask = (1u64 << n) - 1;
         self.acc |= (value & mask) << self.n_bits;
         self.n_bits += n;
-        while self.n_bits >= 8 {
-            self.buf.push((self.acc & 0xFF) as u8);
-            self.acc >>= 8;
-            self.n_bits -= 8;
-        }
+    }
+
+    /// Move the whole bytes of the accumulator to the buffer (at most 7
+    /// bits stay pending).
+    #[inline(always)]
+    fn flush(&mut self) {
+        let nb = (self.n_bits >> 3) as usize;
+        let len = self.buf.len();
+        // One fixed-size copy, then keep only the whole bytes.
+        self.buf.extend_from_slice(&self.acc.to_le_bytes());
+        self.buf.truncate(len + nb);
+        self.acc = self.acc.checked_shr(8 * nb as u32).unwrap_or(0);
+        self.n_bits &= 7;
     }
 
     /// Finalise: append the 1-bit start marker and return the produced bytes.
     pub fn finish(mut self) -> Vec<u8> {
+        self.flush();
         // Marker is the lone "1" bit at the highest position used.
         self.acc |= 1u64 << self.n_bits;
         self.n_bits += 1;

@@ -358,7 +358,7 @@ impl MatchFinder {
 /// against `buffer[b..]`. Loads u64 chunks and uses XOR + trailing_zeros
 /// to locate the first differing byte, falling back to a byte loop for
 /// the tail. Mirrors the deflate lz77 implementation.
-fn match_extend(buffer: &[u8], a: usize, b: usize, max_len: usize) -> usize {
+pub(crate) fn match_extend(buffer: &[u8], a: usize, b: usize, max_len: usize) -> usize {
     let mut len = 0usize;
     while len + 8 <= max_len {
         let av: [u8; 8] = buffer[a + len..a + len + 8].try_into().unwrap();
