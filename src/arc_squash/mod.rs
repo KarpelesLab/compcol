@@ -88,9 +88,26 @@ const HASH_MASK: u32 = (HASH_SIZE as u32) - 1;
 
 #[inline]
 fn hash(prefix: u32, byte: u8) -> u32 {
-    let key = (prefix << 8) | byte as u32;
-    key.wrapping_mul(2_654_435_761) & HASH_MASK
+    // The prefix XOR a scrambled byte: consecutive prefixes extended by the
+    // same byte (the run a string of repeats walks) land in consecutive
+    // slots, which keeps the probes in cache; different bytes spread out.
+    (prefix ^ (byte as u32).wrapping_mul(0x9E37_79B1) >> 18) & HASH_MASK
 }
+
+/// Probe stride after a collision: odd, from the whole key (double
+/// hashing), so the slots next to a crowded one are not where its overflow
+/// goes.
+#[inline]
+fn stride(key: u32) -> usize {
+    (key.wrapping_mul(0x85EB_CA6B) >> 18 | 1) as usize
+}
+
+/// No known copy of a string in the output (see `Decoder::pos`).
+const NO_POS: u64 = u64::MAX;
+/// Strings shorter than this are walked down their prefix chain rather
+/// than copied from an earlier occurrence (`Decoder::pos` is not kept for
+/// them): a short walk beats the table lookup and the copy call.
+const POS_MIN_LEN: usize = 8;
 
 // ─── byte queue for pending output ───────────────────────────────────────
 
@@ -137,8 +154,9 @@ impl ByteQueue {
 /// Streaming ARC Squashed encoder. Emits a fixed 13-bit LZW stream.
 #[derive(Debug)]
 pub struct Encoder {
-    ht_key: Vec<u32>,
-    ht_code: Vec<u32>,
+    /// Hash table: each slot holds `key << 32 | code` (one load per
+    /// probe). `0` means empty (codes start at 257).
+    ht: Vec<u64>,
     next_code: u32,
     bit_acc: u64,
     bit_count: u8,
@@ -152,8 +170,7 @@ impl Encoder {
     /// Construct a fresh encoder.
     pub fn new() -> Self {
         Self {
-            ht_key: vec![0u32; HASH_SIZE],
-            ht_code: vec![0u32; HASH_SIZE],
+            ht: vec![0u64; HASH_SIZE],
             next_code: FIRST,
             bit_acc: 0,
             bit_count: 0,
@@ -164,12 +181,7 @@ impl Encoder {
     }
 
     fn reset_dict(&mut self) {
-        for slot in self.ht_key.iter_mut() {
-            *slot = 0;
-        }
-        for slot in self.ht_code.iter_mut() {
-            *slot = 0;
-        }
+        self.ht.fill(0);
         self.next_code = FIRST;
     }
 
@@ -183,24 +195,24 @@ impl Encoder {
         }
     }
 
+    #[inline(always)]
     fn lookup(&self, prefix: u32, byte: u8) -> Result<u32, usize> {
         let key = (prefix << 8) | byte as u32;
         let mut idx = hash(prefix, byte) as usize;
         loop {
-            let slot_code = self.ht_code[idx];
-            if slot_code == 0 {
+            let e = self.ht[idx];
+            if e == 0 {
                 return Err(idx);
             }
-            if self.ht_key[idx] == key {
-                return Ok(slot_code);
+            if e >> 32 == key as u64 {
+                return Ok(e as u32);
             }
-            idx = (idx + 1) & (HASH_SIZE - 1);
+            idx = (idx + stride(key)) & (HASH_SIZE - 1);
         }
     }
 
     fn insert(&mut self, slot: usize, prefix: u32, byte: u8, code: u32) {
-        self.ht_key[slot] = (prefix << 8) | byte as u32;
-        self.ht_code[slot] = code;
+        self.ht[slot] = (((prefix << 8) | byte as u32) as u64) << 32 | code as u64;
     }
 
     /// After inserting a new entry, emit a `CLEAR` and reset the dictionary if
@@ -261,7 +273,10 @@ impl RawEncoder for Encoder {
                 }
             }
 
-            if !self.pending.is_empty() && written < output.len() {
+            // Spill pending bytes into the caller's output now and then
+            // (and at the end of the call): every byte would cost more
+            // than the coding.
+            if self.pending.len() >= 1024 && written < output.len() {
                 written += self.pending.drain_into(&mut output[written..]);
             }
         }
@@ -315,12 +330,7 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_reset(&mut self) {
-        for slot in self.ht_key.iter_mut() {
-            *slot = 0;
-        }
-        for slot in self.ht_code.iter_mut() {
-            *slot = 0;
-        }
+        self.ht.fill(0);
         self.next_code = FIRST;
         self.bit_acc = 0;
         self.bit_count = 0;
@@ -338,6 +348,21 @@ pub struct Decoder {
     /// Dictionary: `prefix[c]` = parent code, `suffix[c]` = last byte.
     prefix: Vec<u16>,
     suffix: Vec<u8>,
+    /// `len[c]`: length of the string of code `c` (1 for literals); each
+    /// code adds one byte to an earlier one, so it fits.
+    len: Vec<u16>,
+    /// `pos[c]`: absolute output position of a copy of the string of `c`
+    /// (its latest emission), or [`NO_POS`]; kept only for strings of at
+    /// least [`POS_MIN_LEN`] bytes. Only copies within the current call's
+    /// output are used: such strings are then copied rather than walked
+    /// down their prefix chains.
+    pos: Vec<u64>,
+    /// Position of the previous code's string, if it went straight to the
+    /// output (else [`NO_POS`]).
+    last_pos: u64,
+    /// Bytes handed to the caller before the current call, i.e. the
+    /// absolute position of the current call's `output[0]`.
+    delivered: u64,
     next_code: u32,
     bit_acc: u64,
     bit_count: u8,
@@ -359,6 +384,14 @@ impl Decoder {
         Self {
             prefix: vec![0u16; max_size],
             suffix: vec![0u8; max_size],
+            len: {
+                let mut l = vec![0u16; max_size];
+                l[..256].fill(1);
+                l
+            },
+            pos: vec![NO_POS; max_size],
+            last_pos: NO_POS,
+            delivered: 0,
             next_code: FIRST,
             bit_acc: 0,
             bit_count: 0,
@@ -432,6 +465,96 @@ impl Decoder {
         Ok(())
     }
 
+    /// Write the string of `code` into `dst`, which is exactly as long as
+    /// that string, walking the prefix chain from the end. Returns the first
+    /// character. (The lengths are kept in step with the chains, so the
+    /// walk fills `dst` exactly; were they not, it would stop at either end
+    /// rather than run past it.)
+    fn write_string(&self, mut code: u32, dst: &mut [u8]) -> u8 {
+        let mut i = dst.len();
+        while code >= 256 && i > 1 {
+            i -= 1;
+            dst[i] = self.suffix[code as usize];
+            code = self.prefix[code as usize] as u32;
+        }
+        let first = code as u8;
+        if let Some(d) = dst.first_mut() {
+            *d = first;
+        }
+        first
+    }
+
+    /// Emit the string of `code` (with `kwkwk`, that of `prev_code` plus its
+    /// own first character) straight into `out[*written..]` if it fits and
+    /// nothing is queued before it, else through `emit_buf`. Sets
+    /// `finchar`. Returns the string's absolute output position when it
+    /// went straight to the output, else [`NO_POS`].
+    fn emit_code_string(
+        &mut self,
+        code: u32,
+        kwkwk: bool,
+        out: &mut [u8],
+        written: &mut usize,
+    ) -> Result<u64, Error> {
+        let base = if kwkwk { self.prev_code } else { code };
+        let n = self.len[base as usize] as usize;
+        let total = n + kwkwk as usize;
+        if self.emit_head == self.emit_buf.len() && out.len() - *written >= total && n > 0 {
+            let w = *written;
+            // A copy of the string earlier in this call's output?
+            let src = if n >= POS_MIN_LEN {
+                self.pos[base as usize]
+            } else {
+                NO_POS
+            };
+            let first = match src.checked_sub(self.delivered) {
+                Some(s) if s as usize <= w && w - (s as usize) >= n => {
+                    let s = s as usize;
+                    out.copy_within(s..s + n, w);
+                    out[w]
+                }
+                _ => self.write_string(base, &mut out[w..w + n]),
+            };
+            if kwkwk {
+                out[w + n] = first;
+            }
+            self.finchar = first;
+            *written += total;
+            Ok(self.delivered + w as u64)
+        } else {
+            self.decode_string(base)?;
+            if kwkwk {
+                self.emit_buf.push(self.finchar);
+            }
+            Ok(NO_POS)
+        }
+    }
+
+    /// Record a new dictionary entry `(prev_code, finchar)` at `next_code`,
+    /// after the string of the current code went out at `here`.
+    fn add_entry(&mut self, code: u32, here: u64, limit: u32) {
+        if self.next_code < limit {
+            let nc = self.next_code as usize;
+            self.prefix[nc] = self.prev_code as u16;
+            self.suffix[nc] = self.finchar;
+            self.len[nc] = self.len[self.prev_code as usize].saturating_add(1);
+            // Its string is the previous one plus the first byte of this
+            // one: there in the output if both went there.
+            if self.len[nc] as usize >= POS_MIN_LEN {
+                self.pos[nc] = if here == NO_POS {
+                    NO_POS
+                } else {
+                    self.last_pos
+                };
+            }
+            self.next_code += 1;
+        }
+        if here != NO_POS && self.len[code as usize] as usize >= POS_MIN_LEN {
+            self.pos[code as usize] = here;
+        }
+        self.last_pos = here;
+    }
+
     fn drain_emit(&mut self, out: &mut [u8]) -> usize {
         let available = self.emit_buf.len() - self.emit_head;
         let n = available.min(out.len());
@@ -453,6 +576,36 @@ impl Default for Decoder {
 
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
+        let r = self.decode_inner(input, output);
+        if let Ok(p) = &r {
+            self.delivered += p.written as u64;
+        }
+        // Positions recorded in this call's output are out of reach from
+        // the next (`delivered` moves past them), and the previous string's
+        // must not be taken as the start of a new entry either.
+        self.last_pos = NO_POS;
+        r
+    }
+
+    fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
+        let r = self.finish_inner(output);
+        if let Ok(p) = &r {
+            self.delivered += p.written as u64;
+        }
+        self.last_pos = NO_POS;
+        r
+    }
+
+    fn raw_reset(&mut self) {
+        self.reset_inner();
+        // `delivered` keeps counting across the reset, so no position
+        // recorded before it can pass for one in the new stream's output.
+        self.last_pos = NO_POS;
+    }
+}
+
+impl Decoder {
+    fn decode_inner(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let mut in_cursor = 0usize;
         let mut written = 0usize;
 
@@ -490,8 +643,7 @@ impl RawDecoder for Decoder {
                 if code >= 256 {
                     return Err(Error::Corrupt);
                 }
-                self.finchar = code as u8;
-                self.emit_buf.push(code as u8);
+                self.last_pos = self.emit_code_string(code, false, output, &mut written)?;
                 self.prev_code = code;
                 continue;
             }
@@ -500,27 +652,16 @@ impl RawDecoder for Decoder {
             if code > self.next_code {
                 return Err(Error::Corrupt);
             }
-            if code == self.next_code {
-                // KwKwK: prev_code's string + its first char.
-                let prev = self.prev_code;
-                self.decode_string(prev)?;
-                self.emit_buf.push(self.finchar);
-            } else {
-                self.decode_string(code)?;
-            }
+            // KwKwK (code == next_code): prev_code's string + its first char.
+            let here = self.emit_code_string(code, code == self.next_code, output, &mut written)?;
 
             // Add dictionary entry (prev_code, finchar) -> next_code.
-            if self.next_code < MAX_CODE {
-                let nc = self.next_code as usize;
-                self.prefix[nc] = self.prev_code as u16;
-                self.suffix[nc] = self.finchar;
-                self.next_code += 1;
-            }
+            self.add_entry(code, here, MAX_CODE);
             self.prev_code = code;
         }
     }
 
-    fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
+    fn finish_inner(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
         if self.completed {
             return Ok(RawProgress {
                 consumed: 0,
@@ -549,7 +690,7 @@ impl RawDecoder for Decoder {
         })
     }
 
-    fn raw_reset(&mut self) {
+    fn reset_inner(&mut self) {
         self.next_code = FIRST;
         self.bit_acc = 0;
         self.bit_count = 0;
