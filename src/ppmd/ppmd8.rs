@@ -365,6 +365,16 @@ impl Ppmd8 {
 
     // ─── arena accessors (little-endian, bounds-checked) ────────────────
 
+    /// The `n` consecutive 6-byte states starting at `s`, when they all lie
+    /// inside the arena (always, in a consistent model). Lets the hot scans
+    /// make one bounds check instead of one per field; callers fall back to
+    /// the checked per-state accessors when this is `None`.
+    #[inline]
+    fn states(&self, s: u32, n: usize) -> Option<&[u8]> {
+        let start = s as usize;
+        self.base.get(start..start.checked_add(6 * n)?)
+    }
+
     #[inline]
     fn gu8(&mut self, off: u32) -> u32 {
         match self.base.get(off as usize) {
@@ -544,6 +554,15 @@ impl Ppmd8 {
     fn find_state(&mut self, c: u32, sym: u32) -> u32 {
         let n = self.num_stats(c) + 1;
         let mut s = self.stats(c);
+        // One bounds check for the whole state array (always in the arena
+        // in a consistent model) instead of one per state.
+        if let Some(r) = self.states(s, n as usize) {
+            if let Some(k) = r.chunks_exact(6).position(|st| st[0] as u32 == sym) {
+                return s.wrapping_add(6 * k as u32);
+            }
+            self.err = true;
+            return self.stats(c);
+        }
         for _ in 0..n {
             if self.sym(s) == sym {
                 return s;
@@ -1675,7 +1694,8 @@ impl Ppmd8 {
     }
 
     fn decode_symbol_inner(&mut self, rc: &mut RangeDec<'_>) -> Result<Sym, Error> {
-        let mut mask = [0xFFu8; 256];
+        // Filled only on the escape paths: the common hits never read it.
+        let mut mask: [u8; 256];
         let mc = self.min_context;
         let ns = self.num_stats(mc);
         if ns != 0 {
@@ -1712,11 +1732,18 @@ impl Ppmd8 {
             hi_cnt = hi_cnt.wrapping_sub(count);
             rc.decode(hi_cnt, summ_freq.wrapping_sub(hi_cnt));
 
+            mask = [0xFF; 256];
             let mut s2 = self.stats(mc);
-            for _ in 0..=ns {
-                let sym = self.sym(s2);
-                mask[sym as usize] = 0;
-                s2 = s2.wrapping_add(6);
+            if let Some(r) = self.states(s2, ns as usize + 1) {
+                for st in r.chunks_exact(6) {
+                    mask[st[0] as usize] = 0;
+                }
+            } else {
+                for _ in 0..=ns {
+                    let sym = self.sym(s2);
+                    mask[sym as usize] = 0;
+                    s2 = s2.wrapping_add(6);
+                }
             }
         } else {
             let s = Self::one_state(mc);
@@ -1763,6 +1790,7 @@ impl Ppmd8 {
             rc.st.range = (rc.st.range & !(BIN_SCALE - 1)).wrapping_sub(size0);
 
             let sym = self.sym(s);
+            mask = [0xFF; 256];
             mask[sym as usize] = 0;
             self.prev_success = 0;
         }
@@ -1792,11 +1820,17 @@ impl Ppmd8 {
             let stats = self.stats(mc);
             self.min_context = mc;
             let mut hi_cnt = 0u32;
-            let mut s = stats;
-            for _ in 0..=ns {
-                let sym = self.sym(s);
-                hi_cnt += self.freq(s) & mask[sym as usize] as u32;
-                s = s.wrapping_add(6);
+            if let Some(r) = self.states(stats, ns as usize + 1) {
+                for st in r.chunks_exact(6) {
+                    hi_cnt += st[1] as u32 & mask[st[0] as usize] as u32;
+                }
+            } else {
+                let mut s = stats;
+                for _ in 0..=ns {
+                    let sym = self.sym(s);
+                    hi_cnt += self.freq(s) & mask[sym as usize] as u32;
+                    s = s.wrapping_add(6);
+                }
             }
 
             let (see, esc) = self.make_esc_freq(num_masked);
@@ -1808,13 +1842,24 @@ impl Ppmd8 {
                 let mut s = stats;
                 let hi = count;
                 let mut found = false;
-                for _ in 0..=ns {
-                    let sym = self.sym(s);
-                    count = count.wrapping_sub(self.freq(s) & mask[sym as usize] as u32);
-                    s = s.wrapping_add(6);
-                    if (count as i32) < 0 {
-                        found = true;
-                        break;
+                if let Some(r) = self.states(stats, ns as usize + 1) {
+                    for st in r.chunks_exact(6) {
+                        count = count.wrapping_sub(st[1] as u32 & mask[st[0] as usize] as u32);
+                        s = s.wrapping_add(6);
+                        if (count as i32) < 0 {
+                            found = true;
+                            break;
+                        }
+                    }
+                } else {
+                    for _ in 0..=ns {
+                        let sym = self.sym(s);
+                        count = count.wrapping_sub(self.freq(s) & mask[sym as usize] as u32);
+                        s = s.wrapping_add(6);
+                        if (count as i32) < 0 {
+                            found = true;
+                            break;
+                        }
                     }
                 }
                 if !found {
@@ -1837,11 +1882,17 @@ impl Ppmd8 {
             let cell = self.see_mut(see);
             cell.summ = cell.summ.wrapping_add(freq_sum as u16);
 
-            let mut s = stats;
-            for _ in 0..=ns {
-                let sym = self.sym(s);
-                mask[sym as usize] = 0;
-                s = s.wrapping_add(6);
+            if let Some(r) = self.states(stats, ns as usize + 1) {
+                for st in r.chunks_exact(6) {
+                    mask[st[0] as usize] = 0;
+                }
+            } else {
+                let mut s = stats;
+                for _ in 0..=ns {
+                    let sym = self.sym(s);
+                    mask[sym as usize] = 0;
+                    s = s.wrapping_add(6);
+                }
             }
         }
     }

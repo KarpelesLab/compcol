@@ -116,6 +116,9 @@ pub(crate) struct Ppmd7 {
     see: [[See; 16]; 25],
     dummy_see: See,
     bin_summ: [[u16; 64]; 128],
+    /// Escape-path scratch: the unmasked states of the context being
+    /// searched. Kept here so a decode does not zero 1 KiB per escape.
+    ps: [u32; 256],
 }
 
 impl Ppmd7 {
@@ -168,6 +171,7 @@ impl Ppmd7 {
             see: [[See::default(); 16]; 25],
             dummy_see: See::default(),
             bin_summ: [[0u16; 64]; 128],
+            ps: [0; 256],
         };
         p.construct_tables();
         Ok(p)
@@ -377,6 +381,29 @@ impl Ppmd7 {
         } else {
             self.err = true;
         }
+    }
+
+    /// The first state at or after `s` whose symbol is `sym`: the
+    /// reference's unbounded `while (s->Symbol != sym) s++` walk. In a
+    /// consistent model it ends within the context's `n` states, which are
+    /// scanned as one bounds-checked slice; only a corrupt tree goes on to
+    /// the per-state checked walk beyond them.
+    #[inline]
+    fn find_sym(&mut self, mut s: u32, n: u32, sym: u8) -> u32 {
+        let start = s as usize;
+        let region = start
+            .checked_add(6 * n as usize)
+            .and_then(|end| self.base.get(start..end));
+        if let Some(region) = region {
+            if let Some(k) = region.chunks_exact(6).position(|st| st[0] == sym) {
+                return s + 6 * k as u32;
+            }
+            s += 6 * n;
+        }
+        while self.st_symbol(s) != sym {
+            s += 6;
+        }
+        s
     }
 
     #[inline]
@@ -682,11 +709,8 @@ impl Ppmd7 {
         while self.ctx_suffix(c) != 0 {
             c = self.ctx_suffix(c);
             let s = if self.ctx_num_stats(c) != 1 {
-                let mut ss = self.ctx_stats(c);
-                while self.st_symbol(ss) != found_sym {
-                    ss += 6;
-                }
-                ss
+                let (ss, n) = (self.ctx_stats(c), self.ctx_num_stats(c));
+                self.find_sym(ss, n, found_sym)
             } else {
                 Self::one_state(c)
             };
@@ -712,10 +736,8 @@ impl Ppmd7 {
         let up_freq: u8 = if self.ctx_num_stats(c) == 1 {
             self.st_freq(Self::one_state(c))
         } else {
-            let mut s = self.ctx_stats(c);
-            while self.st_symbol(s) != up_symbol {
-                s += 6;
-            }
+            let (s, n) = (self.ctx_stats(c), self.ctx_num_stats(c));
+            let s = self.find_sym(s, n, up_symbol);
             let cf = self.st_freq(s) as u32 - 1;
             let s0 = self.ctx_summ_freq(c) - self.ctx_num_stats(c) - cf;
             (1 + if 2 * cf <= s0 {
@@ -767,12 +789,8 @@ impl Ppmd7 {
             } else {
                 let mut s = self.ctx_stats(c);
                 if self.st_symbol(s) != found_sym {
-                    loop {
-                        s += 6;
-                        if self.st_symbol(s) == found_sym {
-                            break;
-                        }
-                    }
+                    let n = self.ctx_num_stats(c).saturating_sub(1);
+                    s = self.find_sym(s + 6, n, found_sym);
                     if self.st_freq(s) >= self.st_freq(s - 6) {
                         self.st_swap(s, s - 6);
                         s -= 6;
@@ -1193,7 +1211,6 @@ impl Ppmd7 {
         }
 
         // Escape loop.
-        let mut ps: [u32; 256] = [0; 256];
         loop {
             if self.err || rc.err() {
                 return Err(Error::Corrupt);
@@ -1223,12 +1240,40 @@ impl Ppmd7 {
             }
             let num = cur_stats - num_masked;
             let mut i = 0usize;
-            loop {
+            // Fast path: in a consistent model the `num` unmasked states
+            // all lie inside the context's `cur_stats`-state array, so scan
+            // that slice with one bounds check. Only a corrupt tree can
+            // leave some unfound; the checked walk below then carries on
+            // from the same state, exactly as before.
+            let start = s as usize;
+            let region = start
+                .checked_add(6 * cur_stats as usize)
+                .and_then(|end| self.base.get(start..end));
+            if let Some(region) = region {
+                let want = num as usize;
+                let mut off = start;
+                // Branch-free on the mask (which is data-dependent and
+                // mispredicts constantly): always store the candidate, and
+                // only advance past it when it is unmasked. `i < want <=
+                // 255` whenever `ps[i]` is written.
+                for st in region.chunks_exact(6) {
+                    let m = (char_mask[st[0] as usize] != 0) as usize;
+                    self.ps[i] = off as u32;
+                    hi_cnt += st[1] as u32 & (m as u32).wrapping_neg();
+                    i += m;
+                    off += 6;
+                    if i == want {
+                        break;
+                    }
+                }
+                s = off as u32;
+            }
+            while i as u32 != num {
                 let sym = self.st_symbol(s) as usize;
                 let masked = char_mask[sym];
                 if masked != 0 {
                     hi_cnt += self.st_freq(s) as u32;
-                    ps[i] = s;
+                    self.ps[i] = s;
                     i += 1;
                 }
                 s += 6;
@@ -1248,13 +1293,13 @@ impl Ppmd7 {
                 let mut acc = 0u32;
                 let mut idx = 0usize;
                 loop {
-                    acc += self.st_freq(ps[idx]) as u32;
+                    acc += self.st_freq(self.ps[idx]) as u32;
                     if acc > count {
                         break;
                     }
                     idx += 1;
                 }
-                let sstate = ps[idx];
+                let sstate = self.ps[idx];
                 let f = self.st_freq(sstate) as u32;
                 rc.decode(acc - f, f);
                 self.see_update(see_ref);
@@ -1271,7 +1316,7 @@ impl Ppmd7 {
             let mut j = i;
             while j != 0 {
                 j -= 1;
-                char_mask[self.st_symbol(ps[j]) as usize] = 0;
+                char_mask[self.st_symbol(self.ps[j]) as usize] = 0;
             }
             num_masked = self.ctx_num_stats(self.min_context);
             let _ = num_masked;
