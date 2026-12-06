@@ -51,6 +51,7 @@ pub(crate) mod bitreader;
 pub mod decoder;
 #[cfg(feature = "lzx")]
 pub mod encoder;
+pub(crate) mod fast;
 pub(crate) mod huffman;
 pub(crate) mod tables;
 

@@ -24,11 +24,12 @@ use crate::error::Error;
 use crate::traits::{RawDecoder, RawProgress};
 
 use crate::lzx::bitreader::BitReader;
+use crate::lzx::fast;
 use crate::lzx::huffman::LzxHuffman;
 use crate::lzx::tables::{
     ALIGNED_NUM_ELEMENTS, BLOCKTYPE_ALIGNED, BLOCKTYPE_UNCOMPRESSED, BLOCKTYPE_VERBATIM,
-    EXTRA_BITS, MAIN_TREE_MAX, MIN_MATCH, NUM_CHARS, NUM_PRIMARY_LENGTHS, NUM_SECONDARY_LENGTHS,
-    POSITION_BASE, PRETREE_NUM_ELEMENTS, main_tree_size,
+    EXTRA_BITS, MAIN_TREE_MAX, MAX_MATCH, MIN_MATCH, NUM_CHARS, NUM_PRIMARY_LENGTHS,
+    NUM_SECONDARY_LENGTHS, POSITION_BASE, PRETREE_NUM_ELEMENTS, main_tree_size,
 };
 
 use super::{WINDOW_BITS, WINDOW_SIZE};
@@ -85,7 +86,7 @@ struct RunCtx {
     /// we have to emit every byte of that match before we can advance the
     /// state machine — so a small staging Vec lets the decoder make
     /// progress even when the caller's `output` slice fills up mid-match.
-    stage: Vec<u8>,
+    stage: fast::OutBuf,
     /// Cursor into `stage` for bytes already forwarded to the caller.
     stage_emitted: usize,
     /// `finish` has appended one zero word past the end of the input. A
@@ -265,7 +266,7 @@ impl RawDecoder for Decoder {
                         main_tree: None,
                         length_tree: None,
                         aligned_tree: None,
-                        stage: Vec::with_capacity(STAGE_BYTES),
+                        stage: fast::OutBuf::new(STAGE_BYTES),
                         stage_emitted: 0,
                         eof_padded: false,
                     };
@@ -800,6 +801,12 @@ fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<boo
                 }
             }
             HuffPhase::NextMain => {
+                fast_run(ctx, input, consumed, &mut remaining, is_aligned);
+                // Top up as the loop head does: the run may have left fewer
+                // bits buffered than the code needs.
+                if ctx.bit_reader.bits_available() < 32 {
+                    refill(ctx, input, consumed);
+                }
                 let mt = ctx.main_tree.as_ref().ok_or(Error::InvalidHuffmanTree)?;
                 match mt.decode(&mut ctx.bit_reader) {
                     Ok(Some(sym)) => {
@@ -964,6 +971,73 @@ fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<boo
             }
         }
     }
+}
+
+/// Decode whole tokens in bulk (see [`crate::lzx::fast`]) while none of
+/// them can reach the block end, the stage end or the declared total.
+#[inline(never)]
+fn fast_run(
+    ctx: &mut RunCtx,
+    input: &[u8],
+    consumed: &mut usize,
+    remaining: &mut u32,
+    is_aligned: bool,
+) {
+    let RunCtx {
+        bit_reader,
+        window,
+        window_pos,
+        stage,
+        main_tree,
+        length_tree,
+        aligned_tree,
+        output_so_far,
+        output_total,
+        r0,
+        r1,
+        r2,
+        ..
+    } = ctx;
+    let Some(main) = main_tree.as_deref() else {
+        return;
+    };
+    let aligned = match (is_aligned, aligned_tree.as_deref()) {
+        (false, _) => None,
+        (true, Some(t)) => Some(t),
+        (true, None) => return,
+    };
+    let room = (*remaining as usize)
+        .min(STAGE_BYTES.saturating_sub(stage.len()))
+        .min(
+            output_total
+                .saturating_sub(*output_so_far + stage.len() as u64)
+                .min(STAGE_BYTES as u64) as usize,
+        );
+    if room <= MAX_MATCH as usize {
+        return;
+    }
+    let trees = fast::Trees {
+        main,
+        length: length_tree.as_deref(),
+        aligned,
+    };
+    let mut r = [*r0, *r1, *r2];
+    // The window starts out zeroed and a match may reach back into those
+    // zeros: no limit past the window size.
+    let n = fast::decode_run(
+        bit_reader,
+        input,
+        consumed,
+        window,
+        window_pos,
+        stage,
+        room,
+        u64::MAX,
+        &trees,
+        &mut r,
+    );
+    *remaining -= n as u32;
+    [*r0, *r1, *r2] = r;
 }
 
 /// Decode a run of literals with the bit buffer and window in locals,

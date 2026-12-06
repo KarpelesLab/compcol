@@ -97,6 +97,31 @@ impl BitReader {
         taken
     }
 
+    /// The accumulator and its bit count, for a caller that runs its own
+    /// word-at-a-time refill on the raw input: only when no half word is
+    /// pending and the end-of-input pad is not in place, so that appending
+    /// whole words below the buffered bits is exactly what
+    /// [`feed_from`](Self::feed_from) would do.
+    #[inline]
+    pub const fn raw_state(&self) -> Option<(u64, u32)> {
+        if self.half.pending_low.is_none() && self.eof_bits == 0 && !self.eof_half {
+            Some((self.acc, self.nbits))
+        } else {
+            None
+        }
+    }
+
+    /// Put back a state taken with [`raw_state`](Self::raw_state) and
+    /// advanced by whole-word refills and consumed bits. `nbits <= 64`, and
+    /// the accumulator bits below the top `nbits` are zero.
+    #[inline]
+    pub fn set_raw_state(&mut self, acc: u64, nbits: u32) {
+        debug_assert!(nbits <= 64);
+        debug_assert!(nbits == 64 || acc << nbits == 0);
+        self.acc = acc;
+        self.nbits = nbits;
+    }
+
     /// True when nothing at all is buffered: no bits and no half word.
     #[inline]
     pub const fn is_empty(&self) -> bool {

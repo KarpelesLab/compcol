@@ -28,11 +28,12 @@ use crate::error::Error;
 use crate::traits::{RawDecoder, RawProgress};
 
 use super::bitreader::BitReader;
+use super::fast;
 use super::huffman::LzxHuffman;
 use super::tables::{
     ALIGNED_NUM_ELEMENTS, BLOCKTYPE_ALIGNED, BLOCKTYPE_UNCOMPRESSED, BLOCKTYPE_VERBATIM,
-    EXTRA_BITS, FRAME_SIZE, MAIN_TREE_MAX, MAX_WINDOW_BITS, MIN_MATCH, MIN_WINDOW_BITS, NUM_CHARS,
-    NUM_PRIMARY_LENGTHS, NUM_SECONDARY_LENGTHS, POSITION_BASE, PRETREE_NUM_ELEMENTS,
+    EXTRA_BITS, FRAME_SIZE, MAIN_TREE_MAX, MAX_MATCH, MAX_WINDOW_BITS, MIN_MATCH, MIN_WINDOW_BITS,
+    NUM_CHARS, NUM_PRIMARY_LENGTHS, NUM_SECONDARY_LENGTHS, POSITION_BASE, PRETREE_NUM_ELEMENTS,
     main_tree_size,
 };
 
@@ -96,7 +97,7 @@ struct RunCtx {
     /// Bytes still owed from the current frame before the E8 filter is
     /// applied. We buffer per-frame because the E8 transform is defined to
     /// happen across whole 32 KiB frames.
-    frame_buf: Vec<u8>,
+    frame_buf: fast::OutBuf,
     /// Number of bytes from `frame_buf` already emitted to the caller.
     frame_emitted: usize,
     /// The frame in `frame_buf` is complete (32 KiB, or the stream's final
@@ -299,7 +300,7 @@ impl RawDecoder for Decoder {
                         main_tree: None,
                         length_tree: None,
                         aligned_tree: None,
-                        frame_buf: Vec::with_capacity(FRAME_SIZE),
+                        frame_buf: fast::OutBuf::new(FRAME_SIZE),
                         frame_emitted: 0,
                         frame_ready: false,
                         eof_padded: false,
@@ -955,6 +956,12 @@ fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<boo
                 }
             }
             HuffPhase::NextMain => {
+                fast_run(ctx, input, consumed, &mut remaining, is_aligned);
+                // Top up as the loop head does: the run may have left fewer
+                // bits buffered than the code needs.
+                if ctx.bit_reader.bits_available() < 32 {
+                    refill(ctx, input, consumed);
+                }
                 let mt = ctx.main_tree.as_ref().ok_or(Error::InvalidHuffmanTree)?;
                 match mt.decode(&mut ctx.bit_reader) {
                     Ok(Some(sym)) => {
@@ -1148,6 +1155,59 @@ fn step_huff(ctx: &mut RunCtx, input: &[u8], consumed: &mut usize) -> Result<boo
             }
         }
     }
+}
+
+/// Decode whole tokens in bulk (see [`super::fast`]) while none of them
+/// can reach the block end, the frame end or the declared total.
+#[inline(never)]
+fn fast_run(
+    ctx: &mut RunCtx,
+    input: &[u8],
+    consumed: &mut usize,
+    remaining: &mut u32,
+    is_aligned: bool,
+) {
+    let RunCtx {
+        bit_reader,
+        window,
+        window_pos,
+        frame_buf,
+        main_tree,
+        length_tree,
+        aligned_tree,
+        output_so_far,
+        output_total,
+        r0,
+        r1,
+        r2,
+        ..
+    } = ctx;
+    let Some(main) = main_tree.as_deref() else {
+        return;
+    };
+    let aligned = match (is_aligned, aligned_tree.as_deref()) {
+        (false, _) => None,
+        (true, Some(t)) => Some(t),
+        (true, None) => return,
+    };
+    let history = *output_so_far + frame_buf.len() as u64;
+    let room = (*remaining as usize)
+        .min(FRAME_SIZE.saturating_sub(frame_buf.len()))
+        .min(output_total.saturating_sub(history).min(FRAME_SIZE as u64) as usize);
+    if room <= MAX_MATCH as usize {
+        return;
+    }
+    let trees = fast::Trees {
+        main,
+        length: length_tree.as_deref(),
+        aligned,
+    };
+    let mut r = [*r0, *r1, *r2];
+    let n = fast::decode_run(
+        bit_reader, input, consumed, window, window_pos, frame_buf, room, history, &trees, &mut r,
+    );
+    *remaining -= n as u32;
+    [*r0, *r1, *r2] = r;
 }
 
 /// Decode a run of literals with the bit buffer and window in locals,

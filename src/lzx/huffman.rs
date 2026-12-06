@@ -167,6 +167,37 @@ impl<const N: usize> LzxHuffman<N> {
         }
     }
 
+    /// Decode the code at the top of `acc` (the next stream bits, MSB
+    /// first, at least 16 of them valid). Returns the symbol and its code
+    /// length, or `None` where [`decode`](Self::decode) would report an
+    /// error (no code matches, or the tree is empty).
+    #[inline(always)]
+    pub fn decode_top(&self, acc: u64) -> Option<(u16, u32)> {
+        let entry = self.lut[(acc >> (64 - PRIMARY_BITS)) as usize];
+        let len = (entry >> LUT_LEN_SHIFT) as u32;
+        if len > 0 {
+            return Some((entry & LUT_SYM_MASK, len));
+        }
+        self.decode_top_long(acc)
+    }
+
+    /// The codes longer than the primary table: walk the canonical ranges
+    /// of each length. Shorter codes all sit in the table, so a miss there
+    /// means the code is longer (or absent).
+    #[inline(never)]
+    fn decode_top_long(&self, acc: u64) -> Option<(u16, u32)> {
+        let top = (acc >> 48) as u32;
+        for length in PRIMARY_BITS + 1..=self.max_length as u32 {
+            let code = top >> (16 - length);
+            let off = code.wrapping_sub(self.first_code[length as usize]);
+            if off < self.counts[length as usize] as u32 {
+                let idx = self.first_idx[length as usize] as usize + off as usize;
+                return self.symbols.get(idx).map(|&s| (s, length));
+            }
+        }
+        None
+    }
+
     #[inline(always)]
     pub fn decode(&self, reader: &mut BitReader) -> Result<Option<u16>, Error> {
         // Fast path: a full primary-table index is buffered and the code

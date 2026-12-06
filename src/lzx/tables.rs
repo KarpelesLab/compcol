@@ -18,7 +18,6 @@ pub const NUM_SECONDARY_LENGTHS: usize = 249;
 pub const MIN_MATCH: u16 = 2;
 
 /// Largest unextended match length.
-#[allow(dead_code)]
 pub const MAX_MATCH: u16 = 257;
 
 /// Pre-tree alphabet size — 20 symbols, each carrying a 4-bit length, used

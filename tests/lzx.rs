@@ -1154,3 +1154,170 @@ fn match_before_start_of_stream_is_rejected() {
         .and_then(|_| dec.finish(&mut out));
     assert_eq!(res.err(), Some(Error::InvalidDistance));
 }
+
+// ─── Bulk decoding: many literal and match tokens in a row ──────────────
+
+fn next_rand(s: &mut u32) -> u32 {
+    *s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+    *s >> 8
+}
+
+fn canonical_codes(lens: &[u8]) -> Vec<u32> {
+    let mut count = [0u32; 17];
+    for &l in lens {
+        count[usize::from(l)] += 1;
+    }
+    count[0] = 0;
+    let mut next = [0u32; 17];
+    let mut code = 0;
+    for l in 1..17 {
+        code = (code + count[l - 1]) << 1;
+        next[l] = code;
+    }
+    lens.iter()
+        .map(|&l| {
+            let c = next[usize::from(l)];
+            next[usize::from(l)] += u32::from(l > 0);
+            c
+        })
+        .collect()
+}
+
+/// Code lengths through the pretree, as deltas from zero (a stream's first
+/// block). Pretree: delta symbol 0 at 1 bit, symbols 1..=16 at 5 bits.
+fn put_pretree_lens(w: &mut BitW, lens: &[u8]) {
+    for sym in 0..20u32 {
+        w.put(
+            4,
+            [1, 5][usize::from((1..=16).contains(&sym))] * u32::from(sym <= 16),
+        );
+    }
+    for &l in lens {
+        let sym = (17 - u32::from(l)) % 17;
+        if sym == 0 {
+            w.put(1, 0);
+        } else {
+            w.put(5, 0b10000 | (sym - 1));
+        }
+    }
+}
+
+/// One verbatim (`btype` 1) or aligned-offset (2) block of `n` bytes, window
+/// 16, made of pseudo-random literals and matches: new offsets near and far
+/// (overlapping copies, offsets reaching across the window wrap), the three
+/// repeat offsets, lengths through the length tree, and main-tree codes both
+/// inside and beyond the decoder's 10-bit lookup table. Returns the
+/// bitstream (after any stream header the caller wrote) and the expected
+/// output. `frames`: realign at every 32 KiB of output, as MS-CAB does.
+fn put_random_tokens(w: &mut BitW, btype: u32, n: usize, seed: u32, frames: bool) -> Vec<u8> {
+    const SLOTS: usize = 32;
+    let mut base = [0u32; SLOTS];
+    let extra = |s: usize| -> u32 { if s < 4 { 0 } else { (s as u32 - 2) / 2 } };
+    for s in 1..SLOTS {
+        base[s] = base[s - 1] + (1 << extra(s - 1));
+    }
+    let mut main_lens = vec![0u8; 256 + SLOTS * 8];
+    for (s, l) in main_lens.iter_mut().enumerate() {
+        *l = match s {
+            0..16 => 5,
+            16..256 => 12,
+            256..320 => 8,
+            _ => 11,
+        };
+    }
+    let len_lens = [8u8; 249];
+    let main_codes = canonical_codes(&main_lens);
+    let len_codes = canonical_codes(&len_lens);
+    w.put(3, btype);
+    w.put(24, n as u32);
+    if btype == 2 {
+        for _ in 0..8 {
+            w.put(3, 3);
+        }
+    }
+    put_pretree_lens(w, &main_lens[..256]);
+    put_pretree_lens(w, &main_lens[256..]);
+    put_pretree_lens(w, &len_lens);
+    let sym = |w: &mut BitW, s: usize| w.put(u32::from(main_lens[s]), main_codes[s]);
+
+    let mut s = seed;
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut r = [1usize; 3];
+    let mut next_frame = 32_768;
+    while out.len() < n {
+        let left = n - out.len();
+        let pick = next_rand(&mut s);
+        if out.is_empty() || left < 2 || pick.is_multiple_of(4) {
+            let b = if pick.is_multiple_of(5) {
+                (pick >> 8) as u8
+            } else {
+                (pick >> 8) as u8 & 15
+            };
+            sym(w, usize::from(b));
+            out.push(b);
+        } else {
+            let len = match (pick >> 4) % 8 {
+                0 => 2 + (pick >> 8) as usize % 256,
+                1 => 2 + (pick >> 8) as usize % 40,
+                _ => 2 + (pick >> 8) as usize % 9,
+            }
+            .min(left);
+            let k = (pick >> 20) % 8;
+            let (slot, footer, dist) = if k < 3 && r[k as usize] <= out.len() {
+                r.swap(0, k as usize);
+                (k as usize, 0, r[0])
+            } else {
+                let far = (pick >> 24).is_multiple_of(4);
+                let max = out.len().min(65_533);
+                let dist = 1 + next_rand(&mut s) as usize % if far { max } else { max.min(20) };
+                let f = dist as u32 + 2;
+                let slot = (3..SLOTS).rev().find(|&s| base[s] <= f).unwrap();
+                r = [dist, r[0], r[1]];
+                (slot, f - base[slot], dist)
+            };
+            let lh = (len - 2).min(7);
+            sym(w, 256 + slot * 8 + lh);
+            if lh == 7 {
+                w.put(u32::from(len_lens[len - 9]), len_codes[len - 9]);
+            }
+            let eb = extra(slot);
+            if slot >= 3 {
+                if btype == 2 && eb >= 3 {
+                    w.put(eb - 3, footer >> 3);
+                    w.put(3, footer & 7);
+                } else {
+                    w.put(eb, footer);
+                }
+            }
+            for _ in 0..len {
+                out.push(out[out.len() - dist]);
+            }
+        }
+        if frames && out.len() >= next_frame {
+            if w.n != 0 {
+                w.put(16 - w.n, 0);
+            }
+            next_frame += 32_768;
+        }
+    }
+    if w.n != 0 {
+        w.put(16 - w.n, 0);
+    }
+    out
+}
+
+/// The bulk symbol loop and the one-symbol-at-a-time state machine must
+/// agree: whole input takes the former, 1-byte input chunks the latter.
+#[test]
+fn bulk_tokens_decode_alike_every_way() {
+    for (btype, seed) in [(1, 1), (2, 2), (1, 3), (2, 4)] {
+        let mut w = BitW::new();
+        w.put(1, 0);
+        let want = put_random_tokens(&mut w, btype, 150_000, seed, true);
+        assert_eq!(
+            decode_all_ways(&w.framed(16, want.len())),
+            want,
+            "btype {btype} seed {seed}"
+        );
+    }
+}
