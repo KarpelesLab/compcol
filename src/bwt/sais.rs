@@ -211,18 +211,35 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
     debug_assert_eq!(j, n1);
 
     // Name the LMS substrings in sorted order; equal substrings share a
-    // name. Names land at `n1 + p / 2` (LMS positions are at least two
-    // apart, so these never collide), then are packed to the end.
+    // name. Each substring's length is parked first, then its name, at
+    // `n1 + p / 2` (LMS positions are at least two apart, so these never
+    // collide); the names are then packed to the end. Two substrings are
+    // equal when their lengths and bytes are: both end at an LMS (S-type)
+    // position, so equal bytes give equal types. The last one, which
+    // runs into the sentinel, gets length 0: unique.
     sa[n1..].fill(EMPTY);
-    let mut names = 0u32;
-    let mut prev = EMPTY;
-    for i in 0..n1 {
-        let p = sa[i];
-        if prev == EMPTY || !lms_substr_eq(t, &ty, prev as usize, p as usize) {
-            names += 1;
-            prev = p;
+    let mut next_lms = n;
+    for i in (1..n).rev() {
+        if ty.lms(i) {
+            let len = if next_lms == n { 0 } else { next_lms - i + 1 };
+            sa[n1 + i / 2] = len as u32;
+            next_lms = i;
         }
-        sa[n1 + p as usize / 2] = names - 1;
+    }
+    let mut names = 0u32;
+    let (mut prev, mut prev_len) = (0usize, 0u32);
+    for i in 0..n1 {
+        let p = sa[i] as usize;
+        let len = sa[n1 + p / 2];
+        let same = i > 0 && len != 0 && len == prev_len && {
+            let (a, b) = (&t[prev..prev + len as usize], &t[p..p + len as usize]);
+            a.iter().zip(b).all(|(x, y)| x.ix() == y.ix())
+        };
+        if !same {
+            names += 1;
+        }
+        (prev, prev_len) = (p, len);
+        sa[n1 + p / 2] = names - 1;
     }
     let mut j = n;
     for i in (n1..n).rev() {
@@ -270,30 +287,6 @@ fn sais<T: Sym>(t: &[T], sa: &mut [u32], k: usize) {
         sa[bkt[c] as usize] = p;
     }
     induce(t, sa, &counts, &mut bkt);
-}
-
-/// Whether the LMS substrings starting at `a` and `b` (from the LMS
-/// position up to and including the next one) are equal. The one that
-/// runs into the sentinel is unique.
-fn lms_substr_eq<T: Sym>(t: &[T], ty: &Types, a: usize, b: usize) -> bool {
-    let n = t.len();
-    let mut d = 0usize;
-    loop {
-        let (x, y) = (a + d, b + d);
-        if x == n || y == n {
-            return false;
-        }
-        if t[x].ix() != t[y].ix() || ty.s(x) != ty.s(y) {
-            return false;
-        }
-        if d > 0 {
-            let (lx, ly) = (ty.lms(x), ty.lms(y));
-            if lx || ly {
-                return lx && ly;
-            }
-        }
-        d += 1;
-    }
 }
 
 fn bucket_starts(counts: &[u32], bkt: &mut [u32]) {
