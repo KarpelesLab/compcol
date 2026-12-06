@@ -543,21 +543,30 @@ fn max_uncompressed_len(payload_len: usize) -> u64 {
 /// claims it is.
 const INITIAL_OUTPUT_CAPACITY: usize = 64 * 1024;
 
-/// Make room for `additional` more bytes in `out`.
+/// Bytes the output buffer keeps past the furthest byte a tag may write,
+/// so literals and copies can move whole 16-byte chunks and overshoot
+/// their end: the overshoot lands on bytes later tags overwrite, and the
+/// buffer is truncated to the real output at the end. At least the
+/// longest copy (64) rounded up to a chunk.
+const SLACK: usize = 64;
+
+/// Make `out` (zero-filled scratch, `out.len()` bytes) long enough to
+/// write `additional` bytes at `op`, plus [`SLACK`].
 ///
-/// The caller has already checked `out.len() + additional <=
-/// uncompressed_len`. The buffer is grown geometrically, only as real
-/// output is produced, and never past `uncompressed_len`; an allocation
-/// the platform cannot satisfy (e.g. more than `isize::MAX` bytes on a
-/// 32-bit target) is reported as an error rather than a panic.
+/// The caller has already checked `op + additional <= uncompressed_len`.
+/// The buffer is grown geometrically, only as real output is produced, and
+/// never past `uncompressed_len + SLACK`; an allocation the platform
+/// cannot satisfy (e.g. more than `isize::MAX` bytes on a 32-bit target)
+/// is reported as an error rather than a panic.
 #[inline]
 fn reserve_output(
     out: &mut Vec<u8>,
+    op: usize,
     additional: usize,
     uncompressed_len: usize,
 ) -> Result<(), Error> {
-    let needed = out.len() + additional;
-    if needed <= out.capacity() {
+    let needed = op + additional + SLACK;
+    if needed <= out.len() {
         return Ok(());
     }
     grow_output(out, needed, uncompressed_len)
@@ -566,13 +575,15 @@ fn reserve_output(
 #[cold]
 fn grow_output(out: &mut Vec<u8>, needed: usize, uncompressed_len: usize) -> Result<(), Error> {
     let target = out
-        .capacity()
+        .len()
         .saturating_mul(2)
         .max(INITIAL_OUTPUT_CAPACITY)
-        .max(needed)
-        .min(uncompressed_len);
+        .min(uncompressed_len.saturating_add(SLACK))
+        .max(needed);
     out.try_reserve_exact(target - out.len())
-        .map_err(|_| Error::Corrupt)
+        .map_err(|_| Error::Corrupt)?;
+    out.resize(target, 0);
+    Ok(())
 }
 
 /// Decompress one Snappy raw block into `out`, refusing a block that
@@ -600,6 +611,9 @@ fn decompress_block(input: &[u8], out: &mut Vec<u8>, output_limit: u64) -> Resul
     // claim is ~21× the input, so the buffer is grown by `reserve_output`
     // as output is actually produced.
 
+    // `out` is used as zero-filled scratch: `op` is the real output
+    // length, and `out` is truncated to it at the end.
+    let mut op = 0usize;
     let mut ip = vi_len;
     let input_end = input.len();
 
@@ -628,18 +642,24 @@ fn decompress_block(input: &[u8], out: &mut Vec<u8>, output_limit: u64) -> Resul
                 };
                 // `length` is attacker-controlled and can be close to
                 // `u32::MAX`, so on a 32-bit target `ip + length` and
-                // `out.len() + length` could wrap. Compare against the
-                // space that is left instead (`ip <= input_end` and
-                // `out.len() <= uncompressed_len` always hold here).
+                // `op + length` could wrap. Compare against the space that
+                // is left instead (`ip <= input_end` and `op <=
+                // uncompressed_len` always hold here).
                 let length = usize::try_from(length).map_err(|_| Error::Corrupt)?;
                 if length > input_end - ip {
                     return Err(Error::UnexpectedEnd);
                 }
-                if length > uncompressed_len - out.len() {
+                if length > uncompressed_len - op {
                     return Err(Error::Corrupt);
                 }
-                reserve_output(out, length, uncompressed_len)?;
-                out.extend_from_slice(&input[ip..ip + length]);
+                reserve_output(out, op, length, uncompressed_len)?;
+                if length <= 16 && input_end - ip >= 16 {
+                    // Short literal (the common case): one fixed-size move.
+                    out[op..op + 16].copy_from_slice(&input[ip..ip + 16]);
+                } else {
+                    out[op..op + length].copy_from_slice(&input[ip..ip + length]);
+                }
+                op += length;
                 ip += length;
             }
             0b01 => {
@@ -651,7 +671,7 @@ fn decompress_block(input: &[u8], out: &mut Vec<u8>, output_limit: u64) -> Resul
                 let off_hi = ((tag >> 5) & 0x07) as usize;
                 let offset = (off_hi << 8) | (input[ip] as usize);
                 ip += 1;
-                copy_from_back(out, offset, length, uncompressed_len)?;
+                op = copy_from_back(out, op, offset, length, uncompressed_len)?;
             }
             0b10 => {
                 // Copy with 2-byte offset.
@@ -661,7 +681,7 @@ fn decompress_block(input: &[u8], out: &mut Vec<u8>, output_limit: u64) -> Resul
                 let length = (((tag >> 2) & 0x3F) as usize) + 1;
                 let offset = (input[ip] as usize) | ((input[ip + 1] as usize) << 8);
                 ip += 2;
-                copy_from_back(out, offset, length, uncompressed_len)?;
+                op = copy_from_back(out, op, offset, length, uncompressed_len)?;
             }
             0b11 => {
                 // Copy with 4-byte offset.
@@ -674,57 +694,67 @@ fn decompress_block(input: &[u8], out: &mut Vec<u8>, output_limit: u64) -> Resul
                     | ((input[ip + 2] as usize) << 16)
                     | ((input[ip + 3] as usize) << 24);
                 ip += 4;
-                copy_from_back(out, offset, length, uncompressed_len)?;
+                op = copy_from_back(out, op, offset, length, uncompressed_len)?;
             }
             _ => unreachable!(),
         }
     }
 
-    if out.len() != uncompressed_len {
+    if op != uncompressed_len {
         return Err(Error::Corrupt);
     }
+    out.truncate(op);
     Ok(())
 }
 
-/// Copy `length` bytes from `offset` bytes behind the current end of `out`
-/// to the current end of `out`. Self-overlapping copies (offset < length)
-/// are allowed and produce an LZ77-style RLE-style fill.
+/// Copy `length` (at most 64) bytes from `offset` bytes behind `op` to
+/// `op` in the scratch buffer `out`, returning the new `op`.
+/// Self-overlapping copies (offset < length) are allowed and produce an
+/// LZ77-style RLE-style fill.
+#[inline(always)]
 fn copy_from_back(
     out: &mut Vec<u8>,
+    op: usize,
     offset: usize,
     length: usize,
     uncompressed_len: usize,
-) -> Result<(), Error> {
-    if offset == 0 || offset > out.len() {
+) -> Result<usize, Error> {
+    if offset == 0 || offset > op {
         return Err(Error::InvalidDistance);
     }
-    // Subtraction form: `out.len() <= uncompressed_len` is an invariant, so
-    // this cannot wrap the way `out.len() + length` could.
-    if length > uncompressed_len - out.len() {
+    // Subtraction form: `op <= uncompressed_len` is an invariant, so this
+    // cannot wrap the way `op + length` could.
+    if length > uncompressed_len - op {
         return Err(Error::Corrupt);
     }
-    reserve_output(out, length, uncompressed_len)?;
-    let start = out.len() - offset;
-    if offset >= length {
-        // Non-overlapping: collapses to memcpy.
-        out.extend_from_within(start..start + length);
+    reserve_output(out, op, length, uncompressed_len)?;
+    let start = op - offset;
+    if offset >= 16 {
+        // Whole 16-byte chunks, overshooting into the slack. Each chunk's
+        // source ends at or before its destination starts, so a chunk only
+        // reads bytes that are already final.
+        let mut k = 0;
+        while k < length {
+            out.copy_within(start + k..start + k + 16, op + k);
+            k += 16;
+        }
     } else if offset == 1 {
         // Byte-splat: replicate a single byte.
         let b = out[start];
-        out.resize(out.len() + length, b);
+        out[op..op + length].fill(b);
+    } else if offset >= 8 {
+        let mut k = 0;
+        while k < length {
+            out.copy_within(start + k..start + k + 8, op + k);
+            k += 8;
+        }
     } else {
-        // Self-overlapping (RLE-style) — copy in `offset`-sized chunks. Each
-        // round duplicates the tail produced so far, doubling the source
-        // region, so the loop runs a logarithmic number of times.
-        let mut remaining = length;
-        while remaining > 0 {
-            let chunk = remaining.min(offset);
-            let s = out.len() - offset;
-            out.extend_from_within(s..s + chunk);
-            remaining -= chunk;
+        // Short period: each byte repeats the one `offset` back.
+        for i in op..op + length {
+            out[i] = out[i - offset];
         }
     }
-    Ok(())
+    Ok(op + length)
 }
 
 #[cfg(test)]
