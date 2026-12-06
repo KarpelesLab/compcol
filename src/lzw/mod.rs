@@ -84,7 +84,7 @@ const NO_POS: u64 = u64::MAX;
 /// Strings shorter than this are walked down their prefix chain rather
 /// than copied from an earlier occurrence (`Decoder::pos` is not kept for
 /// them): a short walk beats the table lookup and the copy call.
-const POS_MIN_LEN: usize = 16;
+const POS_MIN_LEN: usize = 8;
 
 #[inline]
 fn hash(prefix: u32, byte: u8) -> u32 {
