@@ -8,11 +8,10 @@
 //! is shipped here as a first-class codec alongside the other transform-only
 //! filters in this crate (`delta`, `bcj`).
 //!
-//! The crate already computes a BWT *inside* the bzip2 pipeline, but never
-//! exposes it on its own. This module is an independent, clean-room
-//! implementation (it shares no code with `src/bzip2/bwt.rs`) that round-trips
-//! arbitrary data on its own.
-//!
+//! The crate also computes a BWT *inside* the bzip2 pipeline, which
+//! shares this module's rotation sort (`sais.rs`) but must otherwise
+//! reproduce libbzip2's exact tie-breaking; this codec stands on its own.
+
 //! ## Framing — block stream
 //!
 //! The input is split into fixed-size blocks (the last block may be shorter).
@@ -36,19 +35,18 @@
 //!
 //! ## Forward transform
 //!
-//! For each block we build the order of its cyclic rotations by suffix-sorting
-//! the doubled block `T + T + $` (sentinel `$` smaller than any byte) with
-//! **SA-IS** (Suffix Array by Induced Sorting; Nong, Zhang & Chan, 2009), a
-//! linear-time `O(n)` construction. From the sorted rotation order `sa` (where
-//! `sa[r]` is the starting offset of the rotation ranked `r`) the BWT last
-//! column is `L[r] = block[(sa[r] + n - 1) mod n]`, and the primary index is
-//! the rank of the rotation that starts at offset 0.
-//!
-//! SA-IS is `O(n)` and handles the pathological cases (all-equal bytes, long
-//! repeats) without degrading. A small KMP-based tie-break pass reorders any
-//! run of *equal* cyclic rotations (only possible for fully periodic blocks)
-//! by ascending offset, so the emitted `(L, primary)` pair is identical to
-//! that of a stable cyclic-rotation sort.
+//! For each block we sort its cyclic rotations with a suffix sort: the
+//! block is rotated to its lexicographically least rotation, whose suffix
+//! order (a proper prefix first) is the rotation order when the block is
+//! primitive, and suffix-sorted with **SA-IS** (Suffix Array by Induced
+//! Sorting; Nong, Zhang & Chan, 2009) in linear time. A periodic block
+//! `U^k` is handled by sorting the rotations of `U` and listing the `k`
+//! equal copies of each by ascending offset, so the emitted
+//! `(L, primary)` pair is identical to that of a stable cyclic-rotation
+//! sort. From the sorted rotation order `sa` (where `sa[r]` is the
+//! starting offset of the rotation ranked `r`) the BWT last column is
+//! `L[r] = block[(sa[r] + n - 1) mod n]`, and the primary index is the
+//! rank of the rotation that starts at offset 0.
 //!
 //! ## Inverse transform
 //!
@@ -69,8 +67,7 @@
 //!
 //! Clean-room from the published BWT algorithm description (Burrows & Wheeler,
 //! 1994) and the published SA-IS suffix-array construction (Nong, Zhang &
-//! Chan, 2009). Implemented independently within this module; no code was
-//! copied from `src/bzip2/` or any third-party source.
+//! Chan, 2009). No code was copied from any third-party source.
 
 #![cfg_attr(docsrs, doc(cfg(feature = "bwt")))]
 
@@ -80,6 +77,7 @@ use alloc::vec::Vec;
 use crate::error::Error;
 use crate::traits::{Algorithm, RawDecoder, RawEncoder, RawProgress};
 
+mod sais;
 mod transform;
 
 #[cfg(test)]
@@ -349,6 +347,11 @@ impl Decoder {
         // Bytes the blocks before this one decode to (the scan in `decode`
         // normally refuses first; this covers a limit set after buffering).
         let mut total = 0u64;
+        // The blocks decode to at most the buffered size (each is its
+        // header plus as many bytes as it decodes to), bounded by the
+        // output limit: one allocation instead of repeated growth.
+        let cap = (buf.len() as u64).min(self.output_limit);
+        self.output.reserve(usize::try_from(cap).unwrap_or(0));
         while pos < buf.len() {
             // Each block header is 8 bytes: len (u32-LE) + primary (u32-LE).
             if buf.len() - pos < 8 {

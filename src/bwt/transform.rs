@@ -43,355 +43,29 @@ pub(super) fn forward(block: &[u8]) -> (Vec<u8>, usize) {
 }
 
 /// Sort the `n` cyclic rotations of `block` and return their starting offsets
-/// in sorted order (`sa[r]` = offset of the rotation ranked `r`).
+/// in sorted order (`sa[r]` = offset of the rotation ranked `r`), equal
+/// rotations by ascending offset.
 ///
-/// Sorting cyclic rotations is reduced to an ordinary suffix sort over the
-/// **doubled** block `T + T` followed by a sentinel strictly smaller than any
-/// byte. Suffix `i` of `T + T + $` for `0 <= i < n` begins with the i-th
-/// cyclic rotation of `T` (its first `n` characters are exactly that
-/// rotation), so the suffix-sort order restricted to those `n` positions is a
-/// valid cyclic-rotation order. The suffix array itself is built with **SA-IS**
-/// (Suffix Array by Induced Sorting; Nong, Zhang & Chan, IEEE TC 2009), a
-/// linear-time `O(n)` algorithm — several times faster than the previous
-/// `O(n log n)` prefix-doubling sort.
-///
-/// For periodic `T` two rotations can be equal; any consistent tie-break
-/// yields a valid BWT (the emitted `L` bytes are identical for tied rotations
-/// anyway), and the inverse transform recovers the original regardless.
+/// A primitive block is sorted by [`super::sais::sort_rotations`] in
+/// linear time. A periodic one, `U^k` with `U` primitive, has `k` copies
+/// of each rotation of `U`: rotation `r` of `U` is rotation `r + t|U|` of
+/// the block for every `t < k`, so sorting `U`'s rotations and listing
+/// each one's `k` offsets in ascending order gives the stable order.
 fn sort_rotations(block: &[u8]) -> Vec<u32> {
-    let n = block.len();
-    debug_assert!(n >= 1);
-
-    if n == 1 {
-        return vec![0u32];
-    }
-
-    // Doubled text `T + T + sentinel`. Bytes map to 1..=256, sentinel to 0,
-    // giving an unsigned alphabet of size 257. `n` is bounded by the BWT
-    // block size (<= 64 MiB), so `2 * n + 1` stays well within `i32`.
-    let mut text: Vec<i32> = Vec::with_capacity(2 * n + 1);
-    for &b in block {
-        text.push(b as i32 + 1);
-    }
-    for &b in block {
-        text.push(b as i32 + 1);
-    }
-    text.push(0); // sentinel
-
-    let sa = sa_is(&text, 257);
-
-    // Keep only suffixes that start in the first half (`< n`): those are the
-    // `n` cyclic rotations of `T`. The sentinel-only suffix sorts first and is
-    // skipped, as are the second-half suffixes (each dominated by the matching
-    // first-half rotation).
-    let mut order: Vec<u32> = Vec::with_capacity(n);
-    for &s in sa.iter() {
-        let s = s as usize;
-        if s < n {
-            order.push(s as u32);
-        }
-    }
-    debug_assert_eq!(order.len(), n);
-
-    // Tie-break normalization. For periodic blocks several cyclic rotations
-    // can be *equal*; the doubled-suffix order breaks those ties by the
-    // distance to the sentinel (favouring larger offsets), whereas a stable
-    // rotation sort favours the smaller offset. Equal rotations share an
-    // identical last column, so reordering within a tied run never changes
-    // `L` — but it can change which row is the primary index. To keep the BWT
-    // output byte-identical to a stable cyclic sort, reorder each maximal run
-    // of equal rotations by ascending starting offset.
-    //
-    // Equal rotations are contiguous in `order`. We need the smallest period
-    // `p` of the block: rotation `a` equals rotation `b` iff `p` divides
-    // `b - a`. With `p` known, equality of adjacent rotations is an O(1) test
-    // and the whole normalization is O(n).
-    let period = smallest_period(block);
-    if period < n {
-        let mut i = 0usize;
-        while i < n {
-            // Extend a run while consecutive rotations are equal. With the
-            // block fully periodic, rotations are equal iff their starting
-            // offsets are congruent modulo `period`, an O(1) test.
-            let base = order[i] as usize % period;
-            let mut j = i + 1;
-            while j < n && order[j] as usize % period == base {
-                j += 1;
-            }
-            if j - i > 1 {
-                order[i..j].sort_unstable();
-            }
-            i = j;
-        }
-    }
-    order
-}
-
-/// Smallest period `p` (1 <= p <= n) such that `block[k] == block[k + p]` for
-/// all valid `k` *and* `p` divides `n` — i.e. `block` is `n/p` repetitions of
-/// its length-`p` prefix. Returns `n` when the block is not periodic. Computed
-/// in O(n) with the Knuth–Morris–Pratt failure function.
-fn smallest_period(block: &[u8]) -> usize {
-    let n = block.len();
-    if n <= 1 {
-        return n;
-    }
-    // KMP prefix-function (longest proper border length).
-    let mut fail = vec![0usize; n];
-    let mut k = 0usize;
-    for i in 1..n {
-        while k > 0 && block[i] != block[k] {
-            k = fail[k - 1];
-        }
-        if block[i] == block[k] {
-            k += 1;
-        }
-        fail[i] = k;
-    }
-    let p = n - fail[n - 1];
-    if n.is_multiple_of(p) { p } else { n }
-}
-
-// ─── SA-IS suffix array construction ──────────────────────────────────────
-
-/// Build the suffix array of `text` over an integer alphabet whose largest
-/// symbol is `< alphabet_size`. The text MUST end with a unique sentinel
-/// strictly smaller than every other symbol (we use 0; real bytes are shifted
-/// into `1..=256`). Returns an array of length `text.len()`, where `sa[i]` is
-/// the start index of the i-th smallest suffix. Linear time, linear space,
-/// pure safe Rust.
-fn sa_is(text: &[i32], alphabet_size: usize) -> Vec<i32> {
-    let n = text.len();
-    let mut sa = vec![-1i32; n];
-    sa_is_inner(text, &mut sa, alphabet_size);
-    sa
-}
-
-/// SA-IS core. Writes the suffix array into `sa` (length must equal
-/// `text.len()`).
-fn sa_is_inner(text: &[i32], sa: &mut [i32], alphabet_size: usize) {
-    let n = text.len();
-    debug_assert_eq!(sa.len(), n);
-
-    if n == 0 {
-        return;
-    }
-    if n == 1 {
-        sa[0] = 0;
-        return;
-    }
-    if n == 2 {
-        if text[0] < text[1] {
-            sa[0] = 0;
-            sa[1] = 1;
-        } else {
-            sa[0] = 1;
-            sa[1] = 0;
-        }
-        return;
-    }
-
-    // 1. Classify each suffix as S-type (`t[i] == true`) or L-type. The last
-    //    suffix (sentinel only) is S-type. Suffix i is S-type iff
-    //    text[i] < text[i+1], or text[i] == text[i+1] and i+1 is S-type.
-    //    Collect LMS positions (an S-type with an L-type left neighbour) while
-    //    classifying.
-    let mut t = vec![false; n];
-    t[n - 1] = true;
-    let mut lms_positions: Vec<i32> = Vec::new();
-    for i in (0..n - 1).rev() {
-        let si = match text[i].cmp(&text[i + 1]) {
-            core::cmp::Ordering::Less => true,
-            core::cmp::Ordering::Equal => t[i + 1],
-            core::cmp::Ordering::Greater => false,
-        };
-        t[i] = si;
-        if t[i + 1] && !si {
-            lms_positions.push((i + 1) as i32);
-        }
-    }
-    lms_positions.reverse();
-    let n1 = lms_positions.len();
-
-    // 2. Bucket sizes (per-symbol counts in `text`).
-    let mut counts = vec![0i32; alphabet_size];
-    for &c in text {
-        counts[c as usize] += 1;
-    }
-    let mut bucket = vec![0i32; alphabet_size];
-
-    // 3. Place LMS suffixes at the END of their buckets.
-    sa.fill(-1);
-    fill_bucket_ends(&counts, &mut bucket);
-    for &p in &lms_positions {
-        let c = text[p as usize] as usize;
-        bucket[c] -= 1;
-        sa[bucket[c] as usize] = p;
-    }
-
-    // 4-5. Induced sort: L-suffixes (left-to-right), then S-suffixes
-    //      (right-to-left).
-    induce_sort_l(text, sa, &t, &counts, &mut bucket);
-    induce_sort_s(text, sa, &t, &counts, &mut bucket);
-
-    // 6. Compact the induced LMS suffixes to the front of `sa`, then name
-    //    each by its LMS-substring identity.
-    let mut j1 = 0usize;
-    for i in 0..n {
-        if sa[i] >= 0 && is_lms(&t, sa[i] as usize) {
-            sa[j1] = sa[i];
-            j1 += 1;
-        }
-    }
-    debug_assert_eq!(j1, n1);
-    for slot in sa.iter_mut().take(n).skip(n1) {
-        *slot = -1;
-    }
-
-    let mut name: i32 = 0;
-    let mut prev: i32 = -1;
-    for i in 0..n1 {
-        let pos = sa[i] as usize;
-        let mut diff = false;
-        if prev == -1 {
-            diff = true;
-        } else {
-            let p = prev as usize;
-            let mut d = 0usize;
-            loop {
-                if pos + d >= n || p + d >= n {
-                    diff = true;
-                    break;
+    match super::sais::sort_rotations(block) {
+        Ok(order) => order,
+        Err(p) => {
+            // `p` is the smallest period, so `block[..p]` is primitive
+            // (the recursion is a single level deep).
+            let base = sort_rotations(&block[..p]);
+            let k = block.len() / p;
+            let mut order = Vec::with_capacity(block.len());
+            for &r in &base {
+                for t in 0..k {
+                    order.push(r + (t * p) as u32);
                 }
-                if text[pos + d] != text[p + d] || t[pos + d] != t[p + d] {
-                    diff = true;
-                    break;
-                }
-                if d > 0 && (is_lms(&t, pos + d) || is_lms(&t, p + d)) {
-                    if is_lms(&t, pos + d) != is_lms(&t, p + d) {
-                        diff = true;
-                    }
-                    break;
-                }
-                d += 1;
             }
-        }
-        if diff {
-            name += 1;
-            prev = pos as i32;
-        }
-        sa[n1 + pos / 2] = name - 1;
-    }
-    let mut j = n - 1;
-    for i in (n1..n).rev() {
-        if sa[i] >= 0 {
-            sa[j] = sa[i];
-            j -= 1;
-        }
-    }
-
-    // 7. Solve the reduced problem (recursively if names collide).
-    let new_alpha = (name as usize) + 1;
-    let (sa1_area, t1_area) = sa.split_at_mut(n - n1);
-    if (name as usize) == n1 {
-        for (i, &name_of_pos) in t1_area.iter().enumerate() {
-            sa1_area[name_of_pos as usize] = i as i32;
-        }
-    } else {
-        let reduced_text: &[i32] = &t1_area[..n1];
-        let sa1 = &mut sa1_area[..n1];
-        sa_is_inner(reduced_text, sa1, new_alpha);
-    }
-
-    // 8. Map the sorted reduced suffixes back to original LMS positions.
-    for slot in sa.iter_mut().take(n1) {
-        let idx = *slot as usize;
-        *slot = lms_positions[idx];
-    }
-    for slot in sa.iter_mut().take(n).skip(n1) {
-        *slot = -1;
-    }
-
-    // 9. Re-place the now-sorted LMS suffixes at bucket ends, then 10. final
-    //    induced sorts. Snapshot the sorted LMS positions first so the
-    //    scatter cannot clobber a not-yet-read entry.
-    let mut lms_sorted: Vec<i32> = Vec::with_capacity(n1);
-    lms_sorted.extend_from_slice(&sa[..n1]);
-    for slot in sa.iter_mut().take(n) {
-        *slot = -1;
-    }
-    fill_bucket_ends(&counts, &mut bucket);
-    for &pos in lms_sorted.iter().rev() {
-        let c = text[pos as usize] as usize;
-        bucket[c] -= 1;
-        sa[bucket[c] as usize] = pos;
-    }
-
-    induce_sort_l(text, sa, &t, &counts, &mut bucket);
-    induce_sort_s(text, sa, &t, &counts, &mut bucket);
-}
-
-/// `true` iff suffix `i` is S-type AND suffix `i-1` is L-type (left-most S in
-/// a run). Suffix 0 is never an LMS in our convention.
-#[inline(always)]
-fn is_lms(t: &[bool], i: usize) -> bool {
-    i > 0 && t[i] && !t[i - 1]
-}
-
-/// Materialise each bucket *start* (exclusive prefix sum of `counts`).
-#[inline]
-fn fill_bucket_starts(counts: &[i32], out: &mut [i32]) {
-    let mut acc = 0i32;
-    for (o, &c) in out.iter_mut().zip(counts.iter()) {
-        *o = acc;
-        acc += c;
-    }
-}
-
-/// Materialise each bucket *end* (inclusive prefix sum of `counts`).
-#[inline]
-fn fill_bucket_ends(counts: &[i32], out: &mut [i32]) {
-    let mut acc = 0i32;
-    for (o, &c) in out.iter_mut().zip(counts.iter()) {
-        acc += c;
-        *o = acc;
-    }
-}
-
-/// Induced sort of L-type suffixes (left-to-right scan over `sa`).
-fn induce_sort_l(text: &[i32], sa: &mut [i32], t: &[bool], counts: &[i32], bucket: &mut [i32]) {
-    let n = text.len();
-    fill_bucket_starts(counts, bucket);
-    for i in 0..n {
-        let v = sa[i];
-        if v <= 0 {
-            continue;
-        }
-        let j = (v as usize) - 1;
-        if !t[j] {
-            let c = text[j] as usize;
-            let slot = bucket[c];
-            sa[slot as usize] = j as i32;
-            bucket[c] = slot + 1;
-        }
-    }
-}
-
-/// Induced sort of S-type suffixes (right-to-left scan over `sa`).
-fn induce_sort_s(text: &[i32], sa: &mut [i32], t: &[bool], counts: &[i32], bucket: &mut [i32]) {
-    let n = text.len();
-    fill_bucket_ends(counts, bucket);
-    for i in (0..n).rev() {
-        let v = sa[i];
-        if v <= 0 {
-            continue;
-        }
-        let j = (v as usize) - 1;
-        if t[j] {
-            let c = text[j] as usize;
-            let slot = bucket[c] - 1;
-            bucket[c] = slot;
-            sa[slot as usize] = j as i32;
+            order
         }
     }
 }
@@ -426,8 +100,35 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
     // `next[i]` links row `i` of the last column to the row whose first-column
     // entry is the same physical symbol. Walking `next` from the primary index
     // yields the original bytes in order.
-    let mut next = vec![0u32; n];
     let mut cursor = start; // mutable copy of bucket starts
+    out.reserve(n);
+    if n <= 1 << 24 {
+        // Rows fit in 24 bits: carry each row's byte in the top 8 bits of
+        // its link, so a step of the walk is one random memory access.
+        let mut next = vec![0u32; n];
+        // Keep the current byte's cursor in a register through a run of
+        // it, instead of each step waiting on the previous one's store.
+        let mut cur_b = last_col[0];
+        let mut cur = cursor[cur_b as usize];
+        for (i, &b) in last_col.iter().enumerate() {
+            if b != cur_b {
+                cursor[cur_b as usize] = cur;
+                cur_b = b;
+                cur = cursor[b as usize];
+            }
+            next[cur] = i as u32 | (b as u32) << 24;
+            cur += 1;
+        }
+        let base = out.len();
+        out.resize(base + n, 0);
+        let mut v = next[primary];
+        for o in out[base..].iter_mut() {
+            *o = (v >> 24) as u8;
+            v = next[(v & 0x00FF_FFFF) as usize];
+        }
+        return Ok(());
+    }
+    let mut next = vec![0u32; n];
     for (i, &b) in last_col.iter().enumerate() {
         let c = b as usize;
         next[cursor[c]] = i as u32;
@@ -436,7 +137,6 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
 
     // Walk: start at the primary row, follow `next` n times, emitting the
     // last-column byte at each visited row.
-    out.reserve(n);
     let mut p = next[primary] as usize;
     for _ in 0..n {
         out.push(last_col[p]);
