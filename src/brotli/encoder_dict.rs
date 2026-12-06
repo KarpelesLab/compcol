@@ -213,6 +213,22 @@ pub(crate) struct DictMatch {
     pub(crate) emit_len: u32,
 }
 
+/// Byte-slice equality for the short strings this module compares
+/// (transform prefixes/suffixes of 0..=7 bytes, words of at most 24).
+///
+/// Deliberately an inline loop rather than `==`: slice equality lowers to
+/// a libc `memcmp`/`bcmp` call, and glibc's AVX-512 variant implements
+/// short lengths with a masked load. With an empty slice (most transform
+/// prefixes and suffixes are empty) the mask is all-zero and the load
+/// address is the slice's dangling pointer, which takes a fault-
+/// suppression microcode assist costing hundreds of cycles. Called for
+/// every transform at every input position, that made the dictionary
+/// search ~90% of encode time on incompressible input.
+#[inline(always)]
+fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
+}
+
 /// Search for a dictionary reference at `input[pos..]`. Returns the
 /// longest emit_len found, ties broken by smaller (word_len, transform_id)
 /// for stable behaviour.
@@ -242,8 +258,8 @@ pub(crate) fn find_dict_match(
         if tail.len() < pre.len() + MIN_DICTIONARY_WORD_LENGTH + suf.len() {
             continue;
         }
-        // Verify prefix.
-        if !tail.starts_with(pre) {
+        // Verify prefix (the length check above makes the slice in range).
+        if !bytes_eq(&tail[..pre.len()], pre) {
             continue;
         }
         let after_pre = &tail[pre.len()..];
@@ -304,11 +320,11 @@ pub(crate) fn find_dict_match(
             if after_pre[0] ^ body_offset_first_byte != word[0] {
                 return;
             }
-            if body_len > 1 && !after_pre[1..body_len].eq(&word[1..body_len]) {
+            if body_len > 1 && !bytes_eq(&after_pre[1..body_len], &word[1..body_len]) {
                 return;
             }
             // Verify the suffix.
-            if !suf.is_empty() && !after_pre[body_len..body_len + suf.len()].eq(suf) {
+            if !bytes_eq(&after_pre[body_len..body_len + suf.len()], suf) {
                 return;
             }
             let emit_len = (pre.len() + body_len + suf.len()) as u32;
