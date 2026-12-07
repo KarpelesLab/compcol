@@ -360,19 +360,6 @@ fn price_bit1(prices: &[u32; PRICE_TABLE_SIZE], prob: u16) -> u32 {
     prices[((RC_BIT_MODEL_TOTAL - prob as u32) >> PRICE_SHIFT_BITS) as usize]
 }
 
-fn bittree_price(prices: &[u32; PRICE_TABLE_SIZE], probs: &[u16], bits: u32, symbol: u32) -> u32 {
-    let mut total = 0u32;
-    let mut idx: u32 = 1;
-    let mut i = bits;
-    while i > 0 {
-        i -= 1;
-        let bit = (symbol >> i) & 1;
-        total += price_bit(prices, probs[idx as usize], bit);
-        idx = (idx << 1) | bit;
-    }
-    total
-}
-
 fn bittree_reverse_price(
     prices: &[u32; PRICE_TABLE_SIZE],
     probs: &[u16],
@@ -679,53 +666,6 @@ impl LzmaEncCore {
         }
     }
 
-    /// Price of coding a new-match distance `distance` for a match of length
-    /// `length`. Reads the live distance probabilities.
-    fn distance_price(&self, prices: &[u32; PRICE_TABLE_SIZE], length: u32, distance: u32) -> u32 {
-        let dist_state_idx =
-            (length.min(DIST_STATES as u32 + MATCH_LEN_MIN - 1) - MATCH_LEN_MIN) as usize;
-        let slot = get_dist_slot(distance);
-        let slot_base = dist_state_idx * DIST_SLOTS;
-        let mut total = bittree_price(
-            prices,
-            &self.dist_slot[slot_base..slot_base + DIST_SLOTS],
-            DIST_SLOT_BITS,
-            slot,
-        );
-
-        if slot < DIST_MODEL_START {
-            return total;
-        }
-
-        let num_direct_bits = (slot >> 1) - 1;
-        let base = (2 | (slot & 1)) << num_direct_bits;
-        let extra = distance.wrapping_sub(base);
-
-        if slot < DIST_MODEL_END {
-            let base_idx = base as usize + 1;
-            let mut idx = base_idx;
-            let mut m: u32 = 1;
-            for i in 0..num_direct_bits {
-                let bit = (extra >> i) & 1;
-                total += price_bit(prices, self.dist_special[idx], bit);
-                if bit == 0 {
-                    idx += m as usize;
-                    m += m;
-                } else {
-                    m += m;
-                    idx += m as usize;
-                }
-            }
-        } else {
-            let direct_count = num_direct_bits - ALIGN_BITS;
-            // Direct (uniform) bits cost exactly 1 bit each.
-            total += direct_count << PRICE_SHIFT_BITS;
-            let align = extra & (ALIGN_SIZE as u32 - 1);
-            total += bittree_reverse_price(prices, &self.dist_align[..], ALIGN_BITS, align);
-        }
-        total
-    }
-
     /// Emit the literal at absolute position `pos`, reading bytes from the
     /// sliding window `win` (whose first byte is absolute offset `base`).
     fn emit_literal(&mut self, win: &[u8], base: u64, pos: u64) {
@@ -981,9 +921,14 @@ struct OptNode {
     prev_pos: u32,
     /// Decision taken from `prev_pos` to here.
     decision: Decision,
-    /// State after arriving here.
+}
+
+/// The LZ state and rep distances at a node of the optimum buffer, derived
+/// from its predecessor's and its decision once the node is visited (its
+/// cheapest arrival is then final), rather than written with every arrival.
+#[derive(Clone, Copy)]
+struct NodeState {
     state: usize,
-    /// Rep distances after arriving here.
     reps: [u32; 4],
 }
 
@@ -992,6 +937,7 @@ const INFINITY_PRICE: u32 = u32::MAX;
 /// Scratch buffers for the optimal parser.
 struct Optimizer {
     opt: Vec<OptNode>,
+    st: Vec<NodeState>,
     matches: Vec<(u32, u32)>,
     decisions: Vec<Decision>,
 }
@@ -1005,6 +951,11 @@ impl Optimizer {
                     price: INFINITY_PRICE,
                     prev_pos: 0,
                     decision: Decision::Literal,
+                };
+                cap
+            ],
+            st: vec![
+                NodeState {
                     state: 0,
                     reps: [0; 4],
                 };
@@ -1016,45 +967,72 @@ impl Optimizer {
     }
 }
 
+/// Prices of every symbol of a `bits`-bit tree over `probs` (index 1 is the
+/// root), plus `add`, into `out[..1 << bits]`: one pass down the tree, each
+/// node's price being its parent's plus one bit, instead of a walk from the
+/// root per symbol.
+fn fill_tree_prices(
+    prices: &[u32; PRICE_TABLE_SIZE],
+    probs: &[u16],
+    bits: u32,
+    add: u32,
+    out: &mut [u32],
+) {
+    let n = 1usize << bits;
+    // `acc[i]`: price of reaching node `i` (`1..2n`).
+    let mut acc = [0u32; 2 * LEN_HIGH_SYMBOLS];
+    acc[1] = add;
+    for i in 1..n {
+        let p = probs[i];
+        acc[2 * i] = acc[i] + price_bit0(prices, p);
+        acc[2 * i + 1] = acc[i] + price_bit1(prices, p);
+    }
+    out[..n].copy_from_slice(&acc[n..2 * n]);
+}
+
 /// Fill `row[len_sym]` with the price of every length symbol `0..LEN_SYMBOLS`
 /// for the given length coder and `pos_state`: the choice bits plus the
 /// low/mid/high bit-tree price of each symbol. The optimal parser indexes the
 /// same `(pos_state, len)` cell many times per window, so one row build
-/// replaces hundreds of repeated bit-tree walks.
+/// replaces hundreds of repeated bit-tree walks. `high` holds the high-tree
+/// part, which does not depend on `pos_state` (see [`LenPriceCache`]).
 fn fill_len_row(
     row: &mut [u32; LEN_SYMBOLS],
     lc: &LengthCoderEnc,
     prices: &[u32; PRICE_TABLE_SIZE],
     pos_state: u32,
+    high: &[u32; LEN_HIGH_SYMBOLS],
 ) {
     let c0 = price_bit0(prices, lc.choice);
     let c1 = price_bit1(prices, lc.choice);
     let c2_0 = price_bit0(prices, lc.choice2);
-    let c2_1 = price_bit1(prices, lc.choice2);
 
     let low_base = pos_state as usize * LEN_LOW_SYMBOLS;
     let low = &lc.low[low_base..low_base + LEN_LOW_SYMBOLS];
-    for (l, cell) in row[..LEN_LOW_SYMBOLS].iter_mut().enumerate() {
-        *cell = c0 + bittree_price(prices, low, LEN_LOW_BITS, l as u32);
-    }
+    fill_tree_prices(prices, low, LEN_LOW_BITS, c0, &mut row[..LEN_LOW_SYMBOLS]);
 
     let mid_base = pos_state as usize * LEN_MID_SYMBOLS;
     let mid = &lc.mid[mid_base..mid_base + LEN_MID_SYMBOLS];
-    let mid_pref = c1 + c2_0;
-    for (l, cell) in row[LEN_LOW_SYMBOLS..LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS]
-        .iter_mut()
-        .enumerate()
-    {
-        *cell = mid_pref + bittree_price(prices, mid, LEN_MID_BITS, l as u32);
-    }
+    fill_tree_prices(
+        prices,
+        mid,
+        LEN_MID_BITS,
+        c1 + c2_0,
+        &mut row[LEN_LOW_SYMBOLS..LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS],
+    );
 
-    let hi_pref = c1 + c2_1;
-    for (l, cell) in row[LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS..]
-        .iter_mut()
-        .enumerate()
-    {
-        *cell = hi_pref + bittree_price(prices, &lc.high, LEN_HIGH_BITS, l as u32);
-    }
+    row[LEN_LOW_SYMBOLS + LEN_MID_SYMBOLS..].copy_from_slice(high);
+}
+
+/// The high-tree part of a length coder's symbol prices (with the two choice
+/// bits that lead to it), shared by every `pos_state`.
+fn fill_len_high(
+    out: &mut [u32; LEN_HIGH_SYMBOLS],
+    lc: &LengthCoderEnc,
+    prices: &[u32; PRICE_TABLE_SIZE],
+) {
+    let pref = price_bit1(prices, lc.choice) + price_bit1(prices, lc.choice2);
+    fill_tree_prices(prices, &lc.high, LEN_HIGH_BITS, pref, out);
 }
 
 /// Per-window cache of length-symbol prices, one row per `pos_state`, built
@@ -1066,6 +1044,20 @@ struct LenPriceCache {
     rep_len: Box<[[u32; LEN_SYMBOLS]; POS_STATES_MAX]>,
     match_valid: [bool; POS_STATES_MAX],
     rep_valid: [bool; POS_STATES_MAX],
+    /// High-tree parts of the rows (see [`fill_len_high`]), built with the
+    /// first row after a reset.
+    match_high: [u32; LEN_HIGH_SYMBOLS],
+    rep_high: [u32; LEN_HIGH_SYMBOLS],
+    match_high_valid: bool,
+    rep_high_valid: bool,
+    /// Distance prices, rebuilt with the length rows (see
+    /// [`Self::dist_price`]): `[len_state][distance]` for distances below
+    /// `FULL_DISTANCES`, the slot part (with the direct bits) per
+    /// `[len_state][slot]` and the align bits for the others.
+    dist_full: Box<[[u32; FULL_DISTANCES]; DIST_STATES]>,
+    dist_slot: Box<[[u32; DIST_SLOTS]; DIST_STATES]>,
+    dist_align: [u32; ALIGN_SIZE],
+    dist_valid: bool,
 }
 
 impl LenPriceCache {
@@ -1075,6 +1067,75 @@ impl LenPriceCache {
             rep_len: Box::new([[0u32; LEN_SYMBOLS]; POS_STATES_MAX]),
             match_valid: [false; POS_STATES_MAX],
             rep_valid: [false; POS_STATES_MAX],
+            match_high: [0; LEN_HIGH_SYMBOLS],
+            rep_high: [0; LEN_HIGH_SYMBOLS],
+            match_high_valid: false,
+            rep_high_valid: false,
+            dist_full: Box::new([[0u32; FULL_DISTANCES]; DIST_STATES]),
+            dist_slot: Box::new([[0u32; DIST_SLOTS]; DIST_STATES]),
+            dist_align: [0u32; ALIGN_SIZE],
+            dist_valid: false,
+        }
+    }
+
+    /// Rebuild the distance price tables from the live model.
+    fn fill_dist(&mut self, core: &LzmaEncCore, prices: &[u32; PRICE_TABLE_SIZE]) {
+        for (a, cell) in self.dist_align.iter_mut().enumerate() {
+            *cell = bittree_reverse_price(prices, &core.dist_align[..], ALIGN_BITS, a as u32);
+        }
+        for ls in 0..DIST_STATES {
+            let probs = &core.dist_slot[ls * DIST_SLOTS..(ls + 1) * DIST_SLOTS];
+            let row = &mut self.dist_slot[ls];
+            fill_tree_prices(prices, probs, DIST_SLOT_BITS, 0, row);
+            for (slot, cell) in row.iter_mut().enumerate().skip(DIST_MODEL_END as usize) {
+                *cell += ((slot as u32 >> 1) - 1 - ALIGN_BITS) << PRICE_SHIFT_BITS;
+            }
+            for d in 0..FULL_DISTANCES as u32 {
+                let slot = get_dist_slot(d);
+                let mut p = row[slot as usize];
+                if slot >= DIST_MODEL_START {
+                    let nd = (slot >> 1) - 1;
+                    let base = (2 | (slot & 1)) << nd;
+                    let extra = d - base;
+                    let mut idx = base as usize + 1;
+                    let mut m = 1usize;
+                    for i in 0..nd {
+                        let bit = (extra >> i) & 1;
+                        p += price_bit(prices, core.dist_special[idx], bit);
+                        if bit == 0 {
+                            idx += m;
+                            m += m;
+                        } else {
+                            m += m;
+                            idx += m;
+                        }
+                    }
+                }
+                self.dist_full[ls][d as usize] = p;
+            }
+        }
+        self.dist_valid = true;
+    }
+
+    /// Price of distance `dist` for a match of length `len` (the same as
+    /// `LzmaEncCore::distance_price` at the last rebuild).
+    #[inline]
+    fn dist_price(
+        &mut self,
+        core: &LzmaEncCore,
+        prices: &[u32; PRICE_TABLE_SIZE],
+        len: u32,
+        dist: u32,
+    ) -> u32 {
+        if !self.dist_valid {
+            self.fill_dist(core, prices);
+        }
+        let ls = ((len - MATCH_LEN_MIN) as usize).min(DIST_STATES - 1);
+        if (dist as usize) < FULL_DISTANCES {
+            self.dist_full[ls][dist as usize]
+        } else {
+            self.dist_slot[ls][get_dist_slot(dist) as usize & (DIST_SLOTS - 1)]
+                + self.dist_align[dist as usize & (ALIGN_SIZE - 1)]
         }
     }
 
@@ -1082,6 +1143,9 @@ impl LenPriceCache {
     fn reset(&mut self) {
         self.match_valid = [false; POS_STATES_MAX];
         self.rep_valid = [false; POS_STATES_MAX];
+        self.match_high_valid = false;
+        self.rep_high_valid = false;
+        self.dist_valid = false;
     }
 
     #[inline]
@@ -1094,7 +1158,17 @@ impl LenPriceCache {
     ) -> u32 {
         let ps = pos_state as usize;
         if !self.match_valid[ps] {
-            fill_len_row(&mut self.match_len[ps], &core.len_coder, prices, pos_state);
+            if !self.match_high_valid {
+                fill_len_high(&mut self.match_high, &core.len_coder, prices);
+                self.match_high_valid = true;
+            }
+            fill_len_row(
+                &mut self.match_len[ps],
+                &core.len_coder,
+                prices,
+                pos_state,
+                &self.match_high,
+            );
             self.match_valid[ps] = true;
         }
         self.match_len[ps][len_sym as usize]
@@ -1110,11 +1184,16 @@ impl LenPriceCache {
     ) -> u32 {
         let ps = pos_state as usize;
         if !self.rep_valid[ps] {
+            if !self.rep_high_valid {
+                fill_len_high(&mut self.rep_high, &core.rep_len_coder, prices);
+                self.rep_high_valid = true;
+            }
             fill_len_row(
                 &mut self.rep_len[ps],
                 &core.rep_len_coder,
                 prices,
                 pos_state,
+                &self.rep_high,
             );
             self.rep_valid[ps] = true;
         }
@@ -1367,6 +1446,8 @@ fn parse_window(
         price: 0,
         prev_pos: 0,
         decision: Decision::Literal,
+    };
+    opt.st[0] = NodeState {
         state: core.state,
         reps: [core.rep0, core.rep1, core.rep2, core.rep3],
     };
@@ -1406,8 +1487,28 @@ fn parse_window(
         let node = opt.opt[cur];
         let pos = start + cur as u64;
         let out_pos = core.output_pos + cur as u64;
-        let state = node.state;
-        let reps = node.reps;
+        if cur > 0 {
+            let from = opt.st[node.prev_pos as usize];
+            opt.st[cur] = match node.decision {
+                Decision::Literal => NodeState {
+                    state: state_after_literal(from.state),
+                    reps: from.reps,
+                },
+                Decision::ShortRep => NodeState {
+                    state: state_after_short_rep(from.state),
+                    reps: from.reps,
+                },
+                Decision::Match(d, _) => NodeState {
+                    state: state_after_match(from.state),
+                    reps: [d, from.reps[0], from.reps[1], from.reps[2]],
+                },
+                Decision::Rep(i, _) => NodeState {
+                    state: state_after_rep(from.state),
+                    reps: reorder_reps(from.reps, i),
+                },
+            };
+        }
+        let NodeState { state, reps } = opt.st[cur];
         let pos_state = (out_pos as u32) & core.pos_mask;
         let im_idx = state * POS_STATES_MAX + pos_state as usize;
         // Longest match (rep or new) seen at this position; drives the
@@ -1437,8 +1538,6 @@ fn parse_window(
                     price: np,
                     prev_pos: cur as u32,
                     decision: Decision::Literal,
-                    state: state_after_literal(state),
-                    reps,
                 };
                 if to > reached {
                     reached = to;
@@ -1471,8 +1570,6 @@ fn parse_window(
                         price: np,
                         prev_pos: cur as u32,
                         decision: Decision::ShortRep,
-                        state: state_after_short_rep(state),
-                        reps,
                     };
                     if to > reached {
                         reached = to;
@@ -1485,14 +1582,12 @@ fn parse_window(
             if rlen > best_here {
                 best_here = rlen;
             }
-            let rep_new_reps = reorder_reps(reps, rep_idx);
             let choice = match_flag + snap.rep_choice_price(state, rep_idx);
             let rep0_long = if rep_idx == 0 {
                 snap.is_rep0_long(im_idx, 1)
             } else {
                 0
             };
-            let st_after = state_after_rep(state);
             let cap = (limit - cur) as u32;
             let maxr = rlen.min(cap);
             let mut l = MATCH_LEN_MIN;
@@ -1505,8 +1600,6 @@ fn parse_window(
                         price: np,
                         prev_pos: cur as u32,
                         decision: Decision::Rep(rep_idx, l),
-                        state: st_after,
-                        reps: rep_new_reps,
                     };
                     if to > reached {
                         reached = to;
@@ -1522,9 +1615,15 @@ fn parse_window(
                 best_here = longest;
             }
             let match_choice = match_flag + snap.is_rep(state, 0);
-            let st_after = state_after_match(state);
             let cap = (limit - cur) as u32;
             let mut prev_len = MATCH_LEN_MIN - 1;
+            // Lengths a rep0 match also covers are almost always cheaper
+            // as the rep: new matches start past it (as in the LZMA SDK).
+            let rep0_floor = if rep_lens[0] >= MATCH_LEN_MIN {
+                rep_lens[0] + 1
+            } else {
+                0
+            };
             let nmatches = opt.matches.len();
             for mi in 0..nmatches {
                 let (mlen, mdist) = opt.matches[mi];
@@ -1537,14 +1636,14 @@ fn parse_window(
                 // common case) needs a single dist-slot bittree walk instead of
                 // one per length. This recompute was ~20% of the realistic-input
                 // profile.
-                let mut l = (prev_len + 1).max(MATCH_LEN_MIN);
+                let mut l = (prev_len + 1).max(MATCH_LEN_MIN).max(rep0_floor);
                 let mut dist_state = usize::MAX;
                 let mut dist_price = 0u32;
                 while l <= band_end {
                     let len_price = lpc.match_price(core, prices, pos_state, l - MATCH_LEN_MIN);
                     let ds = ((l - MATCH_LEN_MIN) as usize).min(DIST_STATES - 1);
                     if ds != dist_state {
-                        dist_price = core.distance_price(prices, l, mdist);
+                        dist_price = lpc.dist_price(core, prices, l, mdist);
                         dist_state = ds;
                     }
                     let np = node
@@ -1552,13 +1651,10 @@ fn parse_window(
                         .saturating_add(match_choice + len_price + dist_price);
                     let to = cur + l as usize;
                     if np < opt.opt[to].price {
-                        let new_reps = [mdist, reps[0], reps[1], reps[2]];
                         opt.opt[to] = OptNode {
                             price: np,
                             prev_pos: cur as u32,
                             decision: Decision::Match(mdist, l),
-                            state: st_after,
-                            reps: new_reps,
                         };
                         if to > reached {
                             reached = to;
