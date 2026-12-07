@@ -48,6 +48,12 @@ use super::{
 /// Size of one literal coder's probability set.
 const LIT_CODER_SIZE: usize = 0x300;
 
+/// Slots one literal coder takes in the decoder's table: its probabilities
+/// padded to a power of two, so that the tree walks (which load both
+/// children of a node before its bit is known, the last step's beyond the
+/// coder's end) index it with a mask instead of a bounds check.
+const LIT_STRIDE: usize = 0x400;
+
 /// Smallest step the lazily grown window buffer is extended by.
 const DICT_GROW_MIN: usize = 4096;
 
@@ -271,7 +277,8 @@ pub(crate) struct Limits {
 /// packet not yet written for lack of room.
 pub(crate) struct LzmaDec {
     probs: Box<Probs>,
-    lit: Vec<u16>,
+    /// One [`LIT_STRIDE`]-slot set per literal context.
+    lit: Vec<[u16; LIT_STRIDE]>,
     lc: u32,
     lp_mask: u32,
     pb_mask: u32,
@@ -307,7 +314,6 @@ impl LzmaDec {
             pending_lit: None,
         };
         d.set_props(props);
-        d.lit.iter_mut().for_each(|p| *p = PROB_INIT);
         d
     }
 
@@ -317,9 +323,9 @@ impl LzmaDec {
         self.lc = props.lc;
         self.lp_mask = (1u32 << props.lp) - 1;
         self.pb_mask = (1u32 << props.pb) - 1;
-        let lit_size = LIT_CODER_SIZE << (props.lc + props.lp);
-        if self.lit.len() != lit_size {
-            self.lit = vec![PROB_INIT; lit_size];
+        let coders = 1usize << (props.lc + props.lp);
+        if self.lit.len() != coders {
+            self.lit = vec![[PROB_INIT; LIT_STRIDE]; coders];
         }
     }
 
@@ -327,7 +333,9 @@ impl LzmaDec {
     #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
     pub fn reset_state(&mut self) {
         *self.probs = Probs::INIT;
-        self.lit.iter_mut().for_each(|p| *p = PROB_INIT);
+        self.lit
+            .iter_mut()
+            .for_each(|c| c[..LIT_CODER_SIZE].fill(PROB_INIT));
         self.state = 0;
         self.reps = [0; 4];
         self.pending_len = 0;
@@ -436,7 +444,7 @@ impl LzmaDec {
         let lp_mask = self.lp_mask;
         let pb_mask = self.pb_mask;
         let p: &mut Probs = &mut self.probs;
-        let lit: &mut [u16] = &mut self.lit;
+        let lit: &mut [[u16; LIT_STRIDE]] = &mut self.lit;
         let mut pending_lit = None;
         let mut pending_len = 0u32;
 
@@ -493,37 +501,36 @@ impl LzmaDec {
                 }
             }};
         }
-        // The same without a branch on the result, for bits that are hard
-        // to predict (literals, tree bits).
-        macro_rules! bitsel {
-            ($prob:expr) => {{
-                normalize!();
-                let pr = $prob as u32;
+        // The arithmetic of one branch-free bit with probability `pr`
+        // (normalized already): updates `range` and `code`, gives the bit
+        // and the updated probability. The update is the usual one written
+        // as a single shift: with `t` = 0 after a 1 and
+        // `RC_BIT_MODEL_TOTAL - (1 << RC_MOVE_BITS) + 1` after a 0,
+        // `pr - (pr - t) / 32` (rounding toward minus infinity) is
+        // `pr - pr / 32`, resp. `pr + (RC_BIT_MODEL_TOTAL - pr) / 32`.
+        macro_rules! sel_step {
+            ($pr:expr) => {{
+                let pr: u32 = $pr;
                 let bound = (range >> RC_BIT_MODEL_TOTAL_BITS) * pr;
-                let bit = (code >= bound) as u32;
-                let mask = bit.wrapping_neg();
-                range = (bound & !mask) | (range.wrapping_sub(bound) & mask);
-                code = code.wrapping_sub(bound & mask);
-                let up = pr + ((RC_BIT_MODEL_TOTAL - pr) >> RC_MOVE_BITS);
-                let down = pr - (pr >> RC_MOVE_BITS);
-                $prob = ((up & !mask) | (down & mask)) as u16;
-                bit
+                let (c1, zero) = code.overflowing_sub(bound);
+                let r1 = range.wrapping_sub(bound);
+                range = if zero { bound } else { r1 };
+                code = if zero { code } else { c1 };
+                let t = if zero { PROB_ZERO_BIAS } else { 0 };
+                let np = (pr as i32 - ((pr as i32 - t) >> RC_MOVE_BITS)) as u16;
+                (!zero as u32, np)
             }};
         }
-        // `bitsel!` with the probability's value `$pr` already loaded;
-        // the updated value is stored to `$slot`.
+        // One probability-coded bit without a branch on the result, for
+        // bits that are hard to predict (literals, tree bits), with the
+        // probability's value `$pr` already loaded; the updated value is
+        // stored to `$slot`.
         macro_rules! bitsel_p {
             ($pr:expr, $slot:expr) => {{
                 normalize!();
                 let pr: u32 = $pr;
-                let bound = (range >> RC_BIT_MODEL_TOTAL_BITS) * pr;
-                let bit = (code >= bound) as u32;
-                let mask = bit.wrapping_neg();
-                range = (bound & !mask) | (range.wrapping_sub(bound) & mask);
-                code = code.wrapping_sub(bound & mask);
-                let up = pr + ((RC_BIT_MODEL_TOTAL - pr) >> RC_MOVE_BITS);
-                let down = pr - (pr >> RC_MOVE_BITS);
-                $slot = ((up & !mask) | (down & mask)) as u16;
+                let (bit, np) = sel_step!(pr);
+                $slot = np;
                 bit
             }};
         }
@@ -542,7 +549,7 @@ impl LzmaDec {
                     let p1 = arr[(base + 2 * i + 1) & $mask] as u32;
                     let b = bitsel_p!(pr, arr[(base + i) & $mask]) as usize;
                     i = 2 * i + b;
-                    pr = if b != 0 { p1 } else { p0 };
+                    pr = sel(b != 0, p1, p0);
                 }
                 i - (1 << $bits)
             }};
@@ -610,13 +617,12 @@ impl LzmaDec {
                 if bit!(p.is_match[sp]) == 0 {
                     // ── literal ──
                     let ctx = (((ppos & lp_mask) << lc) + (prev >> (8 - lc))) as usize;
-                    let base = ctx * LIT_CODER_SIZE;
-                    let Some(probs) = lit.get_mut(base..base + LIT_CODER_SIZE) else {
+                    let Some(probs) = lit.get_mut(ctx) else {
                         fail!(Error::Corrupt);
                     };
                     let sym;
                     if state < LIT_STATES {
-                        sym = tree!(*probs, 0, 0x3FF, 8) as u32 | 0x100;
+                        sym = tree!(*probs, 0, LIT_STRIDE - 1, 8) as u32 | 0x100;
                     } else {
                         if rep0 as usize >= valid!() {
                             fail!(Error::Corrupt);
@@ -630,21 +636,21 @@ impl LzmaDec {
                         let mut offs = 0x100u32;
                         let mut mbit = (mb0 << 1) & offs;
                         let mut idx = (offs + mbit + s) as usize;
-                        let mut pr = probs[idx] as u32;
+                        let mut pr = probs[idx & (LIT_STRIDE - 1)] as u32;
                         for k in 2..=9u32 {
                             let mb = mb0 << k;
                             let offs0 = offs & !mbit;
                             let offs1 = offs & mbit;
                             let i0 = (offs0 + (mb & offs0) + 2 * s) as usize;
                             let i1 = (offs1 + (mb & offs1) + 2 * s + 1) as usize;
-                            let p0 = probs[i0.min(LIT_CODER_SIZE - 1)] as u32;
-                            let p1 = probs[i1.min(LIT_CODER_SIZE - 1)] as u32;
-                            let b = bitsel_p!(pr, probs[idx]);
+                            let p0 = probs[i0 & (LIT_STRIDE - 1)] as u32;
+                            let p1 = probs[i1 & (LIT_STRIDE - 1)] as u32;
+                            let b = bitsel_p!(pr, probs[idx & (LIT_STRIDE - 1)]);
                             s = 2 * s + b;
-                            offs = if b != 0 { offs1 } else { offs0 };
+                            offs = sel(b != 0, offs1, offs0);
                             mbit = mb & offs;
-                            idx = if b != 0 { i1 } else { i0 };
-                            pr = if b != 0 { p1 } else { p0 };
+                            idx = sel(b != 0, i1, i0);
+                            pr = sel(b != 0, p1, p0);
                         }
                         sym = s;
                     }
@@ -697,13 +703,20 @@ impl LzmaDec {
                         if slot < DIST_MODEL_END {
                             // Reverse bit tree; `i` runs from `base + 1`
                             // and the distance bits accumulate inside it.
+                            // As in `tree!`, the next probability is
+                            // loaded for both outcomes (b = 0: `i += m`;
+                            // b = 1: `i += 2 * m`).
+                            let ds = &mut p.dist_special;
                             let mut i = base as usize + 1;
                             let mut m = 1usize;
+                            let mut pr = ds[i & 127] as u32;
                             for _ in 0..nd {
-                                let b = bitsel!(p.dist_special[i & 127]) as usize;
+                                let p0 = ds[(i + m) & 127] as u32;
+                                let p1 = ds[(i + 2 * m) & 127] as u32;
+                                let b = bitsel_p!(pr, ds[i & 127]) != 0;
+                                i += sel(b, 2 * m, m);
+                                pr = sel(b, p1, p0);
                                 m <<= 1;
-                                // b = 0: i += m_old; b = 1: i += m_new.
-                                i += m >> (1 - b);
                             }
                             (i - m) as u32
                         } else {
@@ -714,15 +727,20 @@ impl LzmaDec {
                                 normalize!();
                                 range >>= 1;
                                 let t = code.wrapping_sub(range);
-                                let mask = (t as i32 >> 31) as u32;
-                                code = (code & mask) | (t & !mask);
-                                direct = (direct << 1) | (!mask & 1);
+                                let zero = (t as i32) < 0;
+                                code = sel(zero, code, t);
+                                direct = (direct << 1) | !zero as u32;
                             }
+                            let da = &mut p.dist_align;
                             let mut i = 1usize;
                             let mut a = 0u32;
+                            let mut pr = da[1] as u32;
                             for k in 0..ALIGN_BITS {
-                                let b = bitsel!(p.dist_align[i & 15]);
+                                let p0 = da[(2 * i) & 15] as u32;
+                                let p1 = da[(2 * i + 1) & 15] as u32;
+                                let b = bitsel_p!(pr, da[i & 15]);
                                 i = (i << 1) | b as usize;
+                                pr = sel(b != 0, p1, p0);
                                 a |= b << k;
                             }
                             base.wrapping_add(direct << ALIGN_BITS).wrapping_add(a)
@@ -797,6 +815,16 @@ impl LzmaDec {
         result
     }
 }
+
+/// `if c { a } else { b }`, compiled without a branch: for the outcomes of
+/// decoded bits, which a branch predictor cannot guess.
+#[inline(always)]
+fn sel<T>(c: bool, a: T, b: T) -> T {
+    core::hint::select_unpredictable(c, a, b)
+}
+
+/// See `sel_step!` in [`LzmaDec::run`].
+const PROB_ZERO_BIAS: i32 = (RC_BIT_MODEL_TOTAL - (1 << RC_MOVE_BITS) + 1) as i32;
 
 /// Input bytes the fast copy of the packet code needs left unread: more
 /// than one packet can read (21, see `IN_REQUIRED` of the LZMA2 decoder).
