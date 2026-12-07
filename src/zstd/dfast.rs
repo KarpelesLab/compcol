@@ -80,26 +80,6 @@ impl DoubleFast {
         }
     }
 
-    #[inline(always)]
-    fn hl(&self, v: u64) -> usize {
-        (v.wrapping_mul(PRIME8) >> self.long_shift) as usize
-    }
-
-    #[inline(always)]
-    fn hs(&self, v: u64) -> usize {
-        ((v << 24).wrapping_mul(PRIME5) >> self.short_shift) as usize
-    }
-
-    /// Record position `p` (which must have 8 bytes after it) in both tables.
-    #[inline(always)]
-    fn insert(&mut self, buf: &[u8], p: usize) {
-        let v = read8(buf, p);
-        let hl = self.hl(v);
-        let hs = self.hs(v);
-        self.long[hl] = p as u32;
-        self.short[hs] = p as u32;
-    }
-
     /// Parse `buf[start..]` (with `buf[..start]` as match history) into
     /// sequences and literals appended to `out`, updating the repeat offsets
     /// `reps` as the decoder will. No match reaches back more than
@@ -113,6 +93,35 @@ impl DoubleFast {
         max_dist: usize,
         out: &mut SeqStore,
     ) -> usize {
+        // The levels' table sizes, as constants: the hashes then shift by a
+        // constant and index the tables without a bounds check.
+        match (64 - self.long_shift, 64 - self.short_shift) {
+            (16, 15) => self.parse_with::<16, 15>(buf, start, reps, max_dist, out),
+            (17, 16) => self.parse_with::<17, 16>(buf, start, reps, max_dist, out),
+            _ => self.parse_with::<0, 0>(buf, start, reps, max_dist, out),
+        }
+    }
+
+    /// [`Self::parse`] with tables of `1 << LONG` and `1 << SHORT` entries,
+    /// or of the sizes the matcher was built with if those are 0.
+    #[inline(always)]
+    fn parse_with<const LONG: u32, const SHORT: u32>(
+        &mut self,
+        buf: &[u8],
+        start: usize,
+        reps: &mut [u32; 3],
+        max_dist: usize,
+        out: &mut SeqStore,
+    ) -> usize {
+        let (long_shift, short_shift) = if LONG == 0 {
+            (self.long_shift, self.short_shift)
+        } else {
+            (64 - LONG, 64 - SHORT)
+        };
+        let long = &mut self.long[..1 << (64 - long_shift)];
+        let short = &mut self.short[..1 << (64 - short_shift)];
+        let hl = |v: u64| (v.wrapping_mul(PRIME8) >> long_shift) as usize;
+        let hs = |v: u64| ((v << 24).wrapping_mul(PRIME5) >> short_shift) as usize;
         let n = buf.len();
         if n < start + 16 {
             return start;
@@ -150,16 +159,16 @@ impl DoubleFast {
             }
             let v0 = read8(buf, ip);
             let v1 = read8(buf, ip1);
-            let (hl0, hs0) = (self.hl(v0), self.hs(v0));
-            let (hl1, hs1) = (self.hl(v1), self.hs(v1));
-            let cl0 = self.long[hl0] as usize;
-            let cs0 = self.short[hs0] as usize;
-            self.long[hl0] = ip as u32;
-            self.short[hs0] = ip as u32;
-            let cl1 = self.long[hl1] as usize;
-            let cs1 = self.short[hs1] as usize;
-            self.long[hl1] = ip1 as u32;
-            self.short[hs1] = ip1 as u32;
+            let (hl0, hs0) = (hl(v0), hs(v0));
+            let (hl1, hs1) = (hl(v1), hs(v1));
+            let cl0 = long[hl0] as usize;
+            let cs0 = short[hs0] as usize;
+            long[hl0] = ip as u32;
+            short[hs0] = ip as u32;
+            let cl1 = long[hl1] as usize;
+            let cs1 = short[hs1] as usize;
+            long[hl1] = ip1 as u32;
+            short[hs1] = ip1 as u32;
 
             // The match's position, its source, and how many of its bytes
             // are known to agree. Long candidates come before short ones,
@@ -204,11 +213,14 @@ impl DoubleFast {
                     break 'search;
                 }
                 // Index a couple of positions inside the match.
-                self.insert(buf, s + 2);
-                self.insert(buf, ip - 2);
+                for at in [s + 2, ip - 2] {
+                    let v = read8(buf, at);
+                    long[hl(v)] = at as u32;
+                    short[hs(v)] = at as u32;
+                }
                 let v = read8(buf, ip - 1);
-                let hs = self.hs(v);
-                self.short[hs] = (ip - 1) as u32;
+                let hs = hs(v);
+                short[hs] = (ip - 1) as u32;
 
                 // An immediate repeat with the second offset (literal run 0,
                 // so it codes as repeat 1) is taken straight away.
