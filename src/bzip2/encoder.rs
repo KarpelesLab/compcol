@@ -405,27 +405,26 @@ impl Encoder {
         }
 
         // The post-MTF symbol stream, group by group, using the
-        // selector for each group's table.
-        let mut group_idx = 0usize;
-        let mut i = 0usize;
-        while i < symbols.len() {
-            let end = (i + 50).min(symbols.len());
-            let sel = selectors[group_idx] as usize;
-            let lens = &tables[sel];
-            let cds = &codes[sel];
-            for &s in &symbols[i..end] {
-                let len = lens[s as usize] as u32;
-                let code = cds[s as usize];
-                bw.write_bits(len, code);
+        // selector for each group's table. Each table's codes are
+        // packed with their lengths, the length in the top byte.
+        let packed: Vec<u32> = tables
+            .iter()
+            .zip(&codes)
+            .flat_map(|(lens, cds)| {
+                lens.iter()
+                    .zip(cds)
+                    .map(|(&l, &c)| (u32::from(l) << 24) | c)
+            })
+            .collect();
+        // At most 17 bits a symbol.
+        bw.reserve(symbols.len() * 17 / 8 + 8);
+        for (&sel, group) in selectors.iter().zip(symbols.chunks(HUFF_GROUP_SIZE)) {
+            let table = &packed[sel as usize * alpha_size..][..alpha_size];
+            for &s in group {
+                let e = table[s as usize];
+                bw.put(e >> 24, u64::from(e & 0x00FF_FFFF));
             }
-            group_idx += 1;
-            i = end;
         }
-        // tables, codes, selectors no longer needed; let the borrow
-        // end before we move on to the next block.
-        drop(tables);
-        drop(codes);
-        drop(selectors);
     }
 
     /// Drain currently-pending bytes from `self.out` into `output`.
@@ -576,63 +575,61 @@ fn optimize_tables(
     let mut selectors = vec![0u8; num_groups];
 
     // ── Refinement passes ─────────────────────────────────────────
+    //
+    // Per-table frequencies, table `t` in `freq[t * alpha_size..]`.
+    let mut freq = vec![0u32; num_tables * alpha_size];
+    // The tables' code lengths transposed and packed, 16 bits a table:
+    // tables 0..=3 in the first word of a symbol's pair, 4 and 5 in the
+    // second. One pass over a group then scores it under every table at
+    // once, two additions a symbol (libbzip2 packs its costs the same
+    // way). A group costs at most 50 * 17 bits, so no lane overflows.
+    // Unused table slots stay 0 and are never chosen.
+    let mut packed = vec![[0u64; 2]; alpha_size];
     for _iter in 0..HUFF_N_ITERS {
-        // Per-table accumulated frequencies for this pass.
-        let mut table_freq: Vec<Vec<u32>> = vec![vec![0u32; alpha_size]; num_tables];
-        // The tables' code lengths transposed, six per symbol, so one
-        // pass over a group scores it under every table at once (what
-        // libbzip2 does with its packed `len_pack`). Unused table slots
-        // stay 0 and are never chosen.
-        let mut lens_by_sym = vec![[0u16; 6]; alpha_size];
-        for (t, lens) in tables.iter().enumerate() {
-            for (row, &l) in lens_by_sym.iter_mut().zip(lens) {
-                row[t] = l as u16;
+        freq.fill(0);
+        for (sym, row) in packed.iter_mut().enumerate() {
+            let mut w = [0u64; 2];
+            for (t, lens) in tables.iter().enumerate() {
+                w[t / 4] |= u64::from(lens[sym]) << (16 * (t % 4));
             }
+            *row = w;
         }
 
         // For each group: score it under every table, pick the cheapest,
         // record the selector, and fold the group's symbols into the
-        // winning table's frequency accumulator.
-        let mut g = 0usize;
-        let mut group_idx = 0usize;
-        while g < symbols.len() {
-            let end = (g + HUFF_GROUP_SIZE).min(symbols.len());
-            let group = &symbols[g..end];
-
-            // Cost of coding this group under each table (at most
-            // 50 * 20 bits, so u16 cannot overflow).
-            let mut cost = [0u16; 6];
+        // winning table's frequencies.
+        for (sel, group) in selectors
+            .iter_mut()
+            .zip(symbols.chunks(HUFF_GROUP_SIZE))
+        {
+            let (mut lo, mut hi) = (0u64, 0u64);
             for &s in group {
-                let row = &lens_by_sym[s as usize];
-                for t in 0..6 {
-                    cost[t] += row[t];
-                }
+                let [a, b] = packed[s as usize];
+                lo += a;
+                hi += b;
             }
+            let cost = [lo, lo >> 16, lo >> 32, lo >> 48, hi, hi >> 16];
             // The first cheapest table wins ties, as in libbzip2.
             let mut best_table = 0usize;
             let mut best_cost = u16::MAX;
             for (t, &c) in cost[..num_tables].iter().enumerate() {
-                if c < best_cost {
-                    best_cost = c;
+                if (c as u16) < best_cost {
+                    best_cost = c as u16;
                     best_table = t;
                 }
             }
-
-            selectors[group_idx] = best_table as u8;
-            let acc = &mut table_freq[best_table];
+            *sel = best_table as u8;
+            let acc = &mut freq[best_table * alpha_size..][..alpha_size];
             for &s in group {
                 acc[s as usize] += 1;
             }
-
-            group_idx += 1;
-            g = end;
         }
 
         // Rebuild each table from the frequencies of the groups assigned
         // to it. A table with no assigned groups keeps coverage via the
         // `+1` floor inside `build_canonical_lengths`.
-        for (t, freq) in table_freq.iter().enumerate() {
-            tables[t] = build_canonical_lengths(freq, MAX_CODE_LEN);
+        for (t, f) in freq.chunks_exact(alpha_size).enumerate() {
+            tables[t] = build_canonical_lengths(f, MAX_CODE_LEN);
         }
     }
 

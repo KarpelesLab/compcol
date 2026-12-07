@@ -143,9 +143,12 @@ impl<'a> BitReader<'a> {
 }
 
 /// MSB-first bit writer accumulating into an output `Vec<u8>`.
+///
+/// Bits gather in a 64-bit accumulator and leave it 32 at a time.
 pub(crate) struct BitWriter {
     out: Vec<u8>,
-    /// The `nbits` (0..=7) bits not yet in a whole byte, in the low end.
+    /// The `nbits` (0..=31 between writes) bits not yet in `out`, in the
+    /// low end; the bits above them are stale.
     acc: u64,
     nbits: u32,
     /// Width of the most recent write; see [`take_settled`](Self::take_settled).
@@ -169,17 +172,37 @@ impl BitWriter {
     }
 
     /// Write `n` bits (1..=32) of `v`, MSB-first.
-    #[inline]
+    #[inline(always)]
     pub(crate) fn write_bits(&mut self, n: u32, v: u32) {
         debug_assert!((1..=32).contains(&n));
-        self.acc = (self.acc << n) | (v as u64 & ((1u64 << n) - 1));
+        self.put(n, v as u64 & ((1u64 << n) - 1));
+    }
+
+    /// Write the `n` (1..=32) bits of `v`, which has no bits above them.
+    #[inline(always)]
+    pub(crate) fn put(&mut self, n: u32, v: u64) {
+        debug_assert!(v >> n == 0);
+        self.acc = (self.acc << n) | v;
         self.nbits += n;
+        if self.nbits >= 32 {
+            self.nbits -= 32;
+            let word = (self.acc >> self.nbits) as u32;
+            self.out.extend_from_slice(&word.to_be_bytes());
+        }
+        self.last_n = n;
+    }
+
+    /// Make room for `bytes` more output bytes.
+    pub(crate) fn reserve(&mut self, bytes: usize) {
+        self.out.reserve(bytes);
+    }
+
+    /// Move the whole bytes of the accumulator to `out`.
+    fn spill(&mut self) {
         while self.nbits >= 8 {
             self.nbits -= 8;
             self.out.push((self.acc >> self.nbits) as u8);
         }
-        self.acc &= (1u64 << self.nbits) - 1;
-        self.last_n = n;
     }
 
     /// Write a 48-bit field (used for the bzip2 block and stream magic
@@ -195,6 +218,7 @@ impl BitWriter {
     /// Flush any in-flight bits, padding the final byte with zeros at
     /// the LSB end (as bzip2 specifies for its end-of-stream alignment).
     pub(crate) fn align_to_byte(&mut self) {
+        self.spill();
         if self.nbits > 0 {
             self.out.push((self.acc << (8 - self.nbits)) as u8);
             self.acc = 0;
@@ -209,13 +233,16 @@ impl BitWriter {
     /// has output `(T - last_n) / 8` bytes. Holding back the same lets
     /// each block and flush hand out exactly the bytes libbzip2 does.
     pub(crate) fn take_settled(&mut self, dst: &mut Vec<u8>) {
+        self.spill();
         let pending = self.out.len() * 8 + self.nbits as usize;
         let settled = pending.saturating_sub(self.last_n as usize) / 8;
-        dst.extend(self.out.drain(..settled));
+        dst.extend_from_slice(&self.out[..settled]);
+        self.out.drain(..settled);
     }
 
     /// Move every whole byte to `dst` (after `align_to_byte`, all of them).
     pub(crate) fn take_all(&mut self, dst: &mut Vec<u8>) {
+        self.spill();
         dst.append(&mut self.out);
     }
 
