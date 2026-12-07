@@ -1,12 +1,17 @@
 //! Single-table "fast" match finder for level 1 and the negative levels.
 //!
-//! One direct-mapped table of positions keyed on a hash of the next six
+//! One direct-mapped table of positions keyed on a hash of the next eight
 //! bytes; each probed position looks there once and checks the most recent
 //! repeat offset one byte ahead. Nothing else is searched: no second table,
 //! no chains, no lazy step. A miss moves on by a stride that grows with the
 //! length of the current literal run (and with the acceleration of the
 //! negative levels), so incompressible input is crossed quickly. Only a
 //! couple of positions inside each match are recorded.
+//!
+//! Keying on eight bytes makes the table hold the starts of the longer
+//! repeats: the matches found are fewer and longer than with a shorter key,
+//! which costs little ratio (the table is the larger for it) and saves the
+//! per-sequence work of the many short ones.
 //!
 //! This is the cheapest parse that still finds most of the repetition in
 //! text; [`crate::zstd::dfast`] spends roughly twice the work per position
@@ -19,10 +24,10 @@ use crate::zstd::encoder::{SeqStore, assign_offset};
 use crate::zstd::matcher::MAX_MATCH;
 
 /// log2 of the table's entry count.
-const HASH_LOG: u32 = 14;
+const HASH_LOG: u32 = 15;
 const TABLE_LEN: usize = 1 << HASH_LOG;
 
-const PRIME6: u64 = 0xCF1B_BCDC_B7A5_6463;
+const PRIME8: u64 = 0xCF1B_BCDC_B7A5_6463;
 
 /// The position table. Entries are positions in the encoder's window
 /// buffer; each is only a hint, confirmed by comparing bytes before use.
@@ -51,10 +56,10 @@ fn read4(b: &[u8], i: usize) -> u32 {
     u32::from_le_bytes(w)
 }
 
-/// Hash of the low six bytes of `v`; always `< TABLE_LEN`.
+/// Hash of the eight bytes of `v`; always `< TABLE_LEN`.
 #[inline(always)]
-fn hash6(v: u64) -> usize {
-    ((v << 16).wrapping_mul(PRIME6) >> (64 - HASH_LOG)) as usize
+fn hash8(v: u64) -> usize {
+    (v.wrapping_mul(PRIME8) >> (64 - HASH_LOG)) as usize
 }
 
 impl Fast {
@@ -155,7 +160,7 @@ impl Fast {
                     break;
                 }
                 let v0 = read8(buf, ip);
-                let h0 = hash6(v0);
+                let h0 = hash8(v0);
                 let c0 = table[h0] as usize;
                 table[h0] = ip as u32;
                 if ip >= r0_from && read4(buf, ip + 1 - rp[0] as usize) == (v0 >> 8) as u32 {
@@ -181,8 +186,8 @@ impl Fast {
                 } else {
                     (read8(buf, ip), read8(buf, ip1))
                 };
-                let h0 = hash6(v0);
-                let h1 = hash6(v1);
+                let h0 = hash8(v0);
+                let h1 = hash8(v1);
                 let c0 = table[h0] as usize;
                 table[h0] = ip as u32;
                 let c1 = table[h1] as usize;
@@ -222,8 +227,8 @@ impl Fast {
                 // Index a position near the start of the match and one just
                 // before its end, so the next repetition of this stretch is
                 // found.
-                table[hash6(read8(buf, s + 2))] = (s + 2) as u32;
-                table[hash6(read8(buf, ip - 2))] = (ip - 2) as u32;
+                table[hash8(read8(buf, s + 2))] = (s + 2) as u32;
+                table[hash8(read8(buf, ip - 2))] = (ip - 2) as u32;
 
                 // An immediate repeat with the second offset (literal run
                 // 0, so it codes as repeat 1 and swaps the first two
