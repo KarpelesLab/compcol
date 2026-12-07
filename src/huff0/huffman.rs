@@ -101,8 +101,8 @@ impl HuffTable {
     /// be a bare start marker.
     pub fn decode_stream(&self, data: &[u8], out: &mut [u8]) -> Result<(), Error> {
         let mut b = BackBits::new(data)?;
-        let mut chunks = out.chunks_exact_mut(SYMS_PER_RELOAD);
-        for chunk in &mut chunks {
+        let (chunks, rest) = out.as_chunks_mut::<SYMS_PER_RELOAD>();
+        for chunk in chunks {
             if b.pos < 8 {
                 // Near the start of the stream: finish symbol by symbol.
                 for o in chunk.iter_mut() {
@@ -115,7 +115,7 @@ impl HuffTable {
                 *o = self.step_fast(&mut b);
             }
         }
-        for o in chunks.into_remainder() {
+        for o in rest {
             *o = self.step_checked(&mut b)?;
         }
         if !b.finished() {

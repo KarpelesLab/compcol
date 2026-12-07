@@ -5,8 +5,10 @@
 //!
 //! - `RLE_Block` (Block_Type=1) when every byte of the pending block is the
 //!   same — costs just one payload byte regardless of block size.
-//! - `Compressed_Block` (Block_Type=2): runs the hash-chain LZ77 matcher
-//!   ([`crate::zstd::matcher`]) to produce literals + sequences. Literals are
+//! - `Compressed_Block` (Block_Type=2): runs the LZ77 match finder — the
+//!   double-fast one ([`crate::zstd::dfast`]) at levels 3 and below, the
+//!   hash-chain one ([`crate::zstd::matcher`]) above — to produce
+//!   literals and sequences. Literals are
 //!   coded as `Compressed_Literals_Block` (fresh canonical Huffman tree
 //!   built per block, encoded via direct nibble-packed weight encoding) or
 //!   `Treeless_Literals_Block` (reusing the previous block's tree when its
@@ -89,8 +91,10 @@ const BLOCK_SIZE: usize = 128 * 1024;
 ///   so the more negative the level, the faster the encoder gets through
 ///   poorly-compressible input and the lower the ratio.
 /// - `0` means "default" (level 3), as in libzstd.
-/// - Levels 1..=3 use a small chain budget and short "nice match" cutoff for
-///   maximum throughput (zstd's `fast`/`dfast` strategies, approximated).
+/// - Levels 1..=3 use a "double fast" match finder (zstd's `dfast`
+///   strategy): two position tables keyed on the next 8 and 5 bytes, one
+///   probe each per position and no chains, plus a repeat-offset probe.
+///   Higher levels use bigger tables.
 /// - Levels 4..=9 grow the chain budget and nice cutoff to find better
 ///   matches at a moderate CPU cost (`greedy`/`lazy`/`lazy2` territory).
 /// - Levels 10..=19 walk deep chains and use a very high nice cutoff
@@ -182,9 +186,10 @@ impl LevelParams {
     /// Clamp `level` to [`MIN_LEVEL`]`..=`[`MAX_LEVEL`] and expand to
     /// match-finder tuning. The table broadly tracks zstd's reference presets
     /// but doesn't try to reproduce them exactly — the strategy here is
-    /// hash-chain greedy parsing at low levels and hash-chain lazy parsing at
-    /// level ≥ 4. Repeat-offset checks fire at every level (they're cheap
-    /// enough that even level 1 can afford them). `0` is the default level; a
+    /// double-fast greedy parsing at levels ≤ 3, hash-chain lazy parsing
+    /// from level 4 and an optimal parse from level 13. Repeat-offset
+    /// checks fire at every level (they're cheap enough that even level 1
+    /// can afford them). `0` is the default level; a
     /// negative level is level 1 with an acceleration of `-level`, as in
     /// libzstd.
     pub(crate) fn from_level(level: i32) -> Self {

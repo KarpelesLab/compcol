@@ -29,7 +29,9 @@
 //!     - `RLE_Block` (Block_Type=1) when every byte in the block is identical
 //!       (single payload byte; biggest win on long zero/one-byte runs).
 //!     - `Compressed_Block` (Block_Type=2) otherwise, with:
-//!         - **LZ77** match finding via a 4-byte hash-chain matcher.
+//!         - **LZ77** match finding: a double-fast matcher (8- and 5-byte
+//!           position tables, one probe each) at levels 3 and below, a
+//!           4-byte hash-chain matcher above.
 //!         - **Repeat offsets** (offset_value ∈ 1..=3) tracked in a ring
 //!           buffer carried across blocks per RFC 8478 §3.1.1.5.
 //!         - **Huffman literals** (RFC §4.2) — direct nibble-packed weight
