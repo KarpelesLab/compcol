@@ -36,6 +36,10 @@ use super::{Command, CopyKind, DistRing, dictionary};
 /// of lengths; splitting such a copy almost never pays.
 const LONG_COPY: usize = 512;
 
+/// Positions at the end of a periodic copy taken whole that the tree
+/// records (see `ParseTables::find_candidates`).
+const LONG_COPY_TAIL: usize = 16;
+
 /// `log2(x)` for positive, finite `x`, without `std`: `f32::log2` lives in
 /// `std` (it calls into libm) and this crate is `no_std`, so using it broke
 /// every build of the `brotli` feature without `std`. The exponent comes
@@ -388,8 +392,25 @@ impl ParseTables {
         self.dict.reserve(n);
 
         let mut buf = [(0u32, 0u32); 16];
+        // Positions before this lie inside a copy of at least `LONG_COPY`
+        // bytes, which the parse takes whole (see `forward_dp`): it looks
+        // for no copy there, so neither do we. When that copy is from
+        // less than `LONG_COPY` back (`periodic`: a run, or data repeating
+        // with a short period), the tree records only the last few of
+        // those positions: the others repeat positions just recorded, at
+        // about the same distance.
+        let mut skip_until = 0;
+        let mut periodic = false;
         for p in 0..n {
             self.cand_off.push(self.cand.len() as u32);
+            if p < skip_until {
+                if p + LONG_COPY_TAIL >= skip_until || !periodic {
+                    tree.insert_and_find(data, start + p, finder.max_chain, &mut []);
+                }
+                self.dict.push(DictCand::default());
+                continue;
+            }
+            let first = self.cand.len();
             let cnt = tree.insert_and_find(data, start + p, finder.max_chain, &mut buf);
             for &(clen, cdist) in &buf[..cnt] {
                 debug_assert!(clen as usize <= MAX_MATCH);
@@ -398,6 +419,13 @@ impl ParseTables {
                         meta: clen | dcode << 17 | ndb << 24,
                         dist: cdist,
                     });
+                }
+            }
+            if let Some(c) = self.cand[first..].last() {
+                let longest = c.len().min(n - p);
+                if longest >= LONG_COPY {
+                    skip_until = p + longest;
+                    periodic = (c.dist as usize) < LONG_COPY;
                 }
             }
             self.dict.push(
