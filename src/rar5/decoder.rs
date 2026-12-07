@@ -637,8 +637,7 @@ impl Decoder {
                 // off >= length_n >= run and the run is capped to avoid a ring
                 // wrap, so source and destination never overlap: bulk-copy the
                 // disjoint window segment, matching the per-byte writes exactly.
-                self.out_queue
-                    .extend(self.window[src..src + run].iter().copied());
+                self.out_queue.extend(&self.window[src..src + run]);
                 self.window.copy_within(src..src + run, sp);
                 src = (src + run) & wmask;
                 self.window_pos = (self.window_pos + run) & wmask;
