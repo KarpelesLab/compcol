@@ -47,6 +47,37 @@ struct SeqEntry {
     next: u16,
 }
 
+impl SeqEntry {
+    fn new(base: u32, extra: u8, nb: u8, next: u16) -> Self {
+        Self {
+            base,
+            extra,
+            nb,
+            next,
+        }
+    }
+
+    #[inline(always)]
+    fn base(self) -> u32 {
+        self.base
+    }
+
+    #[inline(always)]
+    fn extra(self) -> u32 {
+        u32::from(self.extra)
+    }
+
+    #[inline(always)]
+    fn nb(self) -> u32 {
+        u32::from(self.nb)
+    }
+
+    #[inline(always)]
+    fn next(self) -> usize {
+        usize::from(self.next)
+    }
+}
+
 /// The decoding tables of the three fields (literal lengths, offsets, match
 /// lengths, in that order), one [`TABLE_CAP`]-entry slot each, in one array
 /// so the decode loop keeps a single base pointer. A state is an index into
@@ -76,12 +107,7 @@ impl SeqTables {
         let slot = &mut self.entries[start..start + TABLE_CAP];
         for (e, fe) in slot.iter_mut().zip(&t.entries) {
             let (base, extra) = kind.base_extra(fe.symbol)?;
-            *e = SeqEntry {
-                base,
-                extra,
-                nb: fe.num_bits,
-                next: fe.base_state + start as u16,
-            };
+            *e = SeqEntry::new(base, extra, fe.num_bits, fe.base_state + start as u16);
         }
         self.log[k] = t.accuracy_log;
         Ok(())
@@ -91,12 +117,7 @@ impl SeqTables {
     fn fill_rle(&mut self, k: usize, symbol: u8, kind: TableKind) -> Result<(), Error> {
         let (base, extra) = kind.base_extra(u16::from(symbol))?;
         let start = k * TABLE_CAP;
-        self.entries[start] = SeqEntry {
-            base,
-            extra,
-            nb: 0,
-            next: start as u16,
-        };
+        self.entries[start] = SeqEntry::new(base, extra, 0, start as u16);
         self.log[k] = 0;
         Ok(())
     }
@@ -284,12 +305,12 @@ where
 
         // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
         // match length, then literal length.
-        let offset_value = of_e.base.wrapping_add(br.read(u32::from(of_e.extra)));
+        let offset_value = of_e.base().wrapping_add(br.read(of_e.extra()));
         if br.used > 32 && !br.reload() {
             return Err(Error::Corrupt);
         }
-        let ml = ml_e.base + br.read(u32::from(ml_e.extra));
-        let ll = ll_e.base + br.read(u32::from(ll_e.extra));
+        let ml = ml_e.base() + br.read(ml_e.extra());
+        let ll = ll_e.base() + br.read(ll_e.extra());
 
         // Resolve "previous offsets" aliasing.
         let offset = apply_offset(offset_value, ll, &mut reps)?;
@@ -303,9 +324,9 @@ where
         if br.used > 64 - 26 && !br.reload() {
             return Err(Error::Corrupt);
         }
-        ll_s = usize::from(ll_e.next) + br.read(u32::from(ll_e.nb)) as usize;
-        ml_s = usize::from(ml_e.next) + br.read(u32::from(ml_e.nb)) as usize;
-        of_s = usize::from(of_e.next) + br.read(u32::from(of_e.nb)) as usize;
+        ll_s = ll_e.next() + br.read(ll_e.nb()) as usize;
+        ml_s = ml_e.next() + br.read(ml_e.nb()) as usize;
+        of_s = of_e.next() + br.read(of_e.nb()) as usize;
     }
 
     // The bitstream must be used up exactly: nothing may be left between the
@@ -381,44 +402,98 @@ pub fn decode_execute(
     }
     // The block must end by here.
     let limit = start.saturating_add(t.max_block_output).min(out.len());
-    // A sequence ending by here is in bounds and may be copied in chunks
-    // that run up to 16 bytes past its end.
-    let wide_limit = limit.min(out.len().saturating_sub(WILDCOPY_SLACK));
-    let frame_start = t.frame_start;
-    let max_offset = t.max_offset;
-    let mut pos = start;
-    let mut lit_pos = 0usize;
+    let mut x = Exec {
+        // A sequence ending by here is in bounds and may be copied in chunks
+        // that run up to 32 bytes past its end.
+        wide_limit: limit.min(out.len().saturating_sub(WILDCOPY_SLACK)),
+        limit,
+        frame_start: t.frame_start,
+        max_offset: t.max_offset,
+        literals_len,
+        pos: start,
+        lit_pos: 0,
+    };
 
-    for_each_sequence(data, state, |ll, ml, offset| {
-        // `lit_pos <= literals_len` and `pos <= limit` hold throughout; `ll`
-        // and `ml` are below 2^18, so nothing here overflows.
-        let mstart = pos + ll;
-        let end = mstart + ml;
-        if ll > literals_len - lit_pos {
-            return Err(Error::Corrupt);
+    let (n_seq, bitstream) = read_header(data, state)?;
+    if n_seq != 0 {
+        let tb = &state.tables;
+        let mut br = BackBits::new(bitstream)?;
+        // Initial states in order LL, OF, ML: at most 3 * 9 bits after the
+        // marker, inside the first window. A state read with `log` bits is
+        // below the table size by construction.
+        let mut ll_s = br.read(u32::from(tb.log[0])) as usize;
+        let mut of_s = TABLE_CAP + br.read(u32::from(tb.log[1])) as usize;
+        let mut ml_s = 2 * TABLE_CAP + br.read(u32::from(tb.log[2])) as usize;
+
+        // The repeat-offset stack lives in a local for the loop (a decode
+        // error poisons the decoder, so a half-updated stack is never
+        // reused).
+        let mut reps = state.prev_offsets;
+        let mut left = n_seq as usize;
+
+        // Batches of sequences that cannot run into the start of the
+        // bitstream: a sequence slides the window down by at most
+        // `FAST_SEQ_BYTES`, so `br.pos / FAST_SEQ_BYTES` of them leave it in
+        // the stream, and every bit they read is one of the stream's. The
+        // last sequence, which reads no state update, is left to the tail.
+        if x.view(out.len(), literals.len(), bitstream.len()).is_some() {
+            loop {
+                let batch = (left - 1).min(br.pos / FAST_SEQ_BYTES);
+                if batch == 0 {
+                    break;
+                }
+                left -= batch;
+                let mut es = [ll_s, of_s, ml_s];
+                run_batch(
+                    &mut br, tb, &mut es, &mut reps, &mut x, out, literals, batch,
+                )?;
+                [ll_s, of_s, ml_s] = es;
+            }
         }
-        // The match may reach back to the frame's start, and at most the
-        // window.
-        if offset > max_offset.min(mstart - frame_start) {
-            return Err(Error::Corrupt);
-        }
-        if end <= wide_limit {
-            copy_literals_wide(out, pos, literals, lit_pos, ll);
-            copy_match_wide(out, mstart, offset, ml);
-        } else {
-            if end > limit {
+
+        // The rest one at a time, near the start of the bitstream.
+        loop {
+            // After a reload at most 7 bits of the window are used (or the
+            // stream is at its start, where reading on yields zeros and the
+            // final check fails). Offset extra bits are at most 31; the
+            // window is topped up whenever the next group of reads might not
+            // fit.
+            if !br.reload() {
                 return Err(Error::Corrupt);
             }
-            out[pos..mstart].copy_from_slice(&literals[lit_pos..lit_pos + ll]);
-            copy_match_exact(out, mstart, offset, ml);
+            let (ll_e, ml_e, of_e) = (tb.get(ll_s), tb.get(ml_s), tb.get(of_s));
+            let offset_value = of_e.base().wrapping_add(br.read(of_e.extra()));
+            if br.used > 32 && !br.reload() {
+                return Err(Error::Corrupt);
+            }
+            let ml = ml_e.base() + br.read(ml_e.extra());
+            let ll = ll_e.base() + br.read(ll_e.extra());
+            let offset = apply_offset(offset_value, ll, &mut reps)?;
+            x.sequence(out, literals, ll as usize, ml as usize, offset as usize)?;
+
+            left -= 1;
+            if left == 0 {
+                break;
+            }
+            // Advance states: LL, ML, OF; at most 9 + 9 + 8 bits.
+            if br.used > 64 - 26 && !br.reload() {
+                return Err(Error::Corrupt);
+            }
+            ll_s = ll_e.next() + br.read(ll_e.nb()) as usize;
+            ml_s = ml_e.next() + br.read(ml_e.nb()) as usize;
+            of_s = of_e.next() + br.read(of_e.nb()) as usize;
         }
-        lit_pos += ll;
-        pos = end;
-        Ok(())
-    })?;
+
+        // The bitstream must be used up exactly (see `for_each_sequence`).
+        if !br.finished() {
+            return Err(Error::Corrupt);
+        }
+        state.prev_offsets = reps;
+    }
 
     // Trailing literals: leftover bytes copied verbatim. They also count
     // toward the per-block output bound.
+    let (pos, lit_pos) = (x.pos, x.lit_pos);
     let trailing = literals_len - lit_pos;
     if trailing > limit - pos {
         return Err(Error::Corrupt);
@@ -427,15 +502,285 @@ pub fn decode_execute(
     Ok(pos + trailing)
 }
 
+/// Decode and execute `batch` sequences, none of them the block's last,
+/// with the window `FAST_SEQ_BYTES * batch` bytes or more from the start of
+/// the bitstream. `es` holds the LL, OF and ML states.
+///
+/// The batch works in a view of `out` from the lowest byte a match may reach
+/// to the end of what the block may write (see [`Exec::view`]), with the
+/// positions in it, in the literals and in the bitstream held as `u32`: index
+/// arithmetic on them cannot overflow, which saves a check per access.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn run_batch(
+    br_out: &mut BackBits<'_>,
+    tb: &SeqTables,
+    es: &mut [usize; 3],
+    reps: &mut [u32; 3],
+    x: &mut Exec,
+    out: &mut [u8],
+    literals: &[u8],
+    batch: usize,
+) -> Result<(), Error> {
+    let Some((lo, hi)) = x.view(out.len(), literals.len(), br_out.data.len()) else {
+        return Err(Error::Corrupt);
+    };
+    let view = &mut out[lo..hi];
+    let t = &*tb.entries;
+    // Bounds, relative to the view. The caller keeps `lo <= pos <= limit`,
+    // `wide_limit <= limit` and `wide_limit + WILDCOPY_SLACK <= out.len()`.
+    let wide = ((x.wide_limit.max(lo) - lo) as u32 as usize)
+        .min(view.len().saturating_sub(WILDCOPY_SLACK));
+    let lim = (x.limit - lo) as u32 as usize;
+    let max_offset = x.max_offset;
+    let lit_end = x.literals_len as u32 as usize;
+    // Locals for everything the loop updates, so that it stays in registers
+    // rather than going back to memory at every step. The states are
+    // indices into `t`, whose fields are read where they are used.
+    let [mut ll_s, mut of_s, mut ml_s] = *es;
+    let data = br_out.data;
+    let mut bpos = br_out.pos as u32;
+    let mut used = br_out.used;
+    let mut window = br_out.window;
+    let mut r = *reps;
+    let mut pos = (x.pos - lo) as u32;
+    let mut lit_pos = x.lit_pos as u32;
+    let mut res = Ok(());
+    for _ in 0..batch {
+        // After a slide at most 7 bits of the window are used. The three
+        // state updates take at most 9 + 9 + 8 bits, so extra bits up to
+        // 64 - 7 - 26 = 31 in all fit the window with them; more (at most
+        // 31 + 16 + 16) take a second slide after the offset (31) and match
+        // length (16), which end by bit 54. A slide moves the window by at
+        // most 8 bytes, then 6.
+        bpos -= used >> 3;
+        used &= 7;
+        window = load_window(data, bpos as usize);
+        let of = &t[of_s & (TABLES_LEN - 1)];
+        let mle = &t[ml_s & (TABLES_LEN - 1)];
+        let lle = &t[ll_s & (TABLES_LEN - 1)];
+        // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
+        // match length, then literal length.
+        let offset_value = of.base.wrapping_add(read_bits(window, &mut used, of.extra));
+        let ml = mle.base + read_bits(window, &mut used, mle.extra);
+        if u32::from(of.extra) + u32::from(mle.extra) + u32::from(lle.extra) > 31 {
+            bpos -= used >> 3;
+            used &= 7;
+            window = load_window(data, bpos as usize);
+        }
+        let ll = lle.base + read_bits(window, &mut used, lle.extra);
+        // Advance states: LL, ML, OF (RFC ordering).
+        ll_s = usize::from(lle.next) + read_bits(window, &mut used, lle.nb) as usize;
+        ml_s = usize::from(mle.next) + read_bits(window, &mut used, mle.nb) as usize;
+        of_s = usize::from(of.next) + read_bits(window, &mut used, of.nb) as usize;
+
+        // Repeat offsets (see `apply_offset`).
+        let offset = if offset_value > 3 {
+            let o = offset_value - 3;
+            r = [o, r[0], r[1]];
+            o
+        } else {
+            // Repeat codes select from `[r0, r1, r2, r0 - 1]`, one slot
+            // further along with no literals; the chosen offset moves to
+            // the front. (An offset value is at least 1: its baseline is
+            // `1 << code`.)
+            let idx = offset_value
+                .wrapping_sub(1)
+                .wrapping_add(u32::from(ll == 0)) as usize;
+            let ext = [r[0], r[1], r[2], r[0].wrapping_sub(1)];
+            let o = ext[idx & 3];
+            if idx != 0 {
+                r = [o, r[0], if idx == 1 { r[2] } else { r[1] }];
+            }
+            o
+        };
+
+        // Checks, as in `Exec::sequence`; positions are relative to the
+        // view, which starts at or before the lowest byte a valid offset
+        // reaches, so `offset <= mstart` is the frame-start check.
+        let (ll, ml, offset) = (ll as usize, ml as usize, offset as usize);
+        let p = pos as usize;
+        let lp = lit_pos as usize;
+        let lit_next = lp + ll;
+        let mstart = p + ll;
+        let end = mstart + ml;
+        if lit_next > lit_end || offset == 0 || offset > max_offset || offset > mstart {
+            res = Err(Error::Corrupt);
+            break;
+        }
+        if end <= wide {
+            // Literals: 16 bytes, or 32, through fixed-size views taken
+            // with one bounds check each.
+            let d = &mut view[p..p + 32];
+            let l = &literals[lp..lp + 32];
+            d[..16].copy_from_slice(&l[..16]);
+            if ll > 16 {
+                if ll <= 32 {
+                    d[16..].copy_from_slice(&l[16..]);
+                } else {
+                    view[p + 16..mstart].copy_from_slice(&literals[lp + 16..lit_next]);
+                }
+            }
+            let src = mstart - offset;
+            if offset >= 16 && ml <= 32 {
+                // One view from the match's source to 32 bytes past its
+                // start: the chunks never overlap the bytes they read.
+                let w = &mut view[src..src + offset + 32];
+                chunk::<16>(w, 0, offset);
+                if ml > 16 {
+                    chunk::<16>(w, 16, offset + 16);
+                }
+            } else {
+                copy_match_wide_from(view, src, mstart, offset, ml);
+            }
+        } else {
+            if end > lim {
+                res = Err(Error::Corrupt);
+                break;
+            }
+            copy_exact(view, p, &literals[lp..lit_next], offset, ml);
+        }
+        lit_pos = lit_next as u32;
+        pos = end as u32;
+    }
+    *es = [ll_s, of_s, ml_s];
+    *reps = r;
+    x.pos = lo + pos as usize;
+    x.lit_pos = lit_pos as usize;
+    br_out.pos = bpos as usize;
+    br_out.used = used;
+    br_out.window = window;
+    res
+}
+
+/// The 8 bytes of `data` at `pos` as a little-endian word.
+#[inline(always)]
+fn load_window(data: &[u8], pos: usize) -> u64 {
+    let mut w = [0u8; 8];
+    w.copy_from_slice(&data[pos..pos + 8]);
+    u64::from_le_bytes(w)
+}
+
+/// The `n` bits of `window` after the `used` first (MSB-first), `used`
+/// advanced past them. The caller keeps `used + n <= 64`.
+#[inline(always)]
+fn read_bits(window: u64, used: &mut u32, n: u8) -> u32 {
+    let top = window.wrapping_shl(*used);
+    *used += u32::from(n);
+    // `>> 1 >> (63 - n)` is `>> (64 - n)` that also yields 0 for n == 0.
+    ((top >> 1) >> (!n & 63)) as u32
+}
+
+/// Bitstream bytes one sequence of [`decode_execute`]'s batches may slide
+/// the window down by: 8 with up to 64 bits used before the first slide, 6
+/// more with up to 54 before the second.
+const FAST_SEQ_BYTES: usize = 14;
+
+/// Where [`decode_execute`] stands in the block, and what bounds it.
+#[derive(Clone, Copy)]
+struct Exec {
+    /// A sequence ending by here may be copied in chunks.
+    wide_limit: usize,
+    /// The block must end by here.
+    limit: usize,
+    frame_start: usize,
+    max_offset: usize,
+    literals_len: usize,
+    /// Output position.
+    pos: usize,
+    /// Literals used so far.
+    lit_pos: usize,
+}
+
+impl Exec {
+    /// The part of an `out_len`-byte output buffer a batch of sequences
+    /// works in, `lo..hi`: from the lowest byte a match from the current
+    /// position on may reach to the end of what the block may write. `None`
+    /// if positions in it, or in the literals (`lits_len` bytes) or the
+    /// bitstream (`bits_len`), may not fit a `u32`.
+    fn view(&self, out_len: usize, lits_len: usize, bits_len: usize) -> Option<(usize, usize)> {
+        let lo = self
+            .frame_start
+            .max(self.pos.saturating_sub(self.max_offset));
+        let hi = out_len.min(self.limit.max(self.wide_limit + WILDCOPY_SLACK));
+        let fits = |n: usize| u32::try_from(n).is_ok();
+        (fits(hi - lo) && fits(lits_len) && fits(bits_len)).then_some((lo, hi))
+    }
+
+    /// Check one sequence and execute it.
+    #[inline(always)]
+    fn sequence(
+        &mut self,
+        out: &mut [u8],
+        literals: &[u8],
+        ll: usize,
+        ml: usize,
+        offset: usize,
+    ) -> Result<(), Error> {
+        // `lit_pos <= literals_len` and `pos <= limit` hold throughout; `ll`
+        // and `ml` are below 2^18, so nothing here overflows.
+        let pos = self.pos;
+        let lit_pos = self.lit_pos;
+        let mstart = pos + ll;
+        let end = mstart + ml;
+        if ll > self.literals_len - lit_pos {
+            return Err(Error::Corrupt);
+        }
+        // The match may reach back to the frame's start, and at most the
+        // window.
+        if offset > self.max_offset || offset > mstart - self.frame_start {
+            return Err(Error::Corrupt);
+        }
+        if end <= self.wide_limit {
+            copy_literals_wide(out, pos, literals, lit_pos, ll);
+            copy_match_wide(out, mstart, offset, ml);
+        } else {
+            if end > self.limit {
+                return Err(Error::Corrupt);
+            }
+            copy_exact(out, pos, &literals[lit_pos..lit_pos + ll], offset, ml);
+        }
+        self.lit_pos = lit_pos + ll;
+        self.pos = end;
+        Ok(())
+    }
+}
+
+/// A sequence near the end of the buffer: its literals, then its match,
+/// copied exactly.
+#[cold]
+#[inline(never)]
+fn copy_exact(out: &mut [u8], pos: usize, lits: &[u8], offset: usize, ml: usize) {
+    let mstart = pos + lits.len();
+    out[pos..mstart].copy_from_slice(lits);
+    copy_match_exact(out, mstart, offset, ml);
+}
+
+/// Copy `out[src..src + N]` to `out[dst..dst + N]` through a register, so
+/// that the bytes copied are those before the copy even if the two ranges
+/// overlap.
+#[inline(always)]
+fn chunk<const N: usize>(out: &mut [u8], src: usize, dst: usize) {
+    let mut c = [0u8; N];
+    c.copy_from_slice(&out[src..src + N]);
+    out[dst..dst + N].copy_from_slice(&c);
+}
+
 /// Copy `n` literals from `lits[src..]` to `out[dst..]` in 16-byte chunks.
-/// The caller guarantees 16 bytes of slack past both ends.
+/// The caller guarantees 32 bytes of slack past both ends.
 #[inline(always)]
 fn copy_literals_wide(out: &mut [u8], dst: usize, lits: &[u8], src: usize, n: usize) {
-    if n <= 16 {
-        out[dst..dst + 16].copy_from_slice(&lits[src..src + 16]);
-    } else {
-        // Long runs: one exact copy beats a chunk loop.
-        out[dst..dst + n].copy_from_slice(&lits[src..src + n]);
+    let mut c = [0u8; 16];
+    c.copy_from_slice(&lits[src..src + 16]);
+    out[dst..dst + 16].copy_from_slice(&c);
+    if n > 16 {
+        if n <= 32 {
+            c.copy_from_slice(&lits[src + 16..src + 32]);
+            out[dst + 16..dst + 32].copy_from_slice(&c);
+        } else {
+            // Long runs: one exact copy beats a chunk loop.
+            out[dst + 16..dst + n].copy_from_slice(&lits[src + 16..src + n]);
+        }
     }
 }
 
@@ -450,25 +795,39 @@ const LONG_MATCH: usize = 64;
 const SPREAD: [usize; 8] = [0, 8, 8, 9, 8, 10, 12, 14];
 
 /// Copy an `n`-byte match from `offset` bytes back to `out[dst..]` in
-/// chunks. The caller guarantees `1 <= offset <= dst` and 16 bytes of slack
+/// chunks. The caller guarantees `1 <= offset <= dst` and 32 bytes of slack
 /// past `dst + n`.
 #[inline(always)]
 fn copy_match_wide(out: &mut [u8], dst: usize, offset: usize, n: usize) {
-    let src = dst - offset;
-    if n > LONG_MATCH {
-        copy_match_exact(out, dst, offset, n);
-    } else if offset >= 16 {
+    copy_match_wide_from(out, dst - offset, dst, offset, n);
+}
+
+/// [`copy_match_wide`] given the match's source, `src = dst - offset`.
+#[inline(always)]
+fn copy_match_wide_from(out: &mut [u8], src: usize, dst: usize, offset: usize, n: usize) {
+    if offset >= 16 {
         // Chunks never overlap the bytes they read.
-        out.copy_within(src..src + 16, dst);
-        let mut i = 16;
-        while i < n {
-            out.copy_within(src + i..src + i + 16, dst + i);
-            i += 16;
+        chunk::<16>(out, src, dst);
+        if n > 16 {
+            chunk::<16>(out, src + 16, dst + 16);
+            if n > 32 {
+                if n > LONG_MATCH {
+                    copy_match_exact(out, dst, offset, n);
+                } else {
+                    let mut i = 32;
+                    while i < n {
+                        chunk::<16>(out, src + i, dst + i);
+                        i += 16;
+                    }
+                }
+            }
         }
+    } else if n > LONG_MATCH {
+        copy_match_exact(out, dst, offset, n);
     } else if offset >= 8 {
         let mut i = 0;
         while i < n {
-            out.copy_within(src + i..src + i + 8, dst + i);
+            chunk::<8>(out, src + i, dst + i);
             i += 8;
         }
     } else {
@@ -481,7 +840,7 @@ fn copy_match_wide(out: &mut [u8], dst: usize, offset: usize, n: usize) {
             let mut i = 8;
             while i < n {
                 let s = dst + i - back;
-                out.copy_within(s..s + 8, dst + i);
+                chunk::<8>(out, s, dst + i);
                 i += 8;
             }
         }

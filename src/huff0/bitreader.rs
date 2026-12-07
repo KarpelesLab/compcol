@@ -257,7 +257,7 @@ impl<'a> RevBitReader<'a> {
 /// window in the meantime come back as zeros or garbage (never a panic), and
 /// whatever they decode to is discarded with the error.
 pub(crate) struct BackBits<'a> {
-    data: &'a [u8],
+    pub(crate) data: &'a [u8],
     /// Start of the 8-byte window in `data` (0 for streams under 8 bytes).
     pub(crate) pos: usize,
     pub(crate) window: u64,
