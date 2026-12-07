@@ -426,6 +426,61 @@ fn reset_preserves_quality_and_allows_reuse() {
     assert_eq!(encoded_b, fresh_b, "reset must preserve quality");
 }
 
+/// Several meta-blocks of text-like data that are not all alike (the
+/// optimal parse carries statistics from block to block within a stream).
+fn multi_block_text(seed: u32, len: usize) -> Vec<u8> {
+    let words: &[&[u8]] = &[
+        b"stream ",
+        b"window ",
+        b"block ",
+        b"parse ",
+        b"the ",
+        b"of ",
+        b"copy ",
+        b"literal ",
+        b"distance ",
+        b"length ",
+        b"code ",
+        b"tree ",
+        b"\n",
+        b"{ ",
+        b"} ",
+        b"0x1f, ",
+    ];
+    let mut state = seed;
+    let mut out = Vec::with_capacity(len + 16);
+    while out.len() < len {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        // Skewed word choice, shifting with the position.
+        let pick = ((state >> 16) as usize % 7 + out.len() / 100_000) % words.len();
+        out.extend_from_slice(words[pick]);
+        if state % 13 == 0 {
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+#[test]
+fn reset_forgets_the_last_stream_at_the_top_qualities() {
+    // Long enough for several meta-blocks: nothing of stream A may carry
+    // over into stream B after a reset.
+    let input_a = multi_block_text(1, 700_000);
+    let input_b = multi_block_text(2, 600_000);
+    for quality in [9, 11] {
+        let mut enc = Encoder::with_config(EncoderConfig { quality });
+        let encoded_a = encode_chunked(&mut enc, &input_a, 1 << 16, 1 << 16);
+        enc.reset();
+        let encoded_b = encode_chunked(&mut enc, &input_b, 1 << 16, 1 << 16);
+        assert_eq!(decode_chunked(&encoded_a, 4096, 4096).unwrap(), input_a);
+        assert_eq!(decode_chunked(&encoded_b, 4096, 4096).unwrap(), input_b);
+        let mut fresh = Encoder::with_config(EncoderConfig { quality });
+        let fresh_b = encode_chunked(&mut fresh, &input_b, 1 << 16, 1 << 16);
+        assert_eq!(encoded_b, fresh_b, "q{quality}: reset must forget stream A");
+    }
+}
+
 #[test]
 fn decoder_reset_allows_reuse() {
     let mut enc = Encoder::new();
