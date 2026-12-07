@@ -153,7 +153,10 @@ impl LevelParams {
         // Clamp instead of returning Err — keeping the public surface
         // infallible matches the reference brotli CLI's behaviour.
         let q = if quality > 11 { 11 } else { quality };
-        // (max_chain, nice_match, use_dict, cost_match)
+        // (max_chain, nice_match, use_dict, cost_match). At 9-11
+        // `max_chain` bounds the tree walk instead: deeper than a few dozen
+        // nodes, it finds little more at q9-10 but on binaries, whose
+        // common four-byte patterns grow deep trees, where it costs most.
         let (max_chain, nice_match, use_dict, cost_match) = match q {
             0 => (2, 8, false, false),
             1 => (4, 16, false, false),
@@ -164,8 +167,8 @@ impl LevelParams {
             6 => (64, 128, true, true),
             7 => (96, 192, true, true),
             8 => (160, 256, true, true),
-            9 => (256, 384, true, true),
-            10 => (512, 768, true, true),
+            9 => (32, 384, true, true),
+            10 => (64, 768, true, true),
             // 11 (and clamp-from-above)
             _ => (1024, 1024, true, true),
         };
