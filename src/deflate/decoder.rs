@@ -684,18 +684,17 @@ impl Decoder {
         let mut exit = FastExit::Margin;
         let mut err = None;
 
-        // Refill to at least 56 bits. Bytes are taken whole; the bits of the
-        // next byte that also land in `acc` above `nbits` are the same ones
-        // the following refill ORs in, so they do no harm, and are cleared
-        // by `set_parts` on the way out.
+        // Refill to at least 56 bits, without a branch. Bytes are taken
+        // whole; the bits of the next byte that also land in `acc` above
+        // `nbits` are the same ones the following refill ORs in, so they do
+        // no harm, and are cleared by `set_parts` on the way out. Needs
+        // `nbits < 64`: the loop only refills after consuming a field.
         macro_rules! refill {
             () => {
-                if nbits < 56 {
-                    let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
-                    acc |= w << nbits;
-                    ip += ((63 - nbits) >> 3) as usize;
-                    nbits |= 56;
-                }
+                let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
+                acc |= w << nbits;
+                ip += ((63 - nbits) >> 3) as usize;
+                nbits |= 56;
             };
         }
         macro_rules! consume {
@@ -714,12 +713,15 @@ impl Decoder {
         if input.len() - ip < FAST_IN_MARGIN || output.len() - op < FAST_OUT_MARGIN {
             return Ok(exit);
         }
-        refill!();
+        // The slow path may hand over a full 64-bit buffer.
+        if nbits < 56 {
+            refill!();
+        }
         let mut e = lit.lookup(acc);
         let in_end = input.len() - FAST_IN_MARGIN;
         let out_end = output.len() - FAST_OUT_MARGIN;
+        // At the top of the loop at least 56 bits are buffered.
         while ip <= in_end && op <= out_end {
-            refill!();
             let mut saved = acc;
             // Up to two literals per refill (15 bits each at most); the
             // lookup after them sees at least 26 bits, enough for any code.
@@ -736,6 +738,7 @@ impl Decoder {
                     e = lit.lookup(acc);
                     output[op] = byte;
                     op += 1;
+                    refill!();
                     continue;
                 }
             }
@@ -773,6 +776,7 @@ impl Decoder {
             consume!(inftable::total_len(de));
             let distance = (inftable::value(de) + inftable::extra_value(de, saved)) as usize;
             e = lit.lookup(acc);
+            refill!();
             if distance > history + op || distance > win_cap {
                 err = Some(Error::InvalidDistance);
                 break;
