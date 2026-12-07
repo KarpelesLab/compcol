@@ -2259,6 +2259,12 @@ enum HuffStrategy {
 /// RLE-encoded code lengths would lack the variety needed for a valid
 /// Kraft-balanced cl-cl tree.
 fn pick_huffman_strategy(freqs: &[u32], alphabet_size: usize) -> HuffStrategy {
+    pick_huffman_strategy_with(freqs, alphabet_size, false)
+}
+
+/// [`pick_huffman_strategy`], with `even` passed on to
+/// [`encoder_huffman::build_huffman_lengths`].
+fn pick_huffman_strategy_with(freqs: &[u32], alphabet_size: usize, even: bool) -> HuffStrategy {
     // Scan until we've seen three nonzero symbols. Anything beyond two
     // falls into the complex-code branch — no need to record the rest.
     let mut first: Option<u32> = None;
@@ -2273,7 +2279,7 @@ fn pick_huffman_strategy(freqs: &[u32], alphabet_size: usize) -> HuffStrategy {
             second = Some(i as u32);
         } else {
             // Third nonzero symbol — complex code wins.
-            let lengths = encoder_huffman::build_huffman_lengths(freqs, alphabet_size);
+            let lengths = encoder_huffman::build_huffman_lengths(freqs, alphabet_size, even);
             return HuffStrategy::Complex(lengths);
         }
     }

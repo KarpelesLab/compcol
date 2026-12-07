@@ -529,13 +529,15 @@ pub(crate) fn emit_complex_prefix_code(
 /// (limited to 15 bits per code). Returns all-zero when no symbol has
 /// nonzero frequency.
 ///
-/// The code lengths themselves are sent run-length coded, so a code
-/// whose lengths repeat more can cost less in all though it codes the
-/// symbols a little worse: the code of the frequencies as they are is
-/// weighed against those of the frequencies evened out over stretches of
-/// neighbouring symbols that occur about as often ([`even_out`]), and the
-/// cheapest, header and symbols together, is taken.
-pub(crate) fn build_huffman_lengths(freqs: &[u32], alphabet_size: usize) -> Vec<u8> {
+/// With `even`: the code lengths themselves are sent run-length coded,
+/// so a code whose lengths repeat more can cost less in all though it
+/// codes the symbols a little worse: the code of the frequencies as they
+/// are is weighed against those of the frequencies evened out over
+/// stretches of neighbouring symbols that occur about as often
+/// ([`even_out`]), and the cheapest, header and symbols together, is
+/// taken. That takes a few times as long, which the lower qualities,
+/// with their smaller meta-blocks, feel.
+pub(crate) fn build_huffman_lengths(freqs: &[u32], alphabet_size: usize, even: bool) -> Vec<u8> {
     debug_assert!(freqs.len() <= alphabet_size);
     let with = |f: &[u32]| {
         let lens = length_limited_huffman(f, 15);
@@ -545,7 +547,7 @@ pub(crate) fn build_huffman_lengths(freqs: &[u32], alphabet_size: usize) -> Vec<
     };
     let mut best = with(freqs);
     let used = freqs.iter().filter(|&&f| f != 0).count();
-    if used < 8 {
+    if !even || used < 8 {
         return best;
     }
     let cost = |lens: &[u8]| -> u64 {

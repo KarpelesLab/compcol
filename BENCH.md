@@ -365,8 +365,10 @@ buffer, with length/distance codes and extra bits merged into one write.
 1. **`brotli` quality 9** keeps a full optimal parse: its output is
    about 8% smaller than `brotli -q 9`, but it is about 7× slower.
    Quality 10 is smaller and faster than `brotli -q 10`; quality 11 is
-   ~2.7× faster than `brotli -q 11` and ~1.4% larger (system brotli
-   finds more dictionary matches on text).
+   ~2.6× faster than `brotli -q 11` and ~0.7% larger (2,439,344 vs
+   2,422,155 bytes on 4 MB each of XML, `oui.txt`, Rust source and an
+   ELF binary; most of the gap is on the binary, whose parse still takes
+   ~8% more explicit distances).
 2. **`lzma` / `xz` level 3** uses the binary tree with an optimal parse:
    smaller than `xz -3` but 2–3× slower.
 3. **`zstd` level 2 encode** runs at 77–85% of the reference; closing

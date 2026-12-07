@@ -33,7 +33,8 @@ use super::encoder_iac::{copy_to_code, ic_command_sym, insert_to_code};
 use super::encoder_optimal::log2f;
 use super::{
     BLOCK_LEN_BASE, BLOCK_LEN_EXTRA, BitWriter, CodeTable, Command, CopyKind, DistRing, dictionary,
-    emit_prefix_code, pick_huffman_strategy, write_mlen, write_nbltypes,
+    emit_prefix_code, pick_huffman_strategy, pick_huffman_strategy_with, write_mlen,
+    write_nbltypes,
 };
 
 /// A command of a pending meta-block, planned (its codes chosen against
@@ -391,24 +392,22 @@ pub(crate) fn write_meta_block(
     if ntreesd >= 2 {
         write_context_map(bw, out, &cmapd, ntreesd as u32);
     }
-    let lit_codes: Vec<CodeTable> = lit_trees
-        .chunks(256)
-        .map(|h| emit_prefix_code(bw, out, &pick_huffman_strategy(h, 256), 256))
-        .collect();
-    let ic_codes: Vec<CodeTable> = ic_trees
-        .chunks(704)
-        .map(|h| emit_prefix_code(bw, out, &pick_huffman_strategy(h, 704), 704))
-        .collect();
+    // The top qualities (those that split blocks) weigh codes of evened
+    // out frequencies too.
+    let even = effort.split_iters > 0;
+    let mut code = |h: &[u32], alpha: usize| {
+        emit_prefix_code(
+            bw,
+            out,
+            &pick_huffman_strategy_with(h, alpha, even),
+            alpha as u32,
+        )
+    };
+    let lit_codes: Vec<CodeTable> = lit_trees.chunks(256).map(|h| code(h, 256)).collect();
+    let ic_codes: Vec<CodeTable> = ic_trees.chunks(704).map(|h| code(h, 704)).collect();
     let dist_codes: Vec<CodeTable> = dist_trees
         .chunks(dist_alpha)
-        .map(|h| {
-            emit_prefix_code(
-                bw,
-                out,
-                &pick_huffman_strategy(h, dist_alpha),
-                dist_alpha as u32,
-            )
-        })
+        .map(|h| code(h, dist_alpha))
         .collect();
 
     // ── Commands.
