@@ -866,8 +866,8 @@ fn main_sort(
 /// 4. Walk: `i = origin; for _ in 0..n: emit L[i]; i = next[i]`.
 ///
 /// Equivalently many texts express this as walking `F` and using
-/// `prev` — both produce the same byte stream. Large blocks walk two
-/// ways at once, see [`two_way`].
+/// `prev` — both produce the same byte stream. Large blocks walk many
+/// ways at once, see [`lanes`].
 #[cfg(test)]
 pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
     let mut out = Vec::new();
@@ -880,8 +880,9 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
 /// every block.
 #[derive(Default)]
 pub(crate) struct InverseBufs {
-    a: Vec<u32>,
-    b: Vec<u32>,
+    links: Vec<u32>,
+    lane_bytes: Vec<u8>,
+    segments: Vec<Segment>,
 }
 
 /// `v[..n]`, growing `v` if needed. The contents are left as they are:
@@ -927,13 +928,7 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
     // memory location instead of two.
     let mut cursor = start;
     out.resize(n, 0);
-    if n >= TWO_WAY_MIN && !few_runs(l) {
-        let lf = at_least(&mut bufs.a, n);
-        let psi = at_least(&mut bufs.b, n);
-        two_way(l, origin as usize, cursor, lf, psi, out);
-        return;
-    }
-    let tt = at_least(&mut bufs.a, n);
+    let tt = at_least(&mut bufs.links, n);
     // The cursor of the current byte stays in a register through a
     // run of it (BWT output is full of runs), rather than making
     // each step wait for the previous one's store to `cursor`.
@@ -948,6 +943,10 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
         *t = cur | (b as u32) << 24;
         cur += 1;
     }
+    if (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(l) {
+        lanes(tt, origin as usize, &mut bufs.lane_bytes, &mut bufs.segments, out);
+        return;
+    }
     // Step 4: walk. The LF-mapping walk from `origin` yields the
     // original string in REVERSE order: at each step we move "one
     // character backward" in the original. So we walk and place the
@@ -960,11 +959,28 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
     }
 }
 
-/// Blocks at least this long take the [`two_way`] walk, unless their
+/// Blocks at least this long take the [`lanes`] walk, unless their
 /// column has only a few runs: a single walk then streams through
-/// memory in order, prefetched, and building the second map costs more
-/// than it saves.
-const TWO_WAY_MIN: usize = 4096;
+/// memory in order, prefetched, and the bookkeeping costs more than it
+/// saves.
+const LANES_MIN: usize = 4096;
+/// The most rows [`lanes`] handles: a link keeps the row in its low 20
+/// bits, which leaves bit 23 for the visited mark. (bzip2 blocks have at
+/// most 900 000.)
+const LANE_ROWS: usize = 1 << 20;
+/// Walks [`lanes`] keeps going at once.
+const LANES: usize = 12;
+const ROW: u32 = 0x000F_FFFF;
+const VISITED: u32 = 1 << 23;
+
+/// A run of rows one walk of [`lanes`] went through.
+pub(crate) struct Segment {
+    /// Where its bytes are in the lane buffer, in walk order.
+    at: u32,
+    len: u32,
+    /// The segment whose first row follows its last.
+    next: u32,
+}
 
 /// Whether `col` has at most 16 runs of equal bytes (stops early).
 /// Inside a run, eight bytes are checked at a time.
@@ -995,7 +1011,154 @@ fn few_runs(col: &[u8]) -> bool {
     runs <= 16
 }
 
-/// The inverse walk as two independent chains, for twice the memory
+/// One chain of [`lanes`].
+struct Lane {
+    /// The link of the row it stands on.
+    link: u32,
+    /// Its segment, and where its next byte goes.
+    seg: u32,
+    wpos: usize,
+    live: bool,
+}
+
+impl Lane {
+    /// Start a segment at unvisited row `row`.
+    fn start(&mut self, row: usize, links: &mut [u32], segments: &mut Vec<Segment>) {
+        let id = segments.len() as u32;
+        segments.push(Segment {
+            at: self.wpos as u32,
+            len: 0,
+            next: 0,
+        });
+        self.link = links[row];
+        // A start carries its segment instead of its link, which is
+        // never read again.
+        links[row] = VISITED | id;
+        self.seg = id;
+        self.live = true;
+    }
+}
+
+/// The first unvisited row from `*scan` on, if any, moving `*scan` to it.
+fn unvisited(links: &[u32], scan: &mut usize) -> Option<usize> {
+    while *scan < links.len() && links[*scan] & VISITED != 0 {
+        *scan += 1;
+    }
+    (*scan < links.len()).then_some(*scan)
+}
+
+/// The inverse walk as [`LANES`] independent chains, for that much
+/// memory parallelism: each step of a chain waits on its previous load,
+/// a cache miss on a large block.
+///
+/// `links[i]` is `LF(i)` with `l[i]` in the top byte. Only the walk
+/// from the origin row has a known place in the output, so each chain
+/// starts at a row no chain has visited yet (the origin first), marks
+/// the rows it goes through as visited, and records its bytes; it stops
+/// on reaching a visited row, which can only be where another chain
+/// started (that row's LF predecessor is the stopping chain's own row,
+/// and LF is a permutation), and starts afresh. Once every row has been
+/// visited, following the segments from the origin's, each to the one
+/// starting where it stopped, gives the walk from the origin, one cycle
+/// of the permutation, and the output is laid out from it.
+///
+/// For a genuine BWT that cycle has all `n` rows, and the output is the
+/// walk backwards from the last byte. A corrupt column may map to
+/// several cycles; the output is then garbage (and the block CRC
+/// rejects it), but it is the same garbage the two-way walk of earlier
+/// versions gave, from the origin forwards for the first half and
+/// backwards for the rest.
+fn lanes(
+    links: &mut [u32],
+    origin: usize,
+    bytes: &mut Vec<u8>,
+    segments: &mut Vec<Segment>,
+    out: &mut [u8],
+) {
+    let n = links.len();
+    debug_assert!(n <= LANE_ROWS && origin < n);
+    // Lane `k` writes its bytes in `bytes[k * n..]`.
+    if bytes.len() < LANES * n {
+        bytes.resize(LANES * n, 0);
+    }
+    segments.clear();
+    let mut lane: [Lane; LANES] = core::array::from_fn(|k| Lane {
+        link: 0,
+        seg: 0,
+        wpos: k * n,
+        live: false,
+    });
+    // Rows below `scan` have all been visited.
+    let mut scan = 0usize;
+    lane[0].start(origin, links, segments);
+    let mut running = 1;
+    for ln in &mut lane[1..] {
+        let Some(row) = unvisited(links, &mut scan) else {
+            break;
+        };
+        ln.start(row, links, segments);
+        running += 1;
+    }
+    while running > 0 {
+        for ln in &mut lane {
+            if !ln.live {
+                continue;
+            }
+            let x = ln.link;
+            bytes[ln.wpos] = (x >> 24) as u8;
+            ln.wpos += 1;
+            let next = (x & ROW) as usize;
+            let y = links[next];
+            if y & VISITED == 0 {
+                links[next] = y | VISITED;
+                ln.link = y;
+                continue;
+            }
+            // `next` started segment `y & !VISITED`.
+            let sg = &mut segments[ln.seg as usize];
+            sg.len = ln.wpos as u32 - sg.at;
+            sg.next = y & !VISITED;
+            match unvisited(links, &mut scan) {
+                Some(row) => ln.start(row, links, segments),
+                None => {
+                    ln.live = false;
+                    running -= 1;
+                }
+            }
+        }
+    }
+    // The cycle through the origin, laid out backwards from the end.
+    let mut len = 0usize;
+    let mut id = 0usize;
+    loop {
+        let sg = &segments[id];
+        let src = &bytes[sg.at as usize..][..sg.len as usize];
+        let dst = &mut out[n - len - src.len()..n - len];
+        for (d, &b) in dst.iter_mut().rev().zip(src) {
+            *d = b;
+        }
+        len += src.len();
+        id = sg.next as usize;
+        if id == 0 {
+            break;
+        }
+    }
+    if len < n {
+        // Corrupt: a cycle of `len` rows. `cycle[j]` is the byte of
+        // the row `j` LF steps from the origin.
+        let cycle: Vec<u8> = out[n - len..].iter().rev().copied().collect();
+        let half = n / 2;
+        for (k, o) in out[half..].iter_mut().rev().enumerate() {
+            *o = cycle[k % len];
+        }
+        for (k, o) in out[..half].iter_mut().enumerate() {
+            *o = cycle[len - 1 - k % len];
+        }
+    }
+}
+
+/// The walk of earlier versions, the reference for [`lanes`]:
+/// the inverse walk as two independent chains, for twice the memory
 /// parallelism (each step of one chain waits on its previous load,
 /// a cache miss on a large block): from the origin row, the LF mapping
 /// gives the block backwards from its last byte, and its inverse `psi`
@@ -1009,16 +1172,12 @@ fn few_runs(col: &[u8]) -> bool {
 /// and this gives what a single walk gives. (A corrupt column may map
 /// to several cycles; the output is then garbage either way, and the
 /// block CRC rejects it.)
-fn two_way(
-    l: &[u8],
-    origin: usize,
-    mut cursor: [u32; 256],
-    lf: &mut [u32],
-    psi: &mut [u32],
-    out: &mut [u8],
-) {
+#[cfg(test)]
+fn two_way(l: &[u8], origin: usize, mut cursor: [u32; 256], out: &mut [u8]) {
     const M: u32 = 0x00FF_FFFF;
     let n = l.len();
+    let mut lf = vec![0u32; n];
+    let mut psi = vec![0u32; n];
     // The cursor of the current byte stays in a register through a run
     // of it.
     let mut cur_b = l[0];
@@ -1158,6 +1317,51 @@ mod tests {
             let (l, origin) = bwt_forward(&noisy);
             assert_eq!(bwt_inverse(&l, origin), noisy, "len {len}");
         }
+    }
+
+    /// The many-chain walk gives what the two-way walk gives, on genuine
+    /// columns and on arbitrary (corrupt) ones whose LF permutation has
+    /// several cycles, with the buffers reused from call to call.
+    #[test]
+    fn lanes_match_two_way() {
+        let mut bufs = InverseBufs::default();
+        let mut got = Vec::new();
+        let mut x = 0x2545_F491u32;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        for (len, alpha) in [
+            (4096usize, 256u32),
+            (4097, 3),
+            (5000, 2),
+            (70_001, 40),
+            (300_000, 256),
+        ] {
+            for _ in 0..3 {
+                let l: Vec<u8> = (0..len).map(|_| (rnd() % alpha) as u8).collect();
+                let origin = rnd() % len as u32;
+                if few_runs(&l) {
+                    continue;
+                }
+                let mut cursor = [0u32; 256];
+                let mut acc = 0;
+                for c in 0..256 {
+                    cursor[c] = acc;
+                    acc += l.iter().filter(|&&b| b as usize == c).count() as u32;
+                }
+                let mut want = vec![0u8; len];
+                two_way(&l, origin as usize, cursor, &mut want);
+                bwt_inverse_into(&l, origin, &mut bufs, &mut got);
+                assert_eq!(got, want, "len {len} alphabet {alpha}");
+            }
+        }
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 7 % 251) as u8).collect();
+        let (l, origin) = bwt_forward(&data);
+        bwt_inverse_into(&l, origin, &mut bufs, &mut got);
+        assert_eq!(got, data);
     }
 
     #[test]
