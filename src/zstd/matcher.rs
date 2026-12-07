@@ -88,6 +88,17 @@ fn head_params(buffer_len: usize) -> (usize, u32) {
 }
 
 impl MatchFinder {
+    /// A matcher holding nothing, for the levels whose own match finders
+    /// leave the hash chains unused: no tables to allocate, clear or shift.
+    pub fn empty() -> Self {
+        Self {
+            head: Vec::new(),
+            head_shift: 32,
+            prev: Vec::new(),
+            inserted_upto: 0,
+        }
+    }
+
     pub fn new(buffer_len: usize) -> Self {
         let (head_len, head_shift) = head_params(buffer_len);
         Self {

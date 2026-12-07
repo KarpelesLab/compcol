@@ -287,6 +287,21 @@ impl LevelParams {
 }
 
 impl LevelParams {
+    /// Whether the level parses with the hash-chain [`MatchFinder`] (the
+    /// fast and double-fast levels have match finders of their own).
+    fn uses_chains(&self) -> bool {
+        !self.fast && self.dfast.is_none()
+    }
+
+    /// The hash-chain matcher for this level: an empty one if it isn't used.
+    fn new_chain_matcher(&self) -> MatchFinder {
+        if self.uses_chains() {
+            MatchFinder::new(BLOCK_SIZE)
+        } else {
+            MatchFinder::empty()
+        }
+    }
+
     /// Window_Log the frame header advertises.
     fn advertised_window_log(&self) -> u8 {
         self.window_log.unwrap_or(WIDE_WINDOW_LOG)
@@ -416,13 +431,14 @@ impl Encoder {
     /// values are snapped to the nearest valid level rather than rejected —
     /// and `0` selects [`DEFAULT_LEVEL`].
     pub fn with_config(config: EncoderConfig) -> Self {
+        let params = LevelParams::from_level(config.level);
         Self {
             state: State::Accepting,
             window: Vec::with_capacity(BLOCK_SIZE),
             block_start: 0,
             out_buf: Vec::new(),
             out_idx: 0,
-            matcher: MatchFinder::new(BLOCK_SIZE),
+            matcher: params.new_chain_matcher(),
             dfast: None,
             seq_store: SeqStore::new(),
             code_scratch: CodeScratch::default(),
@@ -430,7 +446,7 @@ impl Encoder {
             header_written: false,
             prev_offsets: [1, 4, 8],
             carry: EntropyCarry::default(),
-            params: LevelParams::from_level(config.level),
+            params,
         }
     }
 
@@ -517,7 +533,7 @@ impl Encoder {
         let buffer = self.window.as_slice();
         let buf_len = buffer.len();
 
-        if self.params.fast || self.params.dfast.is_some() {
+        if !self.params.uses_chains() {
             let store = &mut self.seq_store;
             store.reset(buf_len - start);
             let mut block_offsets = self.prev_offsets;
@@ -1228,7 +1244,9 @@ impl Encoder {
         debug_assert_eq!(self.pending_len(), 0);
         self.window.clear();
         self.block_start = 0;
-        self.matcher.resize_for(1);
+        if self.params.uses_chains() {
+            self.matcher.resize_for(1);
+        }
         if let Some(df) = &mut self.dfast {
             df.clear();
         }
@@ -2575,7 +2593,7 @@ impl RawEncoder for Encoder {
         self.block_start = 0;
         self.out_buf.clear();
         self.out_idx = 0;
-        self.matcher = MatchFinder::new(BLOCK_SIZE);
+        self.matcher = self.params.new_chain_matcher();
         if let Some(df) = &mut self.dfast {
             df.clear();
         }
