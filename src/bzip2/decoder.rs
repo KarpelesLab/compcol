@@ -36,7 +36,7 @@ use crate::error::Error;
 use crate::traits::{RawDecoder, RawProgress};
 
 use super::bits::BitReader;
-use super::bwt::bwt_inverse;
+use super::bwt::{InverseBufs, bwt_inverse_into};
 use super::crc::Crc32;
 use super::huffman::{DecodeTable, MAX_CODE_LEN};
 use super::mtf_ops::DecodeList;
@@ -196,6 +196,106 @@ struct BlockDecode {
     zero_weight: u32,
 }
 
+/// Bytes a group of 50 symbols can take, at 20 bits each, plus the
+/// 16 that [`BlockDecode::decode_groups`] may read ahead of its position.
+const GROUP_BYTES: usize = 50 * 20 / 8 + 16;
+
+impl BlockDecode {
+    /// Take decoded symbol `s` (not the end of block) into the column.
+    #[inline(always)]
+    fn symbol(&mut self, s: u16) -> Result<(), Error> {
+        if s <= 1 {
+            // RUNA (1) or RUNB (2) times the run's current weight.
+            self.zero_run += (u32::from(s) + 1) * self.zero_weight;
+            self.zero_weight *= 2;
+            // The materialised bytes plus the in-flight zero-run must
+            // stay within the block size. This catches both a single
+            // oversized run and the death-by-a-thousand-runs stream
+            // where each non-zero symbol flushes and resets a fresh one.
+            // (It also keeps the run and its weight far from overflow:
+            // the run is at least its weight less one.)
+            if self.l_column.len() + self.zero_run as usize > self.max_len {
+                return Err(Error::Corrupt);
+            }
+        } else {
+            if self.zero_run > 0 {
+                // A run of MTF index 0: the front byte, repeated.
+                let run = self.zero_run as usize;
+                let front = self.mtf.front();
+                self.l_column.resize(self.l_column.len() + run, front);
+                self.zero_run = 0;
+                self.zero_weight = 1;
+            }
+            // s >= 2 → MTF index (s - 1) in 1..=num_used-1.
+            let idx = (s - 1) as usize;
+            if idx >= self.alphabet.len() || self.l_column.len() >= self.max_len {
+                return Err(Error::Corrupt);
+            }
+            let b = self.mtf.decode(idx as u8);
+            self.l_column.push(b);
+        }
+        Ok(())
+    }
+
+    /// Decode symbols from bit `*pos` of `buf` a whole group at a time,
+    /// while `buf` holds the longest the group can be; then stop at the
+    /// start of a group, `*pos` there, and return `false`. Returns
+    /// `true` once the end-of-block symbol `eob` is read, `*pos` just
+    /// past it. Errors are those of reading the symbols one at a time.
+    fn decode_groups(&mut self, buf: &[u8], pos: &mut usize, eob: u16) -> Result<bool, Error> {
+        let mut p = *pos;
+        loop {
+            if (p >> 3) + GROUP_BYTES > buf.len() {
+                *pos = p;
+                return Ok(false);
+            }
+            if self.symbols_in_group == 0 {
+                if self.group_idx >= self.selectors.len() {
+                    return Err(Error::Corrupt);
+                }
+                self.symbols_in_group = 50;
+            }
+            let sel = self.selectors[self.group_idx] as usize;
+            let left = self.symbols_in_group;
+            self.symbols_in_group = 0;
+            self.group_idx += 1;
+            // The next `nb` bits (at least 56 after a refill) at the top
+            // of `bits`, followed by those from byte `at` on.
+            let mut at = p >> 3;
+            let mut bits = 0u64;
+            let mut nb = 0u32;
+            let refill = |bits: &mut u64, nb: &mut u32, at: &mut usize| {
+                let w = u64::from_be_bytes(buf[*at..*at + 8].try_into().unwrap());
+                *bits |= w >> *nb;
+                *at += ((63 - *nb) >> 3) as usize;
+                *nb |= 56;
+            };
+            refill(&mut bits, &mut nb, &mut at);
+            bits <<= p & 7;
+            nb -= (p & 7) as u32;
+            for k in 1..=left {
+                refill(&mut bits, &mut nb, &mut at);
+                // At least 56 bits are there, so `UnexpectedEnd` cannot
+                // come up.
+                let (s, len) = self.tables[sel].decode_window((bits >> 32) as u32, 32)?;
+                bits <<= len;
+                nb -= len as u32;
+                if s == eob {
+                    if k < left {
+                        // Not the group's last symbol after all.
+                        self.symbols_in_group = left - k;
+                        self.group_idx -= 1;
+                    }
+                    *pos = at * 8 - nb as usize;
+                    return Ok(true);
+                }
+                self.symbol(s)?;
+            }
+            p = at * 8 - nb as usize;
+        }
+    }
+}
+
 /// A decoded block, as it came out of the inverse BWT (and
 /// de-randomisation): still RLE-1 coded, and expanded on the way out.
 struct BlockOut {
@@ -302,6 +402,13 @@ pub struct Decoder {
     /// Header level digit (1..=9): bounds each block's size.
     level: u8,
 
+    /// Buffers kept from block to block (fresh ones would cost a page
+    /// fault every 4 KiB on every block): the last decoded column's,
+    /// the inverse BWT's working memory, and the last drained block's.
+    spare_column: Vec<u8>,
+    inverse_bufs: InverseBufs,
+    spare_out: Vec<u8>,
+
     phase: Phase,
     poisoned: bool,
 
@@ -337,6 +444,9 @@ impl Decoder {
             block: None,
             combined_crc: 0,
             level: 0,
+            spare_column: Vec::new(),
+            inverse_bufs: InverseBufs::default(),
+            spare_out: Vec::new(),
             phase: Phase::Header,
             poisoned: false,
             finishing: false,
@@ -608,76 +718,54 @@ impl Decoder {
     /// (up to the inverse BWT) into `out`.
     fn decode_symbols(&mut self) -> Result<bool, Error> {
         let mut blk = self.block.take().expect("Symbols phase without a block");
+        if blk.l_column.capacity() == 0 {
+            // The block's first symbols: start from the last block's
+            // column buffer, with room for the whole block.
+            blk.l_column = core::mem::take(&mut self.spare_column);
+            blk.l_column.clear();
+            blk.l_column.reserve(blk.max_len);
+        }
         let start = self.bit_pos;
-        let mut br = BitReader::new_at(&self.in_buf, self.bit_pos);
         let num_used = blk.alphabet.len();
         let eob = (num_used + 1) as u16;
 
-        // Decode symbols 50 at a time, switching tables per group per
-        // selector, until EOB. Each RUNA/RUNB extends the current
-        // zero-run; a non-zero symbol materialises the run as that many
-        // copies of the MTF front byte, then moves its own byte to the
-        // front and appends it.
-        let ended = loop {
-            if blk.symbols_in_group == 0 {
-                if blk.group_idx >= blk.selectors.len() {
-                    return Err(Error::Corrupt);
+        // Whole groups while the input surely holds them, then symbol by
+        // symbol, ready to stop at the end of the input.
+        let mut ended = blk.decode_groups(&self.in_buf, &mut self.bit_pos, eob)?;
+        if !ended {
+            let mut br = BitReader::new_at(&self.in_buf, self.bit_pos);
+            ended = loop {
+                if blk.symbols_in_group == 0 {
+                    if blk.group_idx >= blk.selectors.len() {
+                        return Err(Error::Corrupt);
+                    }
+                    blk.symbols_in_group = 50;
                 }
-                blk.symbols_in_group = 50;
-            }
-            let tbl = &blk.tables[blk.selectors[blk.group_idx] as usize];
-            let (w, avail) = br.peek32();
-            let s = match tbl.decode_window(w, avail) {
-                Ok((s, len)) => {
-                    br.skip(len);
-                    s
+                let tbl = &blk.tables[blk.selectors[blk.group_idx] as usize];
+                let (w, avail) = br.peek32();
+                let s = match tbl.decode_window(w, avail) {
+                    Ok((s, len)) => {
+                        br.skip(len);
+                        s
+                    }
+                    Err(Error::UnexpectedEnd) => {
+                        // Resume at this symbol once more input arrives.
+                        self.bit_pos = br.position();
+                        break false;
+                    }
+                    Err(e) => return Err(e),
+                };
+                blk.symbols_in_group -= 1;
+                if blk.symbols_in_group == 0 {
+                    blk.group_idx += 1;
                 }
-                Err(Error::UnexpectedEnd) => {
-                    // Resume at this symbol once more input arrives.
+                if s == eob {
                     self.bit_pos = br.position();
-                    break false;
+                    break true;
                 }
-                Err(e) => return Err(e),
+                blk.symbol(s)?;
             };
-            blk.symbols_in_group -= 1;
-            if blk.symbols_in_group == 0 {
-                blk.group_idx += 1;
-            }
-
-            if s == eob {
-                self.bit_pos = br.position();
-                break true;
-            }
-
-            if s <= 1 {
-                let contrib = if s == 0 { 1 } else { 2 };
-                blk.zero_run = blk.zero_run.saturating_add(contrib * blk.zero_weight);
-                blk.zero_weight = blk.zero_weight.saturating_mul(2);
-                // The materialised bytes plus the in-flight zero-run
-                // must stay within the block size. This catches both a
-                // single oversized run and the death-by-a-thousand-runs
-                // stream where each non-zero symbol flushes and resets a
-                // fresh one.
-                if blk.l_column.len() + blk.zero_run as usize > blk.max_len {
-                    return Err(Error::Corrupt);
-                }
-            } else {
-                if blk.zero_run > 0 {
-                    // A run of MTF index 0: the front byte, repeated.
-                    let run = blk.zero_run as usize;
-                    blk.l_column.extend(core::iter::repeat_n(blk.mtf.front(), run));
-                    blk.zero_run = 0;
-                    blk.zero_weight = 1;
-                }
-                // s >= 2 → MTF index (s - 1) in 1..=num_used-1.
-                let idx = (s - 1) as usize;
-                if idx >= num_used || blk.l_column.len() >= blk.max_len {
-                    return Err(Error::Corrupt);
-                }
-                let b = blk.mtf.decode(idx as u8);
-                blk.l_column.push(b);
-            }
-        };
+        }
         if !ended {
             let progressed = self.bit_pos != start;
             self.block = Some(blk);
@@ -686,7 +774,8 @@ impl Decoder {
 
         if blk.zero_run > 0 {
             let run = blk.zero_run as usize;
-            blk.l_column.extend(core::iter::repeat_n(blk.mtf.front(), run));
+            let front = blk.mtf.front();
+            blk.l_column.resize(blk.l_column.len() + run, front);
         }
 
         // Invert the BWT, then the randomisation. RLE-1 is undone as
@@ -695,7 +784,9 @@ impl Decoder {
         if blk.origin as usize >= l_column.len() {
             return Err(Error::Corrupt);
         }
-        let mut bwt = bwt_inverse(&l_column, blk.origin);
+        let mut bwt = core::mem::take(&mut self.spare_out);
+        bwt_inverse_into(&l_column, blk.origin, &mut self.inverse_bufs, &mut bwt);
+        self.spare_column = l_column;
         if blk.randomised {
             derandomise(&mut bwt);
         }
@@ -744,7 +835,9 @@ impl Decoder {
             return Ok(());
         }
         let (computed, stored) = (out.crc.value(), out.stored_crc);
-        self.out = None;
+        if let Some(done) = self.out.take() {
+            self.spare_out = done.data;
+        }
         if computed != stored {
             return Err(self.poison(Error::ChecksumMismatch));
         }

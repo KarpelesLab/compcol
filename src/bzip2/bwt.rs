@@ -868,12 +868,41 @@ fn main_sort(
 /// Equivalently many texts express this as walking `F` and using
 /// `prev` — both produce the same byte stream. Large blocks walk two
 /// ways at once, see [`two_way`].
+#[cfg(test)]
 pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
+    let mut out = Vec::new();
+    bwt_inverse_into(l, origin, &mut InverseBufs::default(), &mut out);
+    out
+}
+
+/// Working memory for [`bwt_inverse_into`], kept from block to block:
+/// fresh multi-megabyte buffers would cost a page fault every 4 KiB on
+/// every block.
+#[derive(Default)]
+pub(crate) struct InverseBufs {
+    a: Vec<u32>,
+    b: Vec<u32>,
+}
+
+/// `v[..n]`, growing `v` if needed. The contents are left as they are:
+/// the callers write every entry before reading it.
+fn at_least(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
+    if v.len() < n {
+        v.resize(n, 0);
+    }
+    &mut v[..n]
+}
+
+/// [`bwt_inverse`] into `out` (replacing its contents), with `bufs` as
+/// working memory.
+pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, out: &mut Vec<u8>) {
     let n = l.len();
+    out.clear();
     if n == 0 {
-        return Vec::new();
+        return;
     }
     debug_assert!((origin as usize) < n);
+    debug_assert!(n <= 1 << 24);
 
     // Step 1: byte frequency in L.
     let mut count = [0u32; 256];
@@ -897,51 +926,38 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
     // most 900 000 bytes), so a step of the walk touches one random
     // memory location instead of two.
     let mut cursor = start;
-    let mut out = vec![0u8; n];
-    if (TWO_WAY_MIN..=1 << 24).contains(&n) && !few_runs(l) {
-        two_way(l, origin as usize, cursor, &mut out);
-        return out;
+    out.resize(n, 0);
+    if n >= TWO_WAY_MIN && !few_runs(l) {
+        let lf = at_least(&mut bufs.a, n);
+        let psi = at_least(&mut bufs.b, n);
+        two_way(l, origin as usize, cursor, lf, psi, out);
+        return;
     }
-    if n <= 1 << 24 {
-        let mut tt = vec![0u32; n];
-        // The cursor of the current byte stays in a register through a
-        // run of it (BWT output is full of runs), rather than making
-        // each step wait for the previous one's store to `cursor`.
-        let mut cur_b = l[0];
-        let mut cur = cursor[cur_b as usize];
-        for (t, &b) in tt.iter_mut().zip(l) {
-            if b != cur_b {
-                cursor[cur_b as usize] = cur;
-                cur_b = b;
-                cur = cursor[b as usize];
-            }
-            *t = cur | (b as u32) << 24;
-            cur += 1;
+    let tt = at_least(&mut bufs.a, n);
+    // The cursor of the current byte stays in a register through a
+    // run of it (BWT output is full of runs), rather than making
+    // each step wait for the previous one's store to `cursor`.
+    let mut cur_b = l[0];
+    let mut cur = cursor[cur_b as usize];
+    for (t, &b) in tt.iter_mut().zip(l) {
+        if b != cur_b {
+            cursor[cur_b as usize] = cur;
+            cur_b = b;
+            cur = cursor[b as usize];
         }
-        // Step 4: walk. The LF-mapping walk from `origin` yields the
-        // original string in REVERSE order: at each step we move "one
-        // character backward" in the original. So we walk and place the
-        // emitted byte into the buffer from the end backward.
-        let mut i = origin as usize;
-        for o in out.iter_mut().rev() {
-            let v = tt[i];
-            *o = (v >> 24) as u8;
-            i = (v & 0x00FF_FFFF) as usize;
-        }
-    } else {
-        let mut next = vec![0u32; n];
-        for (t, &b) in next.iter_mut().zip(l) {
-            let c = b as usize;
-            *t = cursor[c];
-            cursor[c] += 1;
-        }
-        let mut i = origin as usize;
-        for o in out.iter_mut().rev() {
-            *o = l[i];
-            i = next[i] as usize;
-        }
+        *t = cur | (b as u32) << 24;
+        cur += 1;
     }
-    out
+    // Step 4: walk. The LF-mapping walk from `origin` yields the
+    // original string in REVERSE order: at each step we move "one
+    // character backward" in the original. So we walk and place the
+    // emitted byte into the buffer from the end backward.
+    let mut i = origin as usize;
+    for o in out.iter_mut().rev() {
+        let v = tt[i];
+        *o = (v >> 24) as u8;
+        i = (v & 0x00FF_FFFF) as usize;
+    }
 }
 
 /// Blocks at least this long take the [`two_way`] walk, unless their
@@ -993,11 +1009,16 @@ fn few_runs(col: &[u8]) -> bool {
 /// and this gives what a single walk gives. (A corrupt column may map
 /// to several cycles; the output is then garbage either way, and the
 /// block CRC rejects it.)
-fn two_way(l: &[u8], origin: usize, mut cursor: [u32; 256], out: &mut [u8]) {
+fn two_way(
+    l: &[u8],
+    origin: usize,
+    mut cursor: [u32; 256],
+    lf: &mut [u32],
+    psi: &mut [u32],
+    out: &mut [u8],
+) {
     const M: u32 = 0x00FF_FFFF;
     let n = l.len();
-    let mut lf = vec![0u32; n];
-    let mut psi = vec![0u32; n];
     // The cursor of the current byte stays in a register through a run
     // of it.
     let mut cur_b = l[0];
