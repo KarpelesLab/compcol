@@ -454,7 +454,7 @@ fn multi_block_text(seed: u32, len: usize) -> Vec<u8> {
         // Skewed word choice, shifting with the position.
         let pick = ((state >> 16) as usize % 7 + out.len() / 100_000) % words.len();
         out.extend_from_slice(words[pick]);
-        if state % 13 == 0 {
+        if state.is_multiple_of(13) {
             out.extend_from_slice(&state.to_le_bytes());
         }
     }
