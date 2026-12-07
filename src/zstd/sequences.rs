@@ -30,8 +30,9 @@ const TABLE_CAP: usize = 512;
 /// Entries of [`SeqTables`]: the three fields' slots, padded to a power of
 /// two so that a state indexes it after a mask instead of a bounds check.
 const TABLES_LEN: usize = 4 * TABLE_CAP;
-/// Bit masks after the tables in [`SeqTables`]: one per bit count up to 31.
-const MASKS: usize = 32;
+/// Bit masks after the tables in [`SeqTables`]: one per `u8` bit count, so
+/// that a count indexes them without a mask.
+const MASKS: usize = 256;
 
 /// One state of a sequence decoding table: the FSE transition plus the
 /// symbol already turned into its base value and extra-bit count, so the
@@ -102,7 +103,7 @@ impl SeqTables {
             entries: Box::new(core::array::from_fn(|i| SeqEntry {
                 base: i
                     .checked_sub(TABLES_LEN)
-                    .map_or(0, |n| (1u32 << n).wrapping_sub(1)),
+                    .map_or(0, |n| (1u32 << n.min(31) << 1).wrapping_sub(1) >> 1),
                 ..SeqEntry::default()
             })),
             log: [0; 3],
@@ -582,10 +583,10 @@ fn run_batch(
         // summed apart from the reads, which keeps the next slide's wait
         // for them short.
         let (nl, nm, no) = (u32::from(lle.nb), u32::from(mle.nb), u32::from(of.nb));
-        let rot = |r: u32, n: u32| window.rotate_left(r) as u32 & mask(t, n);
-        ll_s = usize::from(lle.next) + rot(used + nl, nl) as usize;
-        ml_s = usize::from(mle.next) + rot(used + (nl + nm), nm) as usize;
-        of_s = usize::from(of.next) + rot(used + (nl + nm + no), no) as usize;
+        let rot = |r: u32, n: u8| window.rotate_left(r) as u32 & mask(t, n);
+        ll_s = usize::from(lle.next) + rot(used + nl, lle.nb) as usize;
+        ml_s = usize::from(mle.next) + rot(used + (nl + nm), mle.nb) as usize;
+        of_s = usize::from(of.next) + rot(used + (nl + nm + no), of.nb) as usize;
         used += nl + nm + no;
 
         // Repeat offsets (see `apply_offset`).
@@ -685,13 +686,13 @@ fn slide(data: &[u8], pos: &mut u32, used: &mut u32, window: &mut u64) {
 #[inline(always)]
 fn rot_bits(window: u64, used: &mut u32, n: u8, t: &[SeqEntry; TABLES_LEN + MASKS]) -> u32 {
     *used += u32::from(n);
-    window.rotate_left(*used) as u32 & mask(t, u32::from(n))
+    window.rotate_left(*used) as u32 & mask(t, n)
 }
 
 /// `(1 << n) - 1` for `n < 32`, from the masks after the tables.
 #[inline(always)]
-fn mask(t: &[SeqEntry; TABLES_LEN + MASKS], n: u32) -> u32 {
-    t[TABLES_LEN + (n as usize & (MASKS - 1))].base
+fn mask(t: &[SeqEntry; TABLES_LEN + MASKS], n: u8) -> u32 {
+    t[TABLES_LEN + usize::from(n)].base
 }
 
 /// [`run_batch`]'s literal copies past the first 32 bytes, out of line.
