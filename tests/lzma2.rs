@@ -1190,3 +1190,153 @@ fn contiguous_truncation_matches_streaming() {
         }
     }
 }
+
+// ─── encoder configuration (level, dictionary size) ──────────────────────
+
+/// Drive `enc` over `data` to the end of the stream.
+fn encode_with(mut enc: compcol::lzma2::Encoder, data: &[u8]) -> Vec<u8> {
+    let mut stream = Vec::new();
+    let mut obuf = vec![0u8; 1 << 16];
+    let mut consumed = 0;
+    while consumed < data.len() {
+        let (p, _) = enc.encode(&data[consumed..], &mut obuf).unwrap();
+        stream.extend_from_slice(&obuf[..p.written]);
+        consumed += p.consumed;
+    }
+    loop {
+        let (p, st) = enc.finish(&mut obuf).unwrap();
+        stream.extend_from_slice(&obuf[..p.written]);
+        if st == Status::StreamEnd {
+            return stream;
+        }
+    }
+}
+
+#[test]
+fn encoder_config_defaults_match_new() {
+    use compcol::lzma2::{Encoder, EncoderConfig};
+    let cfg = EncoderConfig::default();
+    assert_eq!(cfg, EncoderConfig::new());
+    assert_eq!(cfg.level, 6);
+    assert_eq!(cfg.dict_size, 4 << 20);
+    assert_eq!(cfg.dict_prop_byte(), 20);
+    assert_eq!(EncoderConfig::with_level(9).dict_size, 4 << 20);
+    let enc = Encoder::new();
+    assert_eq!((enc.dict_size(), enc.dict_prop_byte()), (4 << 20, 20));
+
+    // `new()` is exactly the default configuration.
+    let mut data = flush_words(300_000, 7);
+    data.extend_from_slice(&flush_noise(20_000, 9));
+    data.extend_from_slice(&flush_words(100_000, 7));
+    let a = encode_with(Encoder::new(), &data);
+    let b = encode_with(Encoder::with_config(cfg), &data);
+    assert!(a == b);
+    assert!(a == encode_all(&data, 1 << 16));
+}
+
+#[test]
+fn encoder_config_dict_size_clamps_and_prop_byte() {
+    use compcol::lzma2::{EncoderConfig, MAX_ENCODER_DICT_SIZE};
+    for (asked, used, prop) in [
+        (0, 4096, 0),
+        (4096, 4096, 0),
+        (5000, 5000, 1),
+        (1 << 20, 1 << 20, 16),
+        (3 << 20, 3 << 20, 19),
+        ((3 << 20) + 1, (3 << 20) + 1, 20),
+        (16 << 20, 16 << 20, 24),
+        (64 << 20, 64 << 20, 28),
+    ] {
+        let cfg = EncoderConfig::new().with_dict_size(asked);
+        assert_eq!(cfg.effective_dict_size(), used, "{asked}");
+        assert_eq!(cfg.dict_prop_byte(), prop, "{asked}");
+        let enc = compcol::lzma2::Encoder::with_config(cfg);
+        assert_eq!((enc.dict_size(), enc.dict_prop_byte()), (used, prop));
+    }
+    let max = EncoderConfig::new().with_dict_size(u32::MAX);
+    assert_eq!(max.effective_dict_size(), MAX_ENCODER_DICT_SIZE);
+    assert!(max.dict_prop_byte() < 40);
+}
+
+/// Every level, at a few dictionary sizes, round-trips through a decoder
+/// told the property byte — and a dictionary of exactly the encoder's size
+/// is enough (no match reaches further back than the dictionary size).
+#[test]
+fn encoder_levels_and_dict_sizes_round_trip() {
+    use compcol::lzma2::{Encoder, EncoderConfig};
+    let mut data = flush_words(150_000, 3);
+    data.extend_from_slice(&flush_noise(10_000, 4));
+    data.extend_from_within(..60_000);
+    for level in 0..=10u8 {
+        for dict in [4096u32, 6000, 1 << 16, 1 << 20] {
+            let cfg = EncoderConfig::with_level(level).with_dict_size(dict);
+            let wire = encode_with(Encoder::with_config(cfg), &data);
+            let by_prop = DecoderConfig::with_dict_prop(cfg.dict_prop_byte());
+            let back = decode_all(&wire, by_prop, data.len()).unwrap();
+            assert!(back == data, "level {level} dict {dict}");
+            let exact = DecoderConfig::with_dict_size(dict as usize);
+            let back = decode_all(&wire, exact, data.len()).unwrap();
+            assert!(back == data, "level {level} dict {dict}, exact");
+        }
+    }
+}
+
+/// A repeat further back than the default 4 MiB is found with a larger
+/// dictionary: the second copy of the block costs next to nothing.
+#[test]
+fn large_dictionary_finds_far_repeat() {
+    use compcol::lzma2::{Encoder, EncoderConfig};
+    let block = flush_noise(256 << 10, 21);
+    let mut data = block.clone();
+    data.extend_from_slice(&flush_noise(4 << 20, 22));
+    data.extend_from_slice(&block);
+    for level in [1u8, 6] {
+        let small = EncoderConfig::with_level(level);
+        let large = small.with_dict_size(8 << 20);
+        let wire_small = encode_with(Encoder::with_config(small), &data);
+        let wire_large = encode_with(Encoder::with_config(large), &data);
+        assert!(
+            wire_large.len() + (250 << 10) < wire_small.len(),
+            "level {level}: {} vs {}",
+            wire_large.len(),
+            wire_small.len()
+        );
+        let cfg = DecoderConfig::with_dict_prop(large.dict_prop_byte());
+        assert!(decode_all_streaming(&wire_large, cfg, data.len()).unwrap() == data);
+    }
+}
+
+/// System `xz` decodes the raw stream given the configured dictionary.
+#[test]
+fn configured_dictionary_interoperates_with_system_xz_raw() {
+    use compcol::lzma2::{Encoder, EncoderConfig};
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let available = Command::new("xz")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !available {
+        println!("skipping: xz not installed");
+        return;
+    }
+    let mut data = flush_words(200_000, 5);
+    data.extend_from_slice(&flush_noise(5_000, 6));
+    data.extend_from_within(..100_000);
+    for (level, dict) in [(0u8, 4096u32), (3, 70_000), (9, 1 << 20), (6, 16 << 20)] {
+        let cfg = EncoderConfig::with_level(level).with_dict_size(dict);
+        let wire = encode_with(Encoder::with_config(cfg), &data);
+        let mut child = Command::new("xz")
+            .args(["--format=raw", &format!("--lzma2=dict={dict}"), "-d", "-c"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || stdin.write_all(&wire));
+        let out = child.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        assert!(out.status.success(), "level {level} dict {dict}");
+        assert!(out.stdout == data, "level {level} dict {dict}");
+    }
+}

@@ -169,8 +169,10 @@ pub use crate::lzma2_internal::lzma2_decoder::{DEFAULT_MAX_DICT_SIZE, MAX_DICT_S
 use crate::lzma2_internal::lzma2_decoder::{
     IN_REQUIRED, Lzma2Props, LzmaCore, OutputMode, effective_max_dict_size, lzma2_dict_size,
 };
+pub use crate::lzma2_internal::lzma2_encoder::MAX_ENCODER_DICT_SIZE;
 use crate::lzma2_internal::lzma2_encoder::{
-    EncoderParams, LZMA2_PROPS_BYTE, Lzma2Chunk, Lzma2StreamEncoder,
+    EncoderParams, LZMA2_PROPS_BYTE, Lzma2Chunk, Lzma2StreamEncoder, dict_prop_byte,
+    encoder_dict_size,
 };
 
 mod crc;
@@ -190,19 +192,18 @@ const STREAM_FLAGS: [u8; 2] = [0x00, STREAM_FLAGS_CHECK_CRC32];
 /// Filter ID 0x21 = LZMA2.
 const FILTER_ID_LZMA2: u8 = 0x21;
 
-/// Dictionary-size flag byte. Per the LZMA2 spec (xz-file-format.txt
-/// §5.3.1), values `0..=39` map to dictionary sizes via
+/// Default dictionary-size flag byte. Per the LZMA2 spec
+/// (xz-file-format.txt §5.3.1), values `0..=39` map to dictionary sizes via
 /// `(2 | (b & 1)) << (b/2 + 11)`, and `40` is the special "max" value
 /// (0xFFFFFFFF). `0x14` = 20 → `(2 | 0) << (10 + 11)` = `2 << 21` =
 /// 4 MiB, a standard mid-range choice that matches xz-utils' default
 /// for small files and bounds the decoder's window allocation
-/// predictably. Our compressed encoder uses this same value as the
-/// `dict_size` ceiling for match distances, so the produced LZMA2
-/// stream is self-consistent.
+/// predictably. The encoder writes the flag of its dictionary size
+/// (`dict_prop_byte`), which is this one by default.
+#[cfg(test)]
 const LZMA2_DICT_FLAG: u8 = 0x14;
 
-/// Dictionary size in bytes derived from [`LZMA2_DICT_FLAG`]. Kept in
-/// sync manually: 0x14 → 4 MiB.
+/// Default encoder dictionary size: 4 MiB (flag `0x14`).
 const LZMA2_DICT_SIZE: u32 = 4 * 1024 * 1024;
 
 /// Maximum uncompressed payload bytes per LZMA2 chunk we emit. The
@@ -464,10 +465,10 @@ fn varint_decode(buf: &[u8], pos: &mut usize) -> Result<Option<u64>, Error> {
 ///
 /// Note: the level is fully threaded into our LZMA2 chunk encoder's
 /// match-finder tuning (chain budget + nice-match cutoff). It does not
-/// currently affect the dictionary size advertised in the Block Header
-/// (we stick with `LZMA2_DICT_SIZE` = 4 MiB regardless), nor the LZMA
-/// literal-context (`lc/lp/pb`) properties (we always emit the canonical
-/// `lc=3, lp=0, pb=2` triple).
+/// affect the dictionary size advertised in the Block Header (4 MiB unless
+/// set with [`Encoder::with_dict_size`]), nor the LZMA literal-context
+/// (`lc/lp/pb`) properties (we always emit the canonical `lc=3, lp=0,
+/// pb=2` triple).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EncoderConfig {
     /// Compression level in `0..=9`.
@@ -579,7 +580,7 @@ fn build_stream_header() -> [u8; 12] {
 ///          | header_padding... | crc32]`. We then pad with zero bytes so
 /// the total block-header size is a multiple of 4, and append the 4-byte
 /// little-endian CRC32 of everything before the CRC.
-fn build_block_header() -> Vec<u8> {
+fn build_block_header(dict_flag: u8) -> Vec<u8> {
     // First compute the minimum size before padding+CRC: 1 (size byte) + 1
     // (flags) + 1 (filter id) + 1 (size of props) + 1 (dict flag) + 4 (CRC)
     // = 9. Round up to next multiple of 4 => 12.
@@ -600,7 +601,7 @@ fn build_block_header() -> Vec<u8> {
         // Filter Flags entry: filter id varint | size_of_props varint | props
         h.push(FILTER_ID_LZMA2);
         h.push(0x01); // size of filter properties = 1 byte
-        h.push(LZMA2_DICT_FLAG);
+        h.push(dict_flag);
         // Header padding (zeros) to bring total - 4 (CRC) up to 8.
         while h.len() < total - 4 {
             h.push(0x00);
@@ -717,6 +718,9 @@ pub struct Encoder {
     /// across `reset` per the trait contract that configuration survives
     /// resets.
     enc_params: EncoderParams,
+    /// Dictionary size (match-distance bound, declared in the Block
+    /// Header), already clamped. Preserved across `reset`.
+    dict_size: u32,
 }
 
 impl Encoder {
@@ -741,9 +745,57 @@ impl Encoder {
             check: Crc32::new(),
             uncompressed_total: 0,
             compressed_payload_bytes: 0,
-            block_header_len: build_block_header().len() as u64,
+            block_header_len: build_block_header(dict_prop_byte(LZMA2_DICT_SIZE)).len() as u64,
             enc_params: EncoderParams::from_level(config.level),
+            dict_size: LZMA2_DICT_SIZE,
         }
+    }
+
+    /// Use a dictionary of `bytes` bytes instead of the default 4 MiB,
+    /// brought into `4 KiB..=`[`MAX_ENCODER_DICT_SIZE`]: matches reach that
+    /// far back, and the Block Header declares the smallest LZMA2
+    /// dictionary size (2^n or 3 × 2^n bytes) covering it, which is what a
+    /// decoder allocates for its window. xz-utils' presets use 256 KiB
+    /// (`-0`) to 64 MiB (`-9`); `xz -6` uses 8 MiB. Note that decoders
+    /// limit the window they accept: ours to 128 MiB by default (see
+    /// [`DecoderConfig::max_dict_size`]).
+    ///
+    /// The encoder's memory grows with the dictionary (allocated when the
+    /// first byte comes in, touched as the input reaches it): with `d` the
+    /// dictionary size rounded up to a power of two, `8 × d` bytes of match
+    /// finder at levels 3–9 (`4 ×` the dictionary plus 275 bytes, rounded
+    /// up to a power of two, at levels 0–2), up to twice the dictionary
+    /// plus 1 MiB of window, and a hash table of up to 64 MiB — about
+    /// 700 MiB for 64 MiB at level 9.
+    ///
+    /// Configure a new encoder with it: this starts the stream afresh,
+    /// discarding anything already given to the encoder (as
+    /// [`reset`](crate::Encoder::reset) does).
+    ///
+    /// ```
+    /// use compcol::xz::{Encoder, EncoderConfig};
+    ///
+    /// // `xz -9`: level 9 with a 64 MiB dictionary.
+    /// let enc = Encoder::with_config(EncoderConfig { level: 9 }).with_dict_size(64 << 20);
+    /// assert_eq!(enc.dict_size(), 64 << 20);
+    /// ```
+    #[must_use]
+    pub fn with_dict_size(mut self, bytes: u32) -> Self {
+        self.dict_size = encoder_dict_size(bytes);
+        self.raw_reset();
+        self
+    }
+
+    /// The dictionary size (in bytes) the encoder uses: no match reaches
+    /// further back. The Block Header declares the smallest LZMA2
+    /// dictionary size at least this large.
+    pub const fn dict_size(&self) -> u32 {
+        self.dict_size
+    }
+
+    /// The Block Header of this encoder's Blocks.
+    fn block_header(&self) -> Vec<u8> {
+        build_block_header(dict_prop_byte(self.dict_size))
     }
 
     /// Push bytes from `pending[pending_idx..]` into `output`. Returns true
@@ -777,7 +829,7 @@ impl Encoder {
     /// Lazily create the bounded-memory LZMA2 stream encoder on first use.
     fn stream(&mut self) -> &mut Lzma2StreamEncoder {
         self.stream
-            .get_or_insert_with(|| Lzma2StreamEncoder::new(LZMA2_DICT_SIZE, self.enc_params))
+            .get_or_insert_with(|| Lzma2StreamEncoder::new(self.dict_size, self.enc_params))
     }
 
     fn stage_chunks(&mut self, chunks: Vec<Lzma2Chunk>) {
@@ -917,7 +969,7 @@ impl RawEncoder for Encoder {
                 EncPhase::StreamHeader => {
                     if self.drain_pending(output, &mut written) {
                         // Now stage the block header.
-                        let bh = build_block_header();
+                        let bh = self.block_header();
                         self.pending.extend_from_slice(&bh);
                         self.pending_idx = 0;
                         self.phase = EncPhase::BlockHeader;
@@ -1014,7 +1066,7 @@ impl RawEncoder for Encoder {
             match self.phase {
                 EncPhase::StreamHeader => {
                     if self.drain_pending(output, &mut written) {
-                        let bh = build_block_header();
+                        let bh = self.block_header();
                         self.pending.extend_from_slice(&bh);
                         self.pending_idx = 0;
                         self.phase = EncPhase::BlockHeader;
@@ -1170,7 +1222,8 @@ impl RawEncoder for Encoder {
                         });
                     }
                     if self.phase == EncPhase::StreamHeader {
-                        self.pending.extend_from_slice(&build_block_header());
+                        let bh = self.block_header();
+                        self.pending.extend_from_slice(&bh);
                         self.pending_idx = 0;
                         self.phase = EncPhase::BlockHeader;
                     } else {
@@ -1228,6 +1281,7 @@ impl RawEncoder for Encoder {
         // Preserve the configured match-finder tuning across reset, per the
         // trait contract — only the streaming bookkeeping is wiped.
         let params = self.enc_params;
+        let dict_size = self.dict_size;
         let header = build_stream_header();
         let mut pending = Vec::with_capacity(12);
         pending.extend_from_slice(&header);
@@ -1241,8 +1295,9 @@ impl RawEncoder for Encoder {
             check: Crc32::new(),
             uncompressed_total: 0,
             compressed_payload_bytes: 0,
-            block_header_len: build_block_header().len() as u64,
+            block_header_len: build_block_header(dict_prop_byte(dict_size)).len() as u64,
             enc_params: params,
+            dict_size,
         };
     }
 }

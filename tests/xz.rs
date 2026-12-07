@@ -2749,3 +2749,80 @@ fn contiguous_may_meet_another_defect_first() {
         Err(Error::Corrupt)
     );
 }
+
+// ─── encoder dictionary size ────────────────────────────────────────────
+
+/// The Block Header declares the configured dictionary (the smallest
+/// LZMA2 size covering it); every level round-trips with it, through our
+/// decoder and, when installed, system `xz`; and `reset` keeps it.
+#[test]
+fn encoder_dict_size_is_declared_and_round_trips() {
+    let mut data = flush_words(120_000, 3);
+    data.extend_from_slice(&flush_noise(8_000, 4));
+    data.extend_from_within(..50_000);
+    assert_eq!(Encoder::new().dict_size(), 4 << 20);
+    for (asked, used, flag) in [
+        (0u32, 4096u32, 0x00u8),
+        (6000, 6000, 0x01),
+        (1 << 20, 1 << 20, 0x10),
+        (16 << 20, 16 << 20, 0x18),
+        (64 << 20, 64 << 20, 0x1C),
+    ] {
+        for level in [0u8, 2, 3, 6, 9] {
+            let mut enc = Encoder::with_config(EncoderConfig { level }).with_dict_size(asked);
+            assert_eq!(enc.dict_size(), used);
+            let wire = encode_chunked(&mut enc, &data, 1 << 16, 1 << 16);
+            assert_eq!(wire[12..17], [0x02, 0x00, 0x21, 0x01, flag]);
+            assert!(decode_chunked(&wire, 1 << 16, 1 << 16).unwrap() == data);
+            if let Ok(mut child) = Command::new("xz")
+                .args(["-d", "-c"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+            {
+                let mut stdin = child.stdin.take().unwrap();
+                let w = wire.clone();
+                let writer = std::thread::spawn(move || stdin.write_all(&w));
+                let out = child.wait_with_output().unwrap();
+                writer.join().unwrap().unwrap();
+                assert!(
+                    out.status.success() && out.stdout == data,
+                    "{asked} {level}"
+                );
+            }
+            // Configuration survives a reset.
+            enc.reset();
+            assert_eq!(enc.dict_size(), used);
+            assert!(encode_chunked(&mut enc, &data, 1 << 16, 1 << 16) == wire);
+        }
+    }
+    // The default is unchanged: `with_dict_size(4 MiB)` is `new()`.
+    let a = encode_chunked(&mut Encoder::new(), &data, 4096, 4096);
+    let b = encode_chunked(
+        &mut Encoder::new().with_dict_size(4 << 20),
+        &data,
+        4096,
+        4096,
+    );
+    assert!(a == b);
+}
+
+/// A repeat further back than the default 4 MiB is found with a larger
+/// dictionary.
+#[test]
+fn encoder_large_dictionary_finds_far_repeat() {
+    let block = flush_noise(256 << 10, 21);
+    let mut data = block.clone();
+    data.extend_from_slice(&flush_noise(4 << 20, 22));
+    data.extend_from_slice(&block);
+    let small = encode_chunked(&mut Encoder::new(), &data, 1 << 16, 1 << 16);
+    let mut enc = Encoder::new().with_dict_size(8 << 20);
+    let large = encode_chunked(&mut enc, &data, 1 << 16, 1 << 16);
+    assert!(
+        large.len() + (250 << 10) < small.len(),
+        "{} vs {}",
+        large.len(),
+        small.len()
+    );
+    assert!(decode_chunked_streaming(&large, 1 << 16, 1 << 16).unwrap() == data);
+}

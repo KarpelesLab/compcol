@@ -17,6 +17,57 @@ use crate::lzma::engine::{
 /// Packed LZMA properties byte: lc=3, lp=0, pb=2 → 0x5d.
 pub(crate) const LZMA2_PROPS_BYTE: u8 = crate::lzma::engine::PROPS_BYTE;
 
+// ─── encoder dictionary size ─────────────────────────────────────────────
+
+/// Smallest dictionary the LZMA2 encoders use (and the smallest the LZMA2
+/// dictionary-size property can express): 4 KiB.
+pub(crate) const MIN_ENCODER_DICT_SIZE: u32 = 4096;
+
+/// Largest dictionary the LZMA2 encoders (`lzma2::Encoder`,
+/// `xz::Encoder`) use; a larger request is treated as this.
+///
+/// 1.5 GiB on 64-bit targets — the limit of xz-utils' and 7-Zip's
+/// encoders, so every stream they can decode with a window this size is
+/// one we may produce. On targets with a smaller address space it is
+/// 128 MiB: the binary-tree match finder keeps two 4-byte links per
+/// position of a power-of-two ring covering the dictionary (`8 ×` the
+/// dictionary rounded up to a power of two), which past that would not
+/// be a valid allocation there at all.
+pub const MAX_ENCODER_DICT_SIZE: u32 = if usize::BITS >= 64 {
+    3 << 29
+} else {
+    128 << 20
+};
+
+/// `bytes` brought into `MIN_ENCODER_DICT_SIZE..=MAX_ENCODER_DICT_SIZE`:
+/// the dictionary size the encoders actually use.
+pub(crate) const fn encoder_dict_size(bytes: u32) -> u32 {
+    if bytes < MIN_ENCODER_DICT_SIZE {
+        MIN_ENCODER_DICT_SIZE
+    } else if bytes > MAX_ENCODER_DICT_SIZE {
+        MAX_ENCODER_DICT_SIZE
+    } else {
+        bytes
+    }
+}
+
+/// The LZMA2 dictionary-size property byte (the xz LZMA2 filter property,
+/// and the 7z LZMA2 coder property) declaring a dictionary of at least
+/// `dict_size` bytes: the smallest `p` in `0..=39` whose size
+/// `(2 | (p & 1)) << (p / 2 + 11)` — i.e. 2^n or 3 × 2^n, from 4 KiB to
+/// 3 GiB — is `≥ dict_size`, or `40` (4 GiB − 1) above 3 GiB.
+pub(crate) const fn dict_prop_byte(dict_size: u32) -> u8 {
+    let mut p = 0u8;
+    while p < 40 {
+        let size = (2u64 | (p as u64 & 1)) << (p / 2 + 11);
+        if size >= dict_size as u64 {
+            return p;
+        }
+        p += 1;
+    }
+    40
+}
+
 // ─── public chunk encoder ────────────────────────────────────────────────
 
 /// Encode `input` as a single LZMA2 compressed chunk payload (the
@@ -497,6 +548,56 @@ mod tests {
         }
         assert_eq!(off, data.len(), "chunks do not cover the input");
         assert!(compressed_chunks > 0);
+    }
+
+    /// The property byte is the smallest whose dictionary covers the size,
+    /// and decodes (per the decoder's own table) to at least that size.
+    #[test]
+    fn dict_prop_byte_is_smallest_covering_code() {
+        use crate::lzma2_internal::lzma2_decoder::lzma2_dict_size;
+
+        for (size, prop) in [
+            (0, 0),
+            (1, 0),
+            (4096, 0),
+            (4097, 1),
+            (6144, 1),
+            (6145, 2),
+            (1 << 20, 16),
+            ((1 << 20) + 1, 17),
+            (4 << 20, 20),
+            (16 << 20, 24),
+            (64 << 20, 28),
+            (3 << 29, 37),
+            (3 << 30, 39),
+            ((3 << 30) + 1, 40),
+            (u32::MAX, 40),
+        ] {
+            assert_eq!(dict_prop_byte(size), prop, "size {size}");
+        }
+        let mut s = 1u32;
+        while s < u32::MAX / 3 {
+            for size in [s - 1, s, s + 1, s * 3 / 2, s * 3] {
+                let p = dict_prop_byte(size);
+                let declared = lzma2_dict_size(p).unwrap() as u64;
+                assert!(declared >= size as u64, "size {size}");
+                if p > 0 {
+                    let below = lzma2_dict_size(p - 1).unwrap() as u64;
+                    assert!(below < size as u64, "size {size} not smallest");
+                }
+            }
+            s <<= 1;
+        }
+    }
+
+    #[test]
+    fn encoder_dict_size_is_clamped() {
+        assert_eq!(encoder_dict_size(0), 4096);
+        assert_eq!(encoder_dict_size(4095), 4096);
+        assert_eq!(encoder_dict_size(5000), 5000);
+        assert_eq!(encoder_dict_size(u32::MAX), MAX_ENCODER_DICT_SIZE);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(dict_prop_byte(MAX_ENCODER_DICT_SIZE), 37);
     }
 
     /// The absolute stream offsets must not wrap at 4 GiB on 32-bit targets:

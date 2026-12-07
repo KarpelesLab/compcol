@@ -101,11 +101,15 @@
 //! A raw LZMA2 stream carries **no** dictionary size in band — that value is
 //! the 7z coder property the decoder receives out of band (via
 //! [`DecoderConfig::with_dict_prop`] / [`DecoderConfig::with_dict_size`]).
-//! The encoder bounds its match distances by a fixed 4 MiB dictionary (the
-//! [`crate::xz`] default), so a decoder built with the default config — which
-//! also uses a 4 MiB window — round-trips the output exactly. If you transport
-//! this stream inside a 7z container, advertise a dictionary size of at least
-//! 4 MiB in the coder property.
+//! The encoder bounds its match distances by its dictionary size: 4 MiB by
+//! default (the [`crate::xz`] default), so a decoder built with the default
+//! config — which also uses a 4 MiB window — round-trips the output exactly.
+//! [`EncoderConfig`] sets another size (and the compression level) for
+//! [`Encoder::with_config`]; the decoder must then be told a dictionary at
+//! least that large. [`EncoderConfig::dict_prop_byte`] (or
+//! [`Encoder::dict_prop_byte`]) gives the matching property byte — the 7z
+//! coder property to store with the stream, and what
+//! [`DecoderConfig::with_dict_prop`] takes.
 //!
 //! ### Flush
 //!
@@ -139,8 +143,9 @@ const DEFAULT_DICT: usize = 4 * 1024 * 1024;
 /// Raw LZMA2 stream codec (7-Zip coder id 21).
 ///
 /// Both directions are implemented: the [`Encoder`] emits a raw LZMA2 chunk
-/// stream (full-reset chunks + `0x00` end marker) bounded by a 4 MiB
-/// dictionary, and the [`Decoder`] consumes that stream. The dictionary size
+/// stream (chunks + `0x00` end marker) bounded by its dictionary size (4 MiB
+/// unless set with [`EncoderConfig`]), and the [`Decoder`] consumes that
+/// stream. The dictionary size
 /// is out of band (see the [module docs](self#dictionary-size-contract)); a
 /// default-config decoder round-trips the default-config encoder's output.
 #[derive(Debug, Clone, Copy, Default)]
@@ -273,17 +278,130 @@ fn resolve_dict_size(cfg: &DecoderConfig) -> Result<usize, Error> {
 
 // ─── encoder ──────────────────────────────────────────────────────────────
 
+pub use crate::lzma2_internal::lzma2_encoder::MAX_ENCODER_DICT_SIZE;
 use crate::lzma2_internal::lzma2_encoder::{
-    EncoderParams, LZMA2_PROPS_BYTE, Lzma2Chunk, Lzma2StreamEncoder,
+    EncoderParams, LZMA2_PROPS_BYTE, Lzma2Chunk, Lzma2StreamEncoder, dict_prop_byte,
+    encoder_dict_size,
 };
 
-/// Dictionary size (in bytes) the encoder advertises to the LZMA chunk
-/// coder as the match-distance ceiling. Fixed at 4 MiB — the [`crate::xz`]
-/// default — so a default-config [`Decoder`] (also 4 MiB) round-trips.
+/// Default encoder dictionary size: 4 MiB — the [`crate::xz`] default and
+/// the size a default-config [`Decoder`] assumes, so the two round-trip.
 const ENC_DICT_SIZE: u32 = DEFAULT_DICT as u32;
 
 /// Default compression level (mirrors xz-utils' and [`crate::xz`]'s default).
 const ENC_DEFAULT_LEVEL: u8 = 6;
+
+/// Encoder configuration for raw LZMA2: the compression level and the
+/// dictionary size.
+///
+/// * `level` (`0..=9`, default 6; values above 9 act as 9) is the effort
+///   of the xz / 7-Zip presets: 0–2 a greedy parse over a hash chain, 3–9 a
+///   cost-based optimal parse over a binary-tree match finder searching
+///   deeper with each level. Unlike those presets, it does **not** set the
+///   dictionary size: a raw LZMA2 stream does not carry that, so it is
+///   kept at the 4 MiB a default [`DecoderConfig`] assumes unless set with
+///   [`with_dict_size`](Self::with_dict_size). For the presets' sizes, set
+///   both: 256 KiB at level 0, 1 MiB at 1, 2 MiB at 2, 4 MiB at 3–4, 8 MiB
+///   at 5–6, 16 / 32 / 64 MiB at 7 / 8 / 9 (7-Zip's `-mx5` and `-mx9` use
+///   16 MiB and 64 MiB).
+/// * `dict_size` (bytes, default 4 MiB) bounds the match distances. It is
+///   used as given, brought into `4 KiB..=`[`MAX_ENCODER_DICT_SIZE`]; the
+///   decoder must be told a dictionary at least that large, which
+///   [`dict_prop_byte`](Self::dict_prop_byte) gives as the 7z coder
+///   property (see the [module docs](self#dictionary-size-contract)).
+///
+/// ## Memory
+///
+/// The encoder's memory grows with the dictionary (allocated when the first
+/// byte comes in, and only touched as the input reaches it): with `d` the
+/// dictionary size rounded up to a power of two, `8 × d` bytes for the
+/// binary-tree match finder of levels 3–9 (levels 0–2: `4 ×` the
+/// dictionary plus 275 bytes, rounded up to a power of two, for their
+/// hash chain), up to `2 ×` the dictionary plus 1 MiB of window, and a
+/// hash table of up to 64 MiB. A 64 MiB dictionary at level 9 is thus about 700 MiB
+/// once the input is that long; the default 4 MiB about 50 MiB.
+///
+/// The struct is `#[non_exhaustive]`: build it with [`EncoderConfig::new`]
+/// (or `default()`), [`EncoderConfig::with_level`] and the `with_*`
+/// methods.
+///
+/// Note that [`Lzma2`]'s [`Algorithm::EncoderConfig`] is `()` (the
+/// default encoder); use [`Encoder::with_config`] to apply this one.
+///
+/// ```
+/// use compcol::lzma2::{Decoder, DecoderConfig, Encoder, EncoderConfig};
+///
+/// // 7-Zip's `-mx9`: level 9, a 64 MiB dictionary.
+/// let cfg = EncoderConfig::with_level(9).with_dict_size(64 << 20);
+/// assert_eq!(cfg.effective_dict_size(), 64 << 20);
+/// // The 7z coder property to write next to the stream.
+/// assert_eq!(cfg.dict_prop_byte(), 28);
+///
+/// let enc = Encoder::with_config(cfg);
+/// assert_eq!(enc.dict_prop_byte(), 28);
+/// // ... and the decoder that reads it back.
+/// let dec = Decoder::new(DecoderConfig::with_dict_prop(cfg.dict_prop_byte()));
+/// # let _ = (enc, dec);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct EncoderConfig {
+    /// Compression level in `0..=9` (values above 9 act as 9). Default 6.
+    pub level: u8,
+    /// Dictionary size in bytes. Default 4 MiB. Values below 4 KiB are
+    /// treated as 4 KiB and values above [`MAX_ENCODER_DICT_SIZE`] as that
+    /// (see [`effective_dict_size`](Self::effective_dict_size)).
+    pub dict_size: u32,
+}
+
+impl EncoderConfig {
+    /// The default configuration: level 6, a 4 MiB dictionary — what
+    /// [`Encoder::new`] uses.
+    pub const fn new() -> Self {
+        Self {
+            level: ENC_DEFAULT_LEVEL,
+            dict_size: ENC_DICT_SIZE,
+        }
+    }
+
+    /// The default configuration at compression level `level` (`0..=9`;
+    /// values above 9 act as 9). The dictionary stays 4 MiB.
+    pub const fn with_level(level: u8) -> Self {
+        Self {
+            level,
+            ..Self::new()
+        }
+    }
+
+    /// Use a dictionary of `bytes` bytes (brought into
+    /// `4 KiB..=`[`MAX_ENCODER_DICT_SIZE`]).
+    #[must_use]
+    pub const fn with_dict_size(mut self, bytes: u32) -> Self {
+        self.dict_size = bytes;
+        self
+    }
+
+    /// The dictionary size the encoder uses: `dict_size` brought into
+    /// `4 KiB..=`[`MAX_ENCODER_DICT_SIZE`]. No match reaches further back.
+    pub const fn effective_dict_size(&self) -> u32 {
+        encoder_dict_size(self.dict_size)
+    }
+
+    /// The LZMA2 dictionary-size property byte for this configuration —
+    /// the 7z LZMA2 coder property (and the xz LZMA2 filter property),
+    /// to pass to [`DecoderConfig::with_dict_prop`]. It is the smallest
+    /// code whose size (2^n or 3 × 2^n bytes, from 4 KiB) is at least
+    /// [`effective_dict_size`](Self::effective_dict_size).
+    pub const fn dict_prop_byte(&self) -> u8 {
+        dict_prop_byte(self.effective_dict_size())
+    }
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 /// Maximum uncompressed bytes buffered per LZMA2 chunk. Capped at 65_536 so
 /// both the uncompressed-chunk 16-bit size field and the compressed-chunk
@@ -311,9 +429,10 @@ enum EncPhase {
 /// Emits the raw LZMA2 chunk stream consumed by [`Decoder`] — a sequence of
 /// full-reset chunks terminated by a single `0x00` end marker. There is **no**
 /// `.xz` container (no stream magic, block header, index, or CRC); for that,
-/// use [`crate::xz`]. Match distances are bounded by a fixed 4 MiB dictionary
-/// that the decoder must be told about out of band (see the
-/// [module docs](self#dictionary-size-contract)).
+/// use [`crate::xz`]. Match distances are bounded by the dictionary size —
+/// 4 MiB unless set with [`EncoderConfig`] — that the decoder must be told
+/// about out of band (see the [module docs](self#dictionary-size-contract)
+/// and [`Encoder::dict_prop_byte`]).
 ///
 /// Each chunk is independently decodable: the encoder always full-resets
 /// (dict + props + state) at the chunk boundary, emitting a compressed chunk
@@ -341,6 +460,9 @@ pub struct Encoder {
     stream_finished: bool,
     /// Level-derived match-finder tuning; preserved across `reset`.
     params: EncoderParams,
+    /// Dictionary size (match-distance bound), already clamped; preserved
+    /// across `reset`.
+    dict_size: u32,
 }
 
 impl Default for Encoder {
@@ -350,8 +472,41 @@ impl Default for Encoder {
 }
 
 impl Encoder {
-    /// Build an encoder at the default compression level (6).
+    /// Build an encoder at the default compression level (6) with a 4 MiB
+    /// dictionary (`EncoderConfig::new()`).
     pub fn new() -> Self {
+        Self::with_config(EncoderConfig::new())
+    }
+
+    /// Build an encoder with the given level and dictionary size (see
+    /// [`EncoderConfig`], which also covers the memory this takes).
+    /// Out-of-range values are brought into range, never refused.
+    ///
+    /// ```
+    /// use compcol::lzma2::{DecoderConfig, Encoder, EncoderConfig, Lzma2};
+    /// use compcol::{Algorithm, ContiguousDecoder, Decoder, Encoder as _, Status};
+    ///
+    /// let data = b"abcabcabcabc hello hello hello".repeat(100);
+    /// let mut enc = Encoder::with_config(EncoderConfig::with_level(9).with_dict_size(1 << 20));
+    /// let mut out = vec![0u8; 4096];
+    /// let (p, _) = enc.encode(&data, &mut out)?;
+    /// assert_eq!(p.consumed, data.len());
+    /// let mut n = p.written;
+    /// loop {
+    ///     let (p, st) = enc.finish(&mut out[n..])?;
+    ///     n += p.written;
+    ///     if st == Status::StreamEnd {
+    ///         break;
+    ///     }
+    /// }
+    ///
+    /// let mut dec = Lzma2::decoder_with(DecoderConfig::with_dict_prop(enc.dict_prop_byte()));
+    /// let mut back = vec![0u8; data.len()];
+    /// dec.decode_contiguous(&out[..n], &mut back, 0)?;
+    /// assert_eq!(back, data);
+    /// # Ok::<(), compcol::Error>(())
+    /// ```
+    pub fn with_config(cfg: EncoderConfig) -> Self {
         Self {
             phase: EncPhase::Body,
             pending: Vec::new(),
@@ -359,14 +514,28 @@ impl Encoder {
             stream: None,
             staged_input: Vec::new(),
             stream_finished: false,
-            params: EncoderParams::from_level(ENC_DEFAULT_LEVEL),
+            params: EncoderParams::from_level(cfg.level),
+            dict_size: cfg.effective_dict_size(),
         }
+    }
+
+    /// The dictionary size (in bytes) the encoder uses: no match reaches
+    /// further back. The decoder needs a dictionary at least this large.
+    pub const fn dict_size(&self) -> u32 {
+        self.dict_size
+    }
+
+    /// The LZMA2 dictionary-size property byte matching
+    /// [`dict_size`](Self::dict_size): the 7z LZMA2 coder property to
+    /// store with the stream (see [`EncoderConfig::dict_prop_byte`]).
+    pub const fn dict_prop_byte(&self) -> u8 {
+        dict_prop_byte(self.dict_size)
     }
 
     /// Lazily create the bounded-memory LZMA2 stream encoder on first use.
     fn stream(&mut self) -> &mut Lzma2StreamEncoder {
         self.stream
-            .get_or_insert_with(|| Lzma2StreamEncoder::new(ENC_DICT_SIZE, self.params))
+            .get_or_insert_with(|| Lzma2StreamEncoder::new(self.dict_size, self.params))
     }
 
     /// Push staged bytes from `pending[pending_idx..]` into `output`. Returns
@@ -393,7 +562,7 @@ impl Encoder {
     /// ([`Lzma2StreamEncoder`]): the first chunk resets the dictionary (`0xE0`
     /// compressed / `0x01` uncompressed) and every later chunk continues it
     /// (`0xC0` compressed / `0x02` uncompressed), so cross-chunk matches (up to
-    /// the 4 MiB dictionary) are found, while peak memory stays `O(dict_size)`.
+    /// the dictionary size) are found, while peak memory stays `O(dict_size)`.
     /// The caller appends the `0x00` end marker afterwards.
     fn stage_chunks(&mut self, chunks: Vec<Lzma2Chunk>) {
         for chunk in chunks {
