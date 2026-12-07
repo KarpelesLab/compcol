@@ -10,66 +10,69 @@ use alloc::vec::Vec;
 use crate::error::Error;
 
 use super::lanes::{LaneBufs, lanes};
+use super::sais::{Workspace, sort_rotations_in};
 
-/// Forward BWT of a single non-empty block.
-///
-/// Returns `(last_column, primary_index)` where `last_column.len() ==
-/// block.len()` and `primary_index < block.len()`.
-///
-/// # Panics
-///
-/// Never panics for `block.len() >= 1`. Callers must not pass an empty block
-/// (the encoder never produces zero-length blocks); an empty block would yield
-/// an empty column and a meaningless primary index.
-pub(super) fn forward(block: &[u8]) -> (Vec<u8>, usize) {
-    let n = block.len();
-    debug_assert!(n >= 1);
-
-    // `sa[r]` = starting offset of the cyclic rotation ranked `r`.
-    let sa = sort_rotations(block);
-
-    // Last column: the byte just before the rotation's start, cyclically.
-    // L[r] = block[(sa[r] + n - 1) mod n].
-    let mut last_col = vec![0u8; n];
-    let mut primary = 0usize;
-    for (r, &start) in sa.iter().enumerate() {
-        let start = start as usize;
-        // (start + n - 1) % n, computed without underflow.
-        let prev = if start == 0 { n - 1 } else { start - 1 };
-        last_col[r] = block[prev];
-        if start == 0 {
-            primary = r;
-        }
-    }
-    (last_col, primary)
+/// Working memory of [`forward`], kept from block to block.
+#[derive(Debug, Default)]
+pub(super) struct ForwardBufs {
+    ws: Workspace,
 }
 
-/// Sort the `n` cyclic rotations of `block` and return their starting offsets
-/// in sorted order (`sa[r]` = offset of the rotation ranked `r`), equal
-/// rotations by ascending offset.
+/// Forward BWT of a single non-empty block into `out` (`block.len()`
+/// bytes): `out` receives the last column, and the primary index is
+/// returned (`< block.len()`).
 ///
-/// A primitive block is sorted by [`super::sais::sort_rotations`] in
+/// The rotations are sorted in their cyclic order with equal rotations
+/// by ascending offset, the last column is `L[r] = block[(sa[r] + n - 1)
+/// mod n]` for the rotation ranked `r` starting at `sa[r]`, and the
+/// primary index is the rank of the rotation starting at offset 0.
+///
+/// A primitive block is sorted by [`super::sais::sort_rotations_in`] in
 /// linear time. A periodic one, `U^k` with `U` primitive, has `k` copies
 /// of each rotation of `U`: rotation `r` of `U` is rotation `r + t|U|` of
-/// the block for every `t < k`, so sorting `U`'s rotations and listing
-/// each one's `k` offsets in ascending order gives the stable order.
-fn sort_rotations(block: &[u8]) -> Vec<u32> {
-    match super::sais::sort_rotations(block) {
-        Ok(order) => order,
+/// the block for every `t < k`, all with the same last byte, so each of
+/// `U`'s ranks stands for `k` equal bytes of the column, the one of
+/// offset 0 (`t = 0`) first.
+pub(super) fn forward(block: &[u8], bufs: &mut ForwardBufs, out: &mut [u8]) -> usize {
+    let n = block.len();
+    debug_assert!(n >= 1 && out.len() == n);
+    let ws = &mut bufs.ws;
+    match sort_rotations_in(block, ws) {
+        Ok(m) => {
+            // Offsets are into the block rotated left by `m`, so the
+            // block's offset 0 is `n - m` there.
+            let (w, sa) = ws.rotated(n);
+            let origin = if m == 0 { 0 } else { (n - m) as u32 };
+            last_column(w, sa, out);
+            rank_of(sa, origin)
+        }
         Err(p) => {
-            // `p` is the smallest period, so `block[..p]` is primitive
-            // (the recursion is a single level deep).
-            let base = sort_rotations(&block[..p]);
-            let k = block.len() / p;
-            let mut order = Vec::with_capacity(block.len());
-            for &r in &base {
-                for t in 0..k {
-                    order.push(r + (t * p) as u32);
-                }
+            // `p` is the smallest period, so `block[..p]` is primitive.
+            let k = n / p;
+            let m = sort_rotations_in(&block[..p], ws).unwrap_or(0);
+            let (w, sa) = ws.rotated(p);
+            let origin = if m == 0 { 0 } else { (p - m) as u32 };
+            for (&s, chunk) in sa.iter().zip(out.chunks_exact_mut(k)) {
+                let s = s as usize;
+                chunk.fill(w[if s == 0 { p - 1 } else { s - 1 }]);
             }
-            order
+            rank_of(sa, origin) * k
         }
     }
+}
+
+/// `out[r] = w[(sa[r] + n - 1) mod n]`: the byte before each rotation.
+fn last_column(w: &[u8], sa: &[u32], out: &mut [u8]) {
+    let n = w.len();
+    for (o, &s) in out.iter_mut().zip(sa) {
+        let s = s as usize;
+        *o = w[if s == 0 { n - 1 } else { s - 1 }];
+    }
+}
+
+/// The rank of the rotation starting at `origin` (which is in `sa`).
+fn rank_of(sa: &[u32], origin: u32) -> usize {
+    sa.iter().position(|&s| s == origin).unwrap_or(0)
 }
 
 /// Working memory for [`inverse`], kept from block to block: fresh
@@ -240,6 +243,12 @@ fn few_runs(col: &[u8]) -> bool {
 mod transform_tests {
     use super::*;
     use alloc::vec::Vec;
+
+    fn forward(block: &[u8]) -> (Vec<u8>, usize) {
+        let mut out = vec![0u8; block.len()];
+        let p = super::forward(block, &mut ForwardBufs::default(), &mut out);
+        (out, p)
+    }
 
     /// Reference O(n² log n) rotation sort, used to cross-check the fast
     /// prefix-doubling sort. Builds every rotation explicitly and sorts.

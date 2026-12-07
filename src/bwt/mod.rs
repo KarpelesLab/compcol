@@ -172,9 +172,14 @@ impl Algorithm for Bwt {
 pub struct Encoder {
     block_size: usize,
     input: Vec<u8>,
-    output: Vec<u8>,
+    /// Offset in `input` of the next block to transform.
+    next_block: usize,
+    /// One encoded block that did not fit the caller's buffer, being
+    /// drained from `out_cursor`.
+    pending: Vec<u8>,
     out_cursor: usize,
-    finalized: bool,
+    /// Working memory of the transform, kept from block to block.
+    bufs: transform::ForwardBufs,
 }
 
 impl Encoder {
@@ -184,24 +189,30 @@ impl Encoder {
         Self {
             block_size: block_size.clamp(MIN_BLOCK_SIZE, MAX_BLOCK_SIZE),
             input: Vec::new(),
-            output: Vec::new(),
+            next_block: 0,
+            pending: Vec::new(),
             out_cursor: 0,
-            finalized: false,
+            bufs: transform::ForwardBufs::default(),
         }
     }
 
-    fn finalize(&mut self) {
-        for block in self.input.chunks(self.block_size) {
-            // `block` is never empty: chunks() of a non-empty slice yields
-            // non-empty chunks, and an empty input yields no chunks at all.
-            let (last_col, primary) = transform::forward(block);
-            let len = block.len() as u32;
-            self.output.extend_from_slice(&len.to_le_bytes());
-            self.output
-                .extend_from_slice(&(primary as u32).to_le_bytes());
-            self.output.extend_from_slice(&last_col);
-        }
+    /// Copy what is left of `pending` into `output`; returns how much.
+    fn drain(&mut self, output: &mut [u8]) -> usize {
+        let rest = &self.pending[self.out_cursor..];
+        let take = rest.len().min(output.len());
+        output[..take].copy_from_slice(&rest[..take]);
+        self.out_cursor += take;
+        take
     }
+}
+
+/// Encode `block` (non-empty, at most `MAX_BLOCK_SIZE` bytes) into `out`,
+/// exactly `8 + block.len()` bytes: the header, then the last column.
+fn encode_block(block: &[u8], bufs: &mut transform::ForwardBufs, out: &mut [u8]) {
+    let (header, column) = out.split_at_mut(8);
+    let primary = transform::forward(block, bufs, column);
+    header[..4].copy_from_slice(&(block.len() as u32).to_le_bytes());
+    header[4..].copy_from_slice(&(primary as u32).to_le_bytes());
 }
 
 impl RawEncoder for Encoder {
@@ -215,26 +226,40 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        if !self.finalized {
-            self.finalize();
-            self.finalized = true;
+        let mut written = self.drain(output);
+        // Blocks are transformed one at a time, each straight into
+        // `output` when it fits there, or else into `pending`.
+        while self.out_cursor == self.pending.len() && self.next_block < self.input.len() {
+            let start = self.next_block;
+            let end = start + self.block_size.min(self.input.len() - start);
+            // `block` is never empty: `start < input.len()`.
+            let block = &self.input[start..end];
+            self.next_block = end;
+            let size = 8 + block.len();
+            let room = &mut output[written..];
+            if room.len() >= size {
+                encode_block(block, &mut self.bufs, &mut room[..size]);
+                written += size;
+            } else {
+                self.pending.clear();
+                self.pending.resize(size, 0);
+                encode_block(block, &mut self.bufs, &mut self.pending);
+                self.out_cursor = 0;
+                written += self.drain(&mut output[written..]);
+            }
         }
-        let remaining = self.output.len() - self.out_cursor;
-        let take = remaining.min(output.len());
-        output[..take].copy_from_slice(&self.output[self.out_cursor..self.out_cursor + take]);
-        self.out_cursor += take;
         Ok(RawProgress {
             consumed: 0,
-            written: take,
-            done: self.out_cursor >= self.output.len(),
+            written,
+            done: self.out_cursor == self.pending.len() && self.next_block >= self.input.len(),
         })
     }
 
     fn raw_reset(&mut self) {
         self.input.clear();
-        self.output.clear();
+        self.next_block = 0;
+        self.pending.clear();
         self.out_cursor = 0;
-        self.finalized = false;
     }
 }
 
