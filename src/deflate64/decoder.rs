@@ -45,8 +45,10 @@ const WINDOW_SLACK: usize = 16;
 const RING_GAP: usize = 32;
 /// A call whose output buffer is no larger than this decodes ahead inside
 /// the ring (see [`Decoder::window`]); a larger one is decoded into
-/// directly.
-const AHEAD_MAX: usize = WINDOW_SIZE;
+/// directly. Decoding inside the ring costs a copy of the output; decoding
+/// into the caller's buffer costs a slower path for the matches that reach
+/// back before the call, which only pays off for the larger buffers.
+const AHEAD_MAX: usize = 4 * WINDOW_SIZE;
 
 /// Configuration for the deflate64 decoder.
 ///
