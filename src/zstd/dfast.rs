@@ -7,6 +7,8 @@
 //! by a step that grows with the length of the current literal run, so
 //! incompressible stretches are crossed quickly. Every probed position is
 //! recorded in both tables, and a few positions inside each match as well.
+//! Positions are taken two at a time, the four table slots read before any
+//! candidate is checked, so the lookups overlap.
 //!
 //! Compared with the hash-chain matcher this does a bounded, small amount of
 //! work per position and touches two table slots instead of walking a chain
