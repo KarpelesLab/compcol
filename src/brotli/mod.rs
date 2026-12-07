@@ -4,11 +4,15 @@
 //!
 //! # Scope of this build
 //!
-//! - **Encoder**: emits compressed Brotli meta-blocks of up to 256 KiB
-//!   with a single block-type per category (NBLTYPESL/I/D = 1), literal
-//!   context modelling (a context map over up to a few literal trees),
-//!   and the simplest distance parameter set (NPOSTFIX = 0, NDIRECT = 0).
-//!   LZ77 matches reach back across meta-blocks up to the window — 4 MiB
+//! - **Encoder**: parses the input 64 KiB (qualities 0–3) or 256 KiB
+//!   at a time. Qualities 0–3 emit a meta-block per such block, with one
+//!   block type per category, a literal context map over a few trees,
+//!   and the simplest distance parameters (NPOSTFIX = 0, NDIRECT = 0).
+//!   From quality 4 the commands of several blocks are gathered into
+//!   meta-blocks of up to 4 MiB, with literal and distance context maps
+//!   over up to 256 trees and the distance parameters that cost least;
+//!   qualities 9–11 also split each category into blocks of up to 256
+//!   block types (see the private `encoder_mb` module). LZ77 matches reach back across meta-blocks up to the window — 4 MiB
 //!   by default (`WBITS` 22, as the reference encoder), anything from
 //!   1 KiB to 16 MiB with [`Encoder::with_window_bits`] — found by hash
 //!   chains, hash buckets or a binary tree depending on the quality, which
@@ -56,7 +60,6 @@
 //!
 //! - The large-window flag (WBITS first bit = 1, next 3 bits = 0,
 //!   next 3 bits = 1) is rejected as `Unsupported`.
-//! - Encoder-side multiple block types or distance context maps.
 //! - Encoder-side static-dictionary transforms beyond `Identity` /
 //!   `UppercaseFirst` (ASCII). The decoder handles all 121 transforms.
 
@@ -375,9 +378,12 @@ enum EncStage {
 /// earlier flush) declares a smaller window, which costs nothing.
 ///
 /// The encoder holds the window's worth of input it has already compressed,
-/// plus up to a quarter window (at least a meta-block) more before
-/// shifting it, and up to two meta-blocks of new input (meta-blocks are
-/// 64 KiB at qualities 0–3, 256 KiB above); on top of that, the match
+/// plus up to a quarter window (at least a block) more before shifting
+/// it, and up to two blocks of new input (blocks are 64 KiB at qualities
+/// 0–3, 256 KiB above). From quality 4 it also keeps the input of the
+/// meta-block it is gathering (up to 4 MiB, already within the window
+/// unless that is smaller) and its commands (at most 20 bytes per 4
+/// bytes of input, much less on most data); on top of that, the match
 /// finder of the quality, with `W = 2^window_bits`:
 ///
 /// | quality | match finder                                   | memory                          |
@@ -392,10 +398,11 @@ enum EncStage {
 /// 36 bytes per byte of the block plus 8 per match candidate (at most 16
 /// a byte) and 16 per dictionary-word candidate, i.e. 9 MiB and up, some
 /// 12 MiB on text. Measured at the default window (`W` = 4 MiB), on
-/// text: about 7 MiB in all at quality 1, 16 MiB at quality 6 and 57 MiB
+/// text: about 7 MiB in all at quality 1, 21 MiB at quality 6 and 63 MiB
 /// at quality 11 (plus the encoded output not yet handed out). The
 /// encoder never needs more of the input than that: it compresses a block
-/// at a time as input comes.
+/// at a time as input comes (at quality 4 and above, the output of a
+/// meta-block appears once it is complete: every 4 MiB, or at a flush).
 #[derive(Debug, Clone)]
 pub struct Encoder {
     /// Input already compressed (`buf[..hist]`, the window the next block
@@ -2025,7 +2032,7 @@ fn write_meta_block_header(bw: &mut BitWriter, out: &mut Vec<u8>, mlen: u32, is_
     bw.write(0, 4, out);
 }
 
-/// Emit CMODE[0], NTREESL + (optional) literal context map, and NTREESD.
+/// Emit `CMODE[0]`, NTREESL + (optional) literal context map, and NTREESD.
 ///
 /// When `num_lit_trees == 1` this reproduces the legacy single-tree
 /// header: CMODE is irrelevant (one tree, all-zero map), NTREESL=1,

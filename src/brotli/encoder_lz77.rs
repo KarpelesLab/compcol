@@ -70,9 +70,9 @@ pub(crate) struct FinderParams {
     pub max_chain: usize,
     /// Length at which the finder stops looking for a longer candidate.
     pub nice_match: usize,
-    /// When `true`, the encoder selects matches by [`find_match_cost`]
+    /// When `true`, the encoder selects matches by [`MatchFinder::find_match_cost`]
     /// (maximise bit gain — prefer closer/cheaper distances) instead of
-    /// [`find_match`] (longest match). Distance coding dominates our
+    /// [`MatchFinder::find_match`] (longest match). Distance coding dominates our
     /// output, so cost-aware selection meaningfully cuts distance extra
     /// bits at higher qualities.
     pub cost_match: bool,
@@ -231,7 +231,7 @@ impl MatchFinder {
         (best_len >= MIN_MATCH).then_some((best_len, best_dist))
     }
 
-    /// Cost-aware variant of [`find_match`]. Instead of returning the
+    /// Cost-aware variant of [`Self::find_match`]. Instead of returning the
     /// strictly longest match, it returns the match that maximises an
     /// approximate bit *gain*:
     ///

@@ -1,12 +1,11 @@
-//! Large meta-blocks for the top qualities (9–11).
+//! Large meta-blocks for qualities 4–11.
 //!
-//! The optimal parse works through the input 256 KiB at a time; its
-//! commands are gathered here, over several of those chunks, into one
-//! meta-block of up to a few MiB, which is then entropy coded with what a
-//! meta-block allows beyond one prefix code per alphabet (RFC 7932 §6,
-//! §7, §9.2):
+//! The parse works through the input 256 KiB at a time; its commands are
+//! gathered here, over several of those chunks, into one meta-block of up
+//! to a few MiB, which is then entropy coded with what a meta-block
+//! allows beyond one prefix code per alphabet (RFC 7932 §6, §7, §9.2):
 //!
-//! - **Block splitting.** Each of the three symbol streams (literals,
+//! - **Block splitting** (qualities 9–11: it takes time). Each of the three symbol streams (literals,
 //!   insert-and-copy commands, distances) is cut into blocks, each of one
 //!   of up to 256 *block types* with prefix codes of their own. The cuts
 //!   come from a Viterbi pass over the stream that weighs, symbol by
@@ -225,7 +224,7 @@ impl PendingMb {
 /// How hard the meta-block coder works.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MbEffort {
-    /// Refinement passes of the block splitting.
+    /// Refinement passes of the block splitting (0: no splitting).
     pub(crate) split_iters: u32,
 }
 
