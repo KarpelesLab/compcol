@@ -400,7 +400,6 @@ fn encode_chunk_body(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use alloc::vec;
 
     /// Text with long-range repeats, broken up by runs of noise.
     fn mixed_data(n: usize) -> Vec<u8> {
@@ -461,8 +460,14 @@ mod tests {
                         core.reset_state();
                     }
                     core.init_range(body).unwrap();
-                    let mut out = vec![0u8; c.uncomp_len];
-                    core.decode_chunk(body, &mut out).unwrap();
+                    core.decode_chunk(body, c.uncomp_len).unwrap();
+                    let mut out = Vec::new();
+                    while core.ahead() > 0 {
+                        let piece = core.peek_ahead(usize::MAX);
+                        out.extend_from_slice(piece);
+                        let n = piece.len();
+                        core.take_ahead(n);
+                    }
                     assert!(out == plain, "chunk at {off} decodes differently");
                     compressed_chunks += 1;
                 }

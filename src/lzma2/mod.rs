@@ -734,9 +734,9 @@ pub struct Decoder {
     comp_uncomp_size: usize,
     comp_size: usize,
 
-    // Compressed-chunk working buffers.
+    // Compressed-chunk working buffer.
     comp_buf: Vec<u8>,
-    comp_decoded: Vec<u8>,
+    /// Contiguous mode: how many of the chunk's bytes are decoded so far.
     comp_decoded_pos: usize,
 
     // Uncompressed (stored) chunk byte counter.
@@ -774,7 +774,6 @@ impl Decoder {
             comp_uncomp_size: 0,
             comp_size: 0,
             comp_buf: Vec::new(),
-            comp_decoded: Vec::new(),
             comp_decoded_pos: 0,
             chunk_remaining: 0,
             mode: OutputMode::default(),
@@ -1043,16 +1042,15 @@ impl Decoder {
                         self.phase = Phase::CompDrain;
                         continue;
                     }
-                    // Decode the whole chunk into comp_decoded.
-                    self.comp_decoded.clear();
-                    self.comp_decoded.resize(self.comp_uncomp_size, 0u8);
+                    // Decode the whole chunk into the window, where its
+                    // bytes wait to be handed out: none of a chunk goes out
+                    // before all of it has decoded cleanly.
                     if let Err(e) = core.init_range(&self.comp_buf) {
                         return Err(self.poison(e));
                     }
-                    if let Err(e) = core.decode_chunk(&self.comp_buf, &mut self.comp_decoded) {
+                    if let Err(e) = core.decode_chunk(&self.comp_buf, self.comp_uncomp_size) {
                         return Err(self.poison(e));
                     }
-                    self.comp_decoded_pos = 0;
                     self.phase = Phase::CompDrain;
                 }
                 Phase::CompDrain if contiguous => {
@@ -1085,16 +1083,19 @@ impl Decoder {
                     self.phase = Phase::Control;
                 }
                 Phase::CompDrain => {
-                    let total = self.comp_decoded.len();
-                    while self.comp_decoded_pos < total && written < output.len() {
-                        let take = (total - self.comp_decoded_pos).min(output.len() - written);
-                        let src =
-                            &self.comp_decoded[self.comp_decoded_pos..self.comp_decoded_pos + take];
+                    // Straight from the window to the caller.
+                    let core = match self.lzma_core.as_mut() {
+                        Some(c) => c,
+                        None => return Err(self.poison(Error::Corrupt)),
+                    };
+                    while core.ahead() > 0 && written < output.len() {
+                        let src = core.peek_ahead(output.len() - written);
+                        let take = src.len();
                         output[written..written + take].copy_from_slice(src);
-                        self.comp_decoded_pos += take;
+                        core.take_ahead(take);
                         written += take;
                     }
-                    if self.comp_decoded_pos >= total {
+                    if core.ahead() == 0 {
                         self.phase = Phase::Control;
                     } else {
                         self.out_blocked = true;
@@ -1157,7 +1158,6 @@ impl RawDecoder for Decoder {
         self.comp_uncomp_size = 0;
         self.comp_size = 0;
         self.comp_buf.clear();
-        self.comp_decoded.clear();
         self.comp_decoded_pos = 0;
         self.chunk_remaining = 0;
         self.mode = OutputMode::default();

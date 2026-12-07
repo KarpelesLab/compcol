@@ -213,6 +213,15 @@ const LZMA2_DICT_SIZE: u32 = 4 * 1024 * 1024;
 /// allocate just one chunk's worth of working buffers.
 const LZMA2_CHUNK_MAX: usize = 65_536;
 
+/// Bytes handed out of the LZMA2 window at a time in streaming mode: the
+/// Block Check reads each piece right after it is copied, from L1.
+const DRAIN_PIECE: usize = 16 * 1024;
+
+/// Streaming mode: while the caller has room, the bytes of a chunk are
+/// decoded this many at a time and handed out after each step, while they
+/// are still in the cache.
+const DECODE_STEP: usize = 64 * 1024;
+
 // ─── inline SHA-256 ────────────────────────────────────────────────────────
 //
 // FIPS 180-4 SHA-256: the Block Check of a Stream whose check ID is 0x0A
@@ -1258,9 +1267,10 @@ enum DecPhase {
     /// (4 or 5 more bytes after the control byte).
     Lzma2CompHeader,
     /// Buffering the compressed payload for the current chunk and
-    /// decoding as much of it as is safe (see `LzmaCore::decode_partial`).
+    /// decoding as much of it as is safe (see `LzmaCore::decode_ahead`).
     Lzma2CompBuffer,
-    /// Streaming the chunk bytes decoded so far out to the caller.
+    /// Streaming the chunk bytes decoded so far out to the caller, straight
+    /// from the LZMA2 window.
     Lzma2CompDrain,
     /// After the LZMA2 end marker: skip 0..=3 padding zeros and read the
     /// 4-byte Check.
@@ -1354,13 +1364,10 @@ pub struct Decoder {
     comp_size: u32,
     /// Buffer for the compressed payload of the current chunk.
     comp_buf: Vec<u8>,
-    /// Decoded output of the current compressed chunk (sized to the whole
-    /// chunk), filled as the compressed bytes arrive.
-    comp_decoded: Vec<u8>,
-    /// How much of `comp_decoded` is decoded so far.
+    /// How much of the current chunk is decoded so far. In streaming mode
+    /// the bytes not handed out yet wait in the LZMA2 window
+    /// (`LzmaCore::ahead`).
     comp_produced: usize,
-    /// Read cursor within `comp_decoded` during streaming drain.
-    comp_decoded_pos: usize,
     /// The range coder has been initialised from the chunk's first 5 bytes.
     comp_range_ready: bool,
     /// `finish` found the chunk cut short and decoded what it could; the
@@ -1439,9 +1446,7 @@ impl Decoder {
             comp_uncomp_size: 0,
             comp_size: 0,
             comp_buf: Vec::new(),
-            comp_decoded: Vec::new(),
             comp_produced: 0,
-            comp_decoded_pos: 0,
             comp_range_ready: false,
             comp_truncated: false,
             last_props: 0,
@@ -1541,6 +1546,25 @@ impl Decoder {
     fn poison(&mut self, e: Error) -> Error {
         self.poisoned = true;
         e
+    }
+
+    /// Hand the LZMA2 bytes waiting in the window (streaming mode, plain
+    /// Block) to `output`, straight from the window, the Block Check
+    /// running over each piece as it is handed out (from L1).
+    fn drain_window(&mut self, output: &mut [u8], written: &mut usize) {
+        let Some(core) = self.lzma_core.as_mut() else {
+            return;
+        };
+        while core.ahead() > 0 && *written < output.len() {
+            let src = core.peek_ahead((output.len() - *written).min(DRAIN_PIECE));
+            let take = src.len();
+            let dst = &mut output[*written..*written + take];
+            dst.copy_from_slice(src);
+            core.take_ahead(take);
+            self.check.update(dst);
+            self.block_uncompressed_seen += take as u64;
+            *written += take;
+        }
     }
 
     /// Whether the current Block is still within the sizes its header
@@ -1895,11 +1919,10 @@ impl Decoder {
                         {
                             return Err(self.poison(e));
                         }
-                        // Free the (potentially MiB-sized) compressed-chunk
-                        // working buffers now that the block has ended. The
-                        // LZMA core stays for the next Block.
+                        // Free the compressed-chunk working buffer now that
+                        // the block has ended. The LZMA core stays for the
+                        // next Block.
                         self.comp_buf = Vec::new();
-                        self.comp_decoded = Vec::new();
                         self.phase = DecPhase::BlockPadding;
                     } else if control == 0x01 || control == 0x02 {
                         // Uncompressed chunk. First chunk in a block must
@@ -2072,13 +2095,7 @@ impl Decoder {
                     self.expecting_block_first_chunk = false;
                     self.scratch.clear();
                     self.comp_buf.clear();
-                    self.comp_decoded.clear();
-                    if !self.direct() {
-                        self.comp_decoded
-                            .resize(self.comp_uncomp_size as usize, 0u8);
-                    }
                     self.comp_produced = 0;
-                    self.comp_decoded_pos = 0;
                     self.comp_range_ready = false;
                     self.scratch_want = 0;
                     self.phase = DecPhase::Lzma2CompBuffer;
@@ -2107,7 +2124,7 @@ impl Decoder {
                     };
                     if self.direct() {
                         // Contiguous mode, plain LZMA2: the same, decoding
-                        // into the caller's buffer instead of `comp_decoded`.
+                        // into the caller's buffer instead of the window.
                         // What does not fit — possibly the rest of a match
                         // — is decoded by a later call, with a longer
                         // buffer.
@@ -2173,6 +2190,7 @@ impl Decoder {
                         continue;
                     }
                     let before = self.comp_produced;
+                    let uncomp = self.comp_uncomp_size as usize;
                     if !self.comp_truncated {
                         let Some(core) = self.lzma_core.as_mut() else {
                             return Err(self.poison(Error::Corrupt));
@@ -2184,22 +2202,50 @@ impl Decoder {
                             self.comp_range_ready = true;
                         }
                         if self.comp_range_ready {
-                            match core.decode_partial(
-                                &self.comp_buf,
-                                &mut self.comp_decoded,
-                                &mut self.comp_produced,
-                                margin,
-                            ) {
-                                Ok(()) => {}
-                                Err(Error::UnexpectedEnd) if cut_short => {}
-                                Err(e) => return Err(self.poison(e)),
+                            // Into the window, where the bytes wait to be
+                            // handed out (all of the chunk fits there).
+                            // While the caller has room, in steps handed
+                            // out right away, from the cache; then the
+                            // rest of what the input holds, so that a
+                            // corrupt packet in it fails this call as it
+                            // would without the steps.
+                            let unfiltered = self.filters.is_none();
+                            loop {
+                                let room = output.len() - written;
+                                let step = if unfiltered && room > 0 {
+                                    room.min(DECODE_STEP)
+                                } else {
+                                    usize::MAX
+                                };
+                                let left = uncomp - self.comp_produced;
+                                let got = self.comp_produced;
+                                let Some(core) = self.lzma_core.as_mut() else {
+                                    return Err(self.poison(Error::Corrupt));
+                                };
+                                match core.decode_ahead(
+                                    &self.comp_buf,
+                                    left,
+                                    margin,
+                                    step,
+                                    &mut self.comp_produced,
+                                ) {
+                                    Ok(()) => {}
+                                    Err(Error::UnexpectedEnd) if cut_short => {}
+                                    Err(e) => return Err(self.poison(e)),
+                                }
+                                if unfiltered {
+                                    self.drain_window(output, &mut written);
+                                }
+                                if step >= left || self.comp_produced - got < step {
+                                    break;
+                                }
                             }
                         }
                         if cut_short {
                             self.comp_truncated = true;
                         }
                     }
-                    if complete && self.comp_produced == self.comp_decoded.len() {
+                    if complete && self.comp_produced == uncomp {
                         // The chunk is decoded: its payload must end right
                         // where the range coder did, with nothing left over.
                         if let Some(core) = self.lzma_core.as_mut()
@@ -2219,26 +2265,25 @@ impl Decoder {
                     self.phase = DecPhase::Lzma2CompDrain;
                 }
                 DecPhase::Lzma2CompDrain => {
-                    let total = self.comp_produced;
+                    let Some(core) = self.lzma_core.as_mut() else {
+                        return Err(self.poison(Error::Corrupt));
+                    };
                     if let Some(chain) = self.filters.as_mut() {
                         // Through the filters; the top of the loop drains.
-                        if let Err(e) = chain.push(&self.comp_decoded[self.comp_decoded_pos..total])
-                        {
-                            return Err(self.poison(e));
+                        while core.ahead() > 0 {
+                            let src = core.peek_ahead(usize::MAX);
+                            let n = src.len();
+                            if let Err(e) = chain.push(src) {
+                                return Err(self.poison(e));
+                            }
+                            core.take_ahead(n);
                         }
-                        self.comp_decoded_pos = total;
                     }
-                    while self.comp_decoded_pos < total && written < output.len() {
-                        let take = (total - self.comp_decoded_pos).min(output.len() - written);
-                        let src =
-                            &self.comp_decoded[self.comp_decoded_pos..self.comp_decoded_pos + take];
-                        output[written..written + take].copy_from_slice(src);
-                        self.check.update(src);
-                        self.block_uncompressed_seen += take as u64;
-                        self.comp_decoded_pos += take;
-                        written += take;
-                    }
-                    if self.comp_decoded_pos < total {
+                    self.drain_window(output, &mut written);
+                    let Some(core) = self.lzma_core.as_ref() else {
+                        return Err(self.poison(Error::Corrupt));
+                    };
+                    if core.ahead() > 0 {
                         self.out_blocked = true;
                         return Ok(RawProgress {
                             consumed,
@@ -2246,7 +2291,7 @@ impl Decoder {
                             done: false,
                         });
                     }
-                    if total == self.comp_decoded.len()
+                    if self.comp_produced == self.comp_uncomp_size as usize
                         && self.comp_buf.len() == self.comp_size as usize
                     {
                         // Chunk done; back to control byte parsing.

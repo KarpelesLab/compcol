@@ -16,14 +16,15 @@
 //!    [`LzmaCore::reset_dict`] and [`LzmaCore::reset_full`]).
 //!
 //! [`LzmaCore`] decodes in one of two modes: into its own sliding window
-//! ([`LzmaCore::decode_partial`], [`LzmaCore::append_literals`]), for the
-//! streaming `Decoder` calls, or straight into the caller's contiguous
+//! ([`LzmaCore::decode_ahead`], [`LzmaCore::append_literals`]), for the
+//! streaming `Decoder` calls, which then hand the bytes out straight from
+//! the window ([`LzmaCore::peek_ahead`]), or into the caller's contiguous
 //! output buffer ([`LzmaCore::decode_contiguous`],
 //! [`LzmaCore::append_contiguous`]), for the `ContiguousDecoder` ones — in
 //! which case no window is allocated at all.
 
 use crate::error::Error;
-use crate::lzma::kernel::{Limits, LzmaDec, Props, Window, run_contiguous, run_window};
+use crate::lzma::kernel::{Limits, LzmaDec, Props, Window, run_contiguous, run_window_ahead};
 
 #[cfg(test)]
 pub(crate) use crate::lzma::kernel::test_stats;
@@ -31,6 +32,10 @@ pub(crate) use crate::lzma::kernel::test_stats;
 /// Default limit on the dictionary a stream may declare for the decoders
 /// that keep a window (`crate::xz`, `crate::lzma2`): 128 MiB.
 pub const DEFAULT_MAX_DICT_SIZE: u64 = 128 * 1024 * 1024;
+
+/// Most bytes one compressed LZMA2 chunk decodes to (its uncompressed size
+/// field is 21 bits, plus one).
+pub const MAX_CHUNK_UNCOMP: usize = 1 << 21;
 
 /// Largest dictionary such a limit can allow: what the LZMA2 dictionary
 /// size property can express (4 GiB − 1), or the largest allocation the
@@ -119,17 +124,21 @@ pub type Lzma2Props = Props;
 ///
 /// It decodes in one of two modes, chosen by which method is called (and
 /// not to be mixed between dictionary resets): into its own sliding window
-/// ([`Self::decode_partial`], [`Self::append_literals`]) or straight into
+/// ([`Self::decode_ahead`], [`Self::append_literals`]) or straight into
 /// the caller's contiguous output ([`Self::decode_contiguous`],
 /// [`Self::append_contiguous`]), in which case no window is allocated.
 pub struct LzmaCore {
     dec: LzmaDec,
     /// The sliding window of the streaming mode; in contiguous mode it
     /// stays empty and only its dictionary size (the distance bound) is
-    /// used.
+    /// used. Its ring has room for a whole chunk beyond the dictionary, so
+    /// that a chunk's bytes can wait there to be handed out.
     win: Window,
     /// Bytes decoded since the last dictionary reset (in both modes).
     since_reset: u64,
+    /// Streaming mode: the last bytes decoded into the window that are not
+    /// handed out yet (at most a chunk's).
+    ahead: usize,
 }
 
 impl LzmaCore {
@@ -138,8 +147,9 @@ impl LzmaCore {
         test_stats::add_core();
         Self {
             dec: LzmaDec::new(props),
-            win: Window::new(dict_size),
+            win: Window::with_lead(dict_size, MAX_CHUNK_UNCOMP),
             since_reset: 0,
+            ahead: 0,
         }
     }
 
@@ -165,6 +175,7 @@ impl LzmaCore {
     pub fn reset_dict(&mut self) {
         self.win.reset();
         self.since_reset = 0;
+        self.ahead = 0;
     }
 
     /// Give back the sliding window's memory, if any was allocated. For a
@@ -219,6 +230,7 @@ impl LzmaCore {
     /// chunk) into the LZ window so a later compressed chunk that does not
     /// reset the dictionary can back-reference them. Does not emit output.
     pub fn append_literals(&mut self, bytes: &[u8]) {
+        debug_assert_eq!(self.ahead, 0);
         self.win.append(bytes);
         self.since_reset += bytes.len() as u64;
     }
@@ -231,8 +243,9 @@ impl LzmaCore {
         self.since_reset += n as u64;
     }
 
-    /// Decode exactly `out.len()` bytes from `buf` (whose first 5 bytes
-    /// were already consumed by `init_range`) into `out`.
+    /// Decode a whole chunk of `len` bytes from `buf` (whose first 5 bytes
+    /// were already consumed by `init_range`) into the window, where they
+    /// wait to be handed out (see [`Self::peek_ahead`]).
     ///
     /// `buf` must be the chunk's whole compressed payload: on success the
     /// range coder has been checked to end exactly there (see
@@ -240,9 +253,9 @@ impl LzmaCore {
     ///
     /// Used by the raw `crate::lzma2` decoder; dead under an xz-only build.
     #[cfg_attr(not(any(feature = "lzma2", test)), allow(dead_code))]
-    pub fn decode_chunk(&mut self, buf: &[u8], out: &mut [u8]) -> Result<(), Error> {
-        let mut written = 0usize;
-        self.decode_partial(buf, out, &mut written, 0)?;
+    pub fn decode_chunk(&mut self, buf: &[u8], len: usize) -> Result<(), Error> {
+        let mut produced = 0usize;
+        self.decode_ahead(buf, len, 0, len, &mut produced)?;
         self.finish_chunk(buf)
     }
 
@@ -264,37 +277,63 @@ impl LzmaCore {
     }
 
     /// Continue decoding a chunk whose compressed bytes may not all be in
-    /// `buf` yet. `out` is the whole chunk's output, `*written` how much of
-    /// it is already decoded. Packets are decoded only while at least
-    /// `margin` bytes of `buf` are unread, so with `margin` =
-    /// [`IN_REQUIRED`] a packet never runs out of input partway — which
-    /// would leave the probabilities and range coder half-updated — and
-    /// decoding can resume when more bytes arrive. `margin` 0 decodes to
-    /// the end of `out` (the whole chunk is in `buf`, or nothing more will
-    /// come: then an `UnexpectedEnd` leaves `*written` covering every
-    /// packet that completed, since a packet writes nothing until it has
-    /// been fully read).
-    pub fn decode_partial(
+    /// `buf` yet, into the window: `left` is how many bytes the chunk
+    /// still has to produce, `step` the most to decode now (a match may be
+    /// cut there, to be completed by the next call), `*produced` is
+    /// advanced over the bytes decoded, which wait in the window to be
+    /// handed out (see [`Self::peek_ahead`]; all of a chunk fits there with
+    /// what was not handed out yet). Packets are decoded only while at least `margin`
+    /// bytes of `buf` are unread, so with `margin` = [`IN_REQUIRED`] a
+    /// packet never runs out of input partway — which would leave the
+    /// probabilities and range coder half-updated — and decoding can resume
+    /// when more bytes arrive. `margin` 0 decodes to the end of the chunk
+    /// (the whole chunk is in `buf`, or nothing more will come: then an
+    /// `UnexpectedEnd` leaves `*produced` covering every packet that
+    /// completed, since a packet writes nothing until it has been fully
+    /// read).
+    pub fn decode_ahead(
         &mut self,
         buf: &[u8],
-        out: &mut [u8],
-        written: &mut usize,
+        left: usize,
         margin: usize,
+        step: usize,
+        produced: &mut usize,
     ) -> Result<(), Error> {
-        let before = *written;
-        let lim = chunk_limits(margin, (out.len() - before) as u64);
-        let r = run_window(&mut self.dec, buf, &mut self.win, out, written, &lim);
-        self.since_reset += (*written - before) as u64;
+        debug_assert!(self.ahead + left <= MAX_CHUNK_UNCOMP);
+        let lim = chunk_limits(margin, left as u64);
+        let room = step.min(left);
+        let (n, r) = run_window_ahead(&mut self.dec, buf, &mut self.win, room, &lim);
+        *produced += n;
+        self.ahead += n;
+        self.since_reset += n as u64;
         r.map(drop)
     }
 
-    /// [`Self::decode_partial`] for the contiguous mode: `output` is the
+    /// How many decoded bytes wait in the window to be handed out.
+    pub fn ahead(&self) -> usize {
+        self.ahead
+    }
+
+    /// The next of the bytes waiting to be handed out: a contiguous run of
+    /// at most `max` of them (shorter where the window's ring wraps, empty
+    /// only when none wait or `max` is 0). [`Self::take_ahead`] marks them
+    /// handed out.
+    pub fn peek_ahead(&self, max: usize) -> &[u8] {
+        self.win.recent(self.ahead, max.min(self.ahead))
+    }
+
+    /// The first `n` bytes [`Self::peek_ahead`] showed are handed out.
+    pub fn take_ahead(&mut self, n: usize) {
+        self.ahead -= n;
+    }
+
+    /// [`Self::decode_ahead`] for the contiguous mode: `output` is the
     /// caller's buffer holding everything decoded so far, `*pos` the
     /// absolute position of the next byte, `chunk_left` how many bytes the
     /// current chunk still has to produce. Decodes until the chunk is
     /// complete, `output` is full, or (see `margin`) the compressed bytes
     /// in `buf` run low; `*pos` is advanced over what was written — also
-    /// when an error is returned, as for `decode_partial`.
+    /// when an error is returned, as for `decode_ahead`.
     ///
     /// No dictionary is allocated: history is read from `output` itself,
     /// from the last dictionary reset on (`reset_dict` / `reset_full` /

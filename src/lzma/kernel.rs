@@ -915,6 +915,9 @@ fn copy_linear(buf: &mut [u8], pos: usize, dist1: usize, n: usize) {
 pub(crate) struct Window {
     buf: Vec<u8>,
     dict_size: usize,
+    /// Ring bytes beyond `dict_size`: [`WINDOW_SLACK`], plus room for
+    /// bytes decoded ahead of the caller (see [`Self::with_lead`]).
+    slack: usize,
     pos: usize,
     /// Wrapped since the last reset: every distance below `dict_size` is
     /// history.
@@ -928,9 +931,18 @@ impl Window {
     /// A window for distances below `dict_size` (at least 1); allocates
     /// nothing yet.
     pub const fn new(dict_size: usize) -> Self {
+        Self::with_lead(dict_size, 0)
+    }
+
+    /// A window that can also hold up to `lead` bytes decoded but not yet
+    /// handed out (see [`run_window_ahead`]): its ring is `lead` bytes
+    /// longer, so that writing them overwrites neither history nor the
+    /// bytes still waiting.
+    pub const fn with_lead(dict_size: usize, lead: usize) -> Self {
         Self {
             buf: Vec::new(),
             dict_size: if dict_size == 0 { 1 } else { dict_size },
+            slack: WINDOW_SLACK.saturating_add(lead),
             pos: 0,
             full: false,
             pos_off: 0,
@@ -949,7 +961,23 @@ impl Window {
     }
 
     fn ring(&self) -> usize {
-        self.dict_size.saturating_add(WINDOW_SLACK)
+        self.dict_size.saturating_add(self.slack)
+    }
+
+    /// The first contiguous piece of the `n` bytes that start `back` bytes
+    /// behind the write position (`n <= back`, and `back` at most the
+    /// bytes written since the last reset and below the ring size). Shorter
+    /// than `n` when those bytes wrap around the ring's end.
+    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
+    pub fn recent(&self, back: usize, n: usize) -> &[u8] {
+        if back <= self.pos {
+            let s = self.pos - back;
+            &self.buf[s..s + n]
+        } else {
+            // Wrapped, so the ring is fully grown.
+            let s = self.pos + self.buf.len() - back;
+            &self.buf[s..s + n.min(self.buf.len() - s)]
+        }
     }
 
     /// Forget the contents (a dictionary reset), keeping the allocation.
@@ -1035,10 +1063,47 @@ pub(crate) fn run_window(
     written: &mut usize,
     lim: &Limits,
 ) -> Result<Stop, Error> {
+    let room = out.len() - *written;
+    let (_, r) = run_window_with(dec, input, win, room, lim, |new| {
+        out[*written..*written + new.len()].copy_from_slice(new);
+        *written += new.len();
+    });
+    r
+}
+
+/// Run `dec` into `win` without handing the new bytes out: they stay in
+/// the window for the caller to read with [`Window::recent`]. Decodes at
+/// most `room` bytes, which together with those the caller has not read
+/// yet must fit in the window's lead (see [`Window::with_lead`]). Returns
+/// how many bytes were decoded (also with an error: the completed
+/// packets').
+#[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
+#[inline]
+pub(crate) fn run_window_ahead(
+    dec: &mut LzmaDec,
+    input: &[u8],
+    win: &mut Window,
+    room: usize,
+    lim: &Limits,
+) -> (usize, Result<Stop, Error>) {
+    run_window_with(dec, input, win, room, lim, |_| {})
+}
+
+/// The loop of [`run_window`] and [`run_window_ahead`]: up to `room` bytes
+/// decoded into `win`, each run's new bytes passed to `emit`.
+#[inline(always)]
+fn run_window_with(
+    dec: &mut LzmaDec,
+    input: &[u8],
+    win: &mut Window,
+    mut room: usize,
+    lim: &Limits,
+    mut emit: impl FnMut(&[u8]),
+) -> (usize, Result<Stop, Error>) {
     let mut lim = *lim;
+    let mut total = 0usize;
     loop {
         let ring = win.ring();
-        let room = out.len() - *written;
         let start = win.pos;
         // The window grows as bytes are produced (by doubling, see
         // `grow`), not by the caller's room: the run is cut where the
@@ -1067,16 +1132,17 @@ pub(crate) fn run_window(
         };
         let r = dec.run(input, &mut o, &lim);
         let n = o.pos - start;
-        out[*written..*written + n].copy_from_slice(&win.buf[start..start + n]);
-        *written += n;
+        emit(&win.buf[start..start + n]);
+        total += n;
         win.advance(n);
         lim.hard_left = lim.hard_left.saturating_sub(n as u64);
         // A run cut by the ring's end or the buffer's goes on after the
         // wrap or the growth.
         if matches!(r, Ok(Stop::Full)) && seg < room {
+            room -= n;
             continue;
         }
-        return r;
+        return (total, r);
     }
 }
 
