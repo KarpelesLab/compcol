@@ -34,7 +34,7 @@ use super::{Command, CopyKind, DistRing, dictionary};
 /// inside it. Keeps the DP linear with a small constant on runs and
 /// periodic data, where every position would otherwise relax thousands
 /// of lengths; splitting such a copy almost never pays.
-const LONG_COPY: usize = 512;
+const LONG_COPY: usize = 256;
 
 /// Positions at the end of a periodic copy taken whole that the tree
 /// records (see `ParseTables::find_candidates`).
