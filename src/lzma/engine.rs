@@ -1358,6 +1358,10 @@ pub(crate) fn encode_optimal(
     // leaves prices close enough to the live model that the ratio is unchanged.
     const LEN_PRICE_REFRESH: usize = 128;
     let mut since_refresh = LEN_PRICE_REFRESH; // force a build before the first window
+    // The distance tables (see `LenPriceCache::dist_price`) are rebuilt
+    // sooner, once this many new matches have adapted the distance model.
+    const DIST_PRICE_REFRESH: usize = DIST_REFRESH_MATCHES;
+    let mut matches_since = 0usize;
     // Refresh the price snapshot once per committed window. Prices drift as
     // the model adapts; refreshing each window keeps them close to the live
     // model without recomputing per byte.
@@ -1365,6 +1369,10 @@ pub(crate) fn encode_optimal(
         if since_refresh >= LEN_PRICE_REFRESH {
             lpc.reset();
             since_refresh = 0;
+            matches_since = 0;
+        } else if matches_since >= DIST_PRICE_REFRESH {
+            lpc.dist_valid = false;
+            matches_since = 0;
         }
         let snap = PriceSnapshot {
             core,
@@ -1393,6 +1401,11 @@ pub(crate) fn encode_optimal(
         // the positions the chosen matches skipped over.
         bt.skip_to(win, base, pos);
         since_refresh += opt.decisions.len();
+        matches_since += opt
+            .decisions
+            .iter()
+            .filter(|d| matches!(d, Decision::Match(..)))
+            .count();
 
         // Cut the chunk at this committed-window boundary once the compressed
         // body is large enough (keeps it under the 16-bit comp_size field).
@@ -1406,6 +1419,9 @@ pub(crate) fn encode_optimal(
 /// Output offset below which the parser treats the model as cold (see the
 /// short-rep transition in [`parse_window`]).
 const COLD_START: u64 = 4096;
+
+/// New matches after which the distance price tables are rebuilt.
+const DIST_REFRESH_MATCHES: usize = 64;
 
 /// Parse a single look-ahead window starting at `start`. Fills
 /// `opt.decisions` with the cheapest sequence of decisions covering the
@@ -1609,13 +1625,6 @@ fn parse_window(
             let match_choice = match_flag + snap.is_rep(state, 0);
             let cap = (limit - cur) as u32;
             let mut prev_len = MATCH_LEN_MIN - 1;
-            // Lengths a rep0 match also covers are almost always cheaper
-            // as the rep: new matches start past it (as in the LZMA SDK).
-            let rep0_floor = if rep_lens[0] >= MATCH_LEN_MIN {
-                rep_lens[0] + 1
-            } else {
-                0
-            };
             if !lpc.dist_valid {
                 lpc.fill_dist(core, prices);
             }
@@ -1634,7 +1643,7 @@ fn parse_window(
                 // common case) needs a single dist-slot bittree walk instead of
                 // one per length. This recompute was ~20% of the realistic-input
                 // profile.
-                let mut l = (prev_len + 1).max(MATCH_LEN_MIN).max(rep0_floor);
+                let mut l = (prev_len + 1).max(MATCH_LEN_MIN);
                 let mut dist_state = usize::MAX;
                 let mut dist_price = 0u32;
                 while l <= band_end {
