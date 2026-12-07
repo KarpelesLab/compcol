@@ -378,6 +378,8 @@ pub struct Encoder {
     /// Sequences and literals of the block being compressed by `fast` or
     /// `dfast`, kept to reuse its allocations.
     seq_store: SeqStore,
+    /// Per-sequence codes for the entropy stage of those blocks.
+    code_scratch: CodeScratch,
     /// The single-table matcher of level 1 and below, built on first use.
     fast: Option<Fast>,
     /// Have we written the frame header yet?
@@ -385,11 +387,9 @@ pub struct Encoder {
     /// Repeat-offset ring (last three distinct match distances), carried across
     /// blocks. Initial state per RFC 8478 §3.1.1.5: `[1, 4, 8]`.
     prev_offsets: [u32; 3],
-    /// Previous block's Huffman table (length array). When the next block's
-    /// literal frequencies are similar, we emit a Treeless_Literals_Block and
-    /// skip the tree description entirely. `None` until at least one
-    /// Compressed_Literals_Block has been emitted.
-    prev_huff_lengths: Option<HuffLengths>,
+    /// The entropy tables of the last compressed block, which the next one
+    /// may repeat instead of describing its own.
+    carry: EntropyCarry,
     /// Match-finder tuning derived from [`EncoderConfig::level`]. Persisted
     /// across `reset` since configuration is meant to survive resets.
     params: LevelParams,
@@ -425,10 +425,11 @@ impl Encoder {
             matcher: MatchFinder::new(BLOCK_SIZE),
             dfast: None,
             seq_store: SeqStore::new(),
+            code_scratch: CodeScratch::default(),
             fast: None,
             header_written: false,
             prev_offsets: [1, 4, 8],
-            prev_huff_lengths: None,
+            carry: EntropyCarry::default(),
             params: LevelParams::from_level(config.level),
         }
     }
@@ -499,7 +500,7 @@ impl Encoder {
     /// Side effect: on success, updates [`Self::prev_offsets`] from the
     /// sequences emitted. On failure (return `None`), `prev_offsets` is left
     /// unchanged so the next block sees the same pre-block state.
-    fn try_compress_block(&mut self) -> Option<Vec<u8>> {
+    fn try_compress_block(&mut self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
         if self.pending_len() < 16 {
             // Too small to bother — the framing overhead eats any savings.
             return None;
@@ -544,19 +545,19 @@ impl Encoder {
                 return None;
             }
             store.add_literals(buffer, tail, buf_len - tail);
-            return finish_compressed_block(
+            return compress_fast_block(
                 buf_len - start,
                 store.literals(),
                 store.seqs(),
-                block_offsets,
-                self.prev_huff_lengths.as_ref(),
+                // Level 3 cuts blocks in two where that pays.
+                self.params.level >= 3,
+                &self.carry,
+                &mut self.code_scratch,
             )
-            .map(|(body, new_lengths, committed_offsets)| {
-                self.prev_offsets = committed_offsets;
-                if let Some(lengths) = new_lengths {
-                    self.prev_huff_lengths = Some(lengths);
-                }
-                body
+            .map(|(body, second, carry)| {
+                self.prev_offsets = block_offsets;
+                self.carry = carry;
+                (body, second)
             });
         }
 
@@ -611,7 +612,7 @@ impl Encoder {
                 &reconstruct_literals(buffer, start, &sequences),
                 &sequences,
                 new_offsets,
-                self.prev_huff_lengths.as_ref(),
+                &self.carry,
             )
         } else {
             // Greedy / lazy parse with repeat-offset awareness. Positions in the
@@ -719,96 +720,322 @@ impl Encoder {
                 &reconstruct_literals(buffer, start, &sequences),
                 &sequences,
                 block_offsets,
-                self.prev_huff_lengths.as_ref(),
+                &self.carry,
             )
         };
 
-        body.map(|(body, new_lengths, committed_offsets)| {
+        body.map(|(body, carry, committed_offsets)| {
             self.prev_offsets = committed_offsets;
-            if let Some(lengths) = new_lengths {
-                self.prev_huff_lengths = Some(lengths);
-            }
-            body
+            self.carry = carry;
+            (body, None)
         })
     }
 }
 
+/// The entropy tables a compressed block leaves for the next one to repeat:
+/// its Huffman code lengths (if its literals were Huffman-coded) and the
+/// literal-length, offset and match-length distributions it used.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EntropyCarry {
+    huff: Option<HuffLengths>,
+    seq: SeqTables,
+}
+
 /// Shared back half of block compression: reconstruct the literal byte stream
 /// from the chosen sequences, build the literals + sequences sections, and
-/// return `(body, new_huff_lengths, committed_offsets)` if the compressed body
-/// beats a Raw_Block. The caller commits the returned state. Free function so
-/// both the greedy/lazy and the optimal parsers can share it without aliasing
+/// return `(body, carry, committed_offsets)` if the compressed body beats a
+/// Raw_Block. The caller commits the returned state. Free function so both
+/// the greedy/lazy and the optimal parsers can share it without aliasing
 /// `self.pending` (which `buffer` borrows) against `&mut self`.
 fn finish_compressed_block(
     block_len: usize,
     literals: &[u8],
     sequences: &[Seq],
     block_offsets: [u32; 3],
-    prev_huff_lengths: Option<&HuffLengths>,
-) -> Option<(Vec<u8>, Option<HuffLengths>, [u32; 3])> {
-    let (lit_section, new_lengths) = build_literals_section(literals, prev_huff_lengths);
-    let seq_section = build_sequences_section(sequences);
+    carry: &EntropyCarry,
+) -> Option<(Vec<u8>, EntropyCarry, [u32; 3])> {
+    let mut coded = Vec::with_capacity(sequences.len());
+    let mut hists = [[0u32; 64]; 3];
+    sequence_codes(sequences, &mut coded, &mut hists);
+    let freq = histogram(literals);
+    encode_block(block_len, literals, &freq, &coded, &hists, carry)
+        .map(|(body, carry)| (body, carry, block_offsets))
+}
 
+/// Compressed body of a block of `block_len` bytes whose literals are
+/// `literals` (with byte histogram `freq`) and whose sequences are coded as
+/// `seqs` (with code histograms `hists`), and the tables it leaves; `None`
+/// if it isn't smaller than the block.
+fn encode_block(
+    block_len: usize,
+    literals: &[u8],
+    freq: &[u32; 256],
+    seqs: &[CodedSeq],
+    hists: &CodeHists,
+    carry: &EntropyCarry,
+) -> Option<(Vec<u8>, EntropyCarry)> {
+    let (lit_section, new_lengths) = build_literals_section(literals, freq, carry.huff.as_ref());
+    let (seq_section, seq) = build_sequences_section(seqs, hists, &carry.seq);
+    let carry = EntropyCarry {
+        huff: new_lengths.or(carry.huff),
+        seq,
+    };
     let total = lit_section.len() + seq_section.len();
     if total >= block_len {
         return None; // Not worth compressing.
     }
-
     let mut body = Vec::with_capacity(total);
     body.extend_from_slice(&lit_section);
     body.extend_from_slice(&seq_section);
-    Some((body, new_lengths, block_offsets))
+    Some((body, carry))
 }
+
+/// Block compression for the fast and double-fast matchers, whose
+/// sequences and literals come ready in a [`SeqStore`]: the body (or, with
+/// `may_split`, possibly two bodies to go out as consecutive blocks) and
+/// the tables left for the next block. `None` if the block isn't
+/// compressible.
+///
+/// With `may_split` the block is cut in two at the first sequence boundary
+/// past its middle when the two halves' literal and code statistics differ
+/// enough that coding them apart, each with its own tables, is predicted to
+/// save more than the extra headers cost. The repeat offsets run on across
+/// the cut, so both halves must then compress.
+fn compress_fast_block(
+    block_len: usize,
+    literals: &[u8],
+    sequences: &[Seq],
+    may_split: bool,
+    carry: &EntropyCarry,
+    scratch: &mut CodeScratch,
+) -> Option<(Vec<u8>, Option<Vec<u8>>, EntropyCarry)> {
+    let may_split = may_split && block_len >= 16 * 1024 && sequences.len() >= 64;
+    // The sequences starting in the first half of the block, and those
+    // after, are counted apart ...
+    // ... and the literals of the first.
+    let (mut k, mut nl) = (sequences.len(), 0);
+    if may_split {
+        let mut pos = 0;
+        k = 0;
+        for s in sequences {
+            if pos >= block_len / 2 {
+                break;
+            }
+            pos += (s.literal_length + s.match_length) as usize;
+            nl += s.literal_length as usize;
+            k += 1;
+        }
+    }
+    let mut hists = [[[0u32; 64]; 3]; 2];
+    scratch.seqs.clear();
+    sequence_codes(&sequences[..k], &mut scratch.seqs, &mut hists[0]);
+    sequence_codes(&sequences[k..], &mut scratch.seqs, &mut hists[1]);
+    let coded = &scratch.seqs[..];
+    let mut freq = [0u32; 256];
+    if may_split && k >= 32 && k + 32 <= sequences.len() {
+        let f1 = histogram(&literals[..nl]);
+        let f2 = histogram(&literals[nl..]);
+        for ((f, a), b) in freq.iter_mut().zip(&f1).zip(&f2) {
+            *f = a + b;
+        }
+        if worth_splitting([&f1, &f2], &freq, &hists, k, sequences.len()) {
+            let len1: usize = sequences[..k]
+                .iter()
+                .map(|s| (s.literal_length + s.match_length) as usize)
+                .sum();
+            if let Some((body1, carry1)) =
+                encode_block(len1, &literals[..nl], &f1, &coded[..k], &hists[0], carry)
+                && let Some((body2, carry2)) = encode_block(
+                    block_len - len1,
+                    &literals[nl..],
+                    &f2,
+                    &coded[k..],
+                    &hists[1],
+                    &carry1,
+                )
+            {
+                return Some((body1, Some(body2), carry2));
+            }
+        }
+    } else {
+        freq = histogram(literals);
+    }
+    let mut whole = hists[0];
+    for (w, h) in whole.iter_mut().zip(&hists[1]) {
+        for (w, h) in w.iter_mut().zip(h) {
+            *w += h;
+        }
+    }
+    encode_block(block_len, literals, &freq, coded, &whole, carry)
+        .map(|(body, carry)| (body, None, carry))
+}
+
+/// Order-0 cost of `hist` (whose counts sum to `n`), in 1/256 bits, plus a
+/// rough allowance for describing the table: `per_sym` 1/256 bits for each
+/// symbol present.
+fn hist_cost(hist: &[u32], n: u32, per_sym: u64) -> u64 {
+    if n == 0 {
+        return 0;
+    }
+    let mut c = u64::from(n) * u64::from(log2_fp(n));
+    for &f in hist {
+        if f != 0 {
+            c -= u64::from(f) * u64::from(log2_fp(f));
+            c += per_sym;
+        }
+    }
+    c
+}
+
+/// Whether coding the two halves of a block apart (literal histograms
+/// `lits`, code histograms `codes`, `k` of `n` sequences in the first half)
+/// is predicted to beat coding it whole (literal histogram `whole_lits`).
+fn worth_splitting(
+    lits: [&[u32; 256]; 2],
+    whole_lits: &[u32; 256],
+    codes: &[CodeHists; 2],
+    k: usize,
+    n: usize,
+) -> bool {
+    // Allowances for a table's description, per symbol present.
+    const LIT_SYM: u64 = 4 * PRICE_ONE as u64;
+    const CODE_SYM: u64 = 5 * PRICE_ONE as u64;
+    // A second block header, literals header and sequences header, plus a
+    // margin for the estimates' noise.
+    const EXTRA: u64 = 64 * 8 * PRICE_ONE as u64;
+    let count = |h: &[u32]| h.iter().sum::<u32>();
+    let mut whole = hist_cost(whole_lits, count(whole_lits), LIT_SYM);
+    let mut apart =
+        hist_cost(lits[0], count(lits[0]), LIT_SYM) + hist_cost(lits[1], count(lits[1]), LIT_SYM);
+    let (n1, n2) = (k as u32, (n - k) as u32);
+    for t in 0..3 {
+        let mut w = [0u32; 64];
+        for ((w, a), b) in w.iter_mut().zip(&codes[0][t]).zip(&codes[1][t]) {
+            *w = a + b;
+        }
+        whole += hist_cost(&w, n1 + n2, CODE_SYM);
+        apart += hist_cost(&codes[0][t], n1, CODE_SYM) + hist_cost(&codes[1][t], n2, CODE_SYM);
+    }
+    apart + EXTRA < whole
+}
+
+/// Code histograms of a run of sequences: literal-length, offset and
+/// match-length codes, each padded to 64 entries.
+type CodeHists = [[u32; 64]; 3];
+
+/// One sequence as the sequence encoder takes it: its extra bits (LL, then
+/// ML, then OF: at most 16 + 15 + 24), and its codes and extra-bit count
+/// packed in a word (LL | ML << 8 | OF << 16 | count << 24).
+#[derive(Clone, Copy)]
+struct CodedSeq {
+    extra: u64,
+    code: u32,
+}
+
+/// Coded sequences of the block being compressed, kept to reuse the
+/// allocation.
+#[derive(Default)]
+pub(crate) struct CodeScratch {
+    seqs: Vec<CodedSeq>,
+}
+
+/// Append `sequences` to `coded` in the sequence encoder's form, counting
+/// their codes in `hists`.
+///
+/// Every code's baseline is a multiple of its extra-bit span, so the extra
+/// bits of a value are its low bits.
+fn sequence_codes(sequences: &[Seq], coded: &mut Vec<CodedSeq>, hists: &mut CodeHists) {
+    coded.extend(sequences.iter().map(|s| {
+        let ml = s.match_length - 3;
+        let lc = ll_code_fast(s.literal_length);
+        let mc = ml_code_fast(ml);
+        let oc = (s.offset_value | 1).ilog2();
+        hists[0][lc as usize % 64] += 1;
+        hists[1][oc as usize % 64] += 1;
+        hists[2][mc as usize % 64] += 1;
+        let l_bits = u32::from(LL_BITS[lc as usize % 64]);
+        let m_bits = u32::from(ML_BITS[mc as usize % 64]);
+        let lm_bits = l_bits + m_bits;
+        CodedSeq {
+            extra: u64::from(s.literal_length) & BIT_MASK[l_bits as usize]
+                | (u64::from(ml) & BIT_MASK[m_bits as usize]) << l_bits
+                | (u64::from(s.offset_value) & BIT_MASK[oc as usize % 64]) << lm_bits,
+            code: lc | mc << 8 | oc << 16 | (lm_bits + oc) << 24,
+        }
+    }));
+}
+
+/// A sequence-code distribution as a block's header gives it (normalised
+/// counts and accuracy log), kept so a later block can name it with
+/// Repeat_Mode.
+#[derive(Clone, Copy)]
+pub(crate) struct FseDist {
+    counts: [i16; 53],
+    len: u8,
+    accuracy_log: u8,
+}
+
+impl FseDist {
+    fn new(counts: &[i16], accuracy_log: u8) -> Self {
+        let mut c = [0i16; 53];
+        c[..counts.len()].copy_from_slice(counts);
+        Self {
+            counts: c,
+            len: counts.len() as u8,
+            accuracy_log,
+        }
+    }
+
+    fn counts(&self) -> &[i16] {
+        &self.counts[..self.len as usize]
+    }
+}
+
+/// The literal-length, offset and match-length distributions (in that
+/// order) of the last block, where it had any.
+pub(crate) type SeqTables = [Option<FseDist>; 3];
 
 /// Build the sequence section bytes: header (count + symbol-modes byte)
 /// followed by the FSE-encoded sequence bitstream.
 ///
 /// Per-table mode selection: for each of LL/OF/ML we try the predefined
-/// distribution against a custom FSE_Compressed_Mode distribution built from
-/// this block's actual code histogram. Whichever produces the smaller
-/// estimated byte count wins.
-fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
-    let n = sequences.len() as u32;
-
-    // Code histograms, and the codes themselves packed one sequence per
-    // word (LL | ML << 8 | OF << 16) for the encoding pass.
-    let mut ll_hist = [0u32; 64];
-    let mut of_hist = [0u32; 64];
-    let mut ml_hist = [0u32; 64];
-    let mut codes: Vec<u32> = Vec::with_capacity(sequences.len());
-    for s in sequences {
-        let lc = ll_code_fast(s.literal_length);
-        let mc = ml_code_fast(s.match_length - 3);
-        let oc = s.offset_value.ilog2();
-        ll_hist[lc as usize % 64] += 1;
-        of_hist[oc as usize % 64] += 1;
-        ml_hist[mc as usize % 64] += 1;
-        codes.push(lc | mc << 8 | oc << 16);
-    }
-    let (ll_hist, of_hist, ml_hist) = (&ll_hist[..36], &of_hist[..32], &ml_hist[..53]);
-    let n_codes = sequences.len();
+/// distribution, a custom FSE_Compressed_Mode distribution built from this
+/// block's actual code histogram, and the previous block's distribution
+/// (`prev`, Repeat_Mode). Whichever produces the smallest estimated byte
+/// count wins. Also returns the distributions now in force.
+fn build_sequences_section(
+    seqs: &[CodedSeq],
+    hists: &CodeHists,
+    prev: &SeqTables,
+) -> (Vec<u8>, SeqTables) {
+    let n = seqs.len() as u32;
+    let (ll_hist, of_hist, ml_hist) = (&hists[0][..36], &hists[1][..32], &hists[2][..53]);
+    let n_codes = seqs.len();
 
     // Pick per-table mode and build the encoders + any header bytes.
-    let (ll_enc, ll_mode, ll_header) = pick_table(
+    let (ll_enc, ll_mode, ll_header, ll_dist) = pick_table(
         ll_hist,
         n_codes,
         &DEFAULT_LL_COUNTS,
         DEFAULT_LL_ACCURACY_LOG,
         9,
+        prev[0].as_ref(),
     );
-    let (of_enc, of_mode, of_header) = pick_table(
+    let (of_enc, of_mode, of_header, of_dist) = pick_table(
         of_hist,
         n_codes,
         &DEFAULT_OF_COUNTS,
         DEFAULT_OF_ACCURACY_LOG,
         8,
+        prev[1].as_ref(),
     );
-    let (ml_enc, ml_mode, ml_header) = pick_table(
+    let (ml_enc, ml_mode, ml_header, ml_dist) = pick_table(
         ml_hist,
         n_codes,
         &DEFAULT_ML_COUNTS,
         DEFAULT_ML_ACCURACY_LOG,
         9,
+        prev[2].as_ref(),
     );
 
     // Build the sequences-section bytes.
@@ -821,13 +1048,13 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
     out.extend_from_slice(&of_header);
     out.extend_from_slice(&ml_header);
 
-    encode_sequences_bitstream(sequences, &codes, [&ll_enc, &of_enc, &ml_enc], &mut out);
-    out
+    encode_sequences_bitstream(seqs, [&ll_enc, &of_enc, &ml_enc], &mut out);
+    (out, [Some(ll_dist), Some(of_dist), Some(ml_dist)])
 }
 
-/// Append the FSE bitstream of `sequences` (whose packed codes, as
-/// [`build_sequences_section`] makes them, are `codes`) to `out`, with the
-/// literal-length, offset and match-length encoders `encs`.
+/// Append the FSE bitstream of the sequences [`sequence_codes`] coded as
+/// `seqs` to `out`, with
+/// the literal-length, offset and match-length encoders `encs`.
 ///
 /// The sequences are written last to first, each as the reverse of the
 /// decoder's reads: for every sequence but the last, the state transitions
@@ -839,14 +1066,9 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
 /// The bits go straight into `out`, grown first to the longest the stream
 /// can be (under 12 bytes per sequence: 26 bits of transitions, at most
 /// 16 + 15 extra bits for the lengths and 24 for the offset).
-fn encode_sequences_bitstream(
-    sequences: &[Seq],
-    codes: &[u32],
-    encs: [&FseEncoder; 3],
-    out: &mut Vec<u8>,
-) {
+fn encode_sequences_bitstream(seqs: &[CodedSeq], encs: [&FseEncoder; 3], out: &mut Vec<u8>) {
     let [ll_enc, of_enc, ml_enc] = encs;
-    let n_seq = sequences.len();
+    let n_seq = seqs.len();
     let start = out.len();
     out.resize(start + 12 * n_seq + 24, 0);
     let buf = &mut out[start..];
@@ -854,46 +1076,29 @@ fn encode_sequences_bitstream(
     let mut acc = 0u64;
     let mut n_bits = 0u32;
     // Store the accumulator and keep its partial byte (at most 7 bits).
+    // `n_bits` is below 64 at every flush.
     let flush = |buf: &mut [u8], pos: &mut usize, acc: &mut u64, n_bits: &mut u32| {
         buf[*pos..*pos + 8].copy_from_slice(&acc.to_le_bytes());
         let whole = *n_bits >> 3;
         *pos += whole as usize;
-        // `n_bits` is at most 64, and when it is 64 the shift is 56.
-        *acc = acc.checked_shr(whole * 8).unwrap_or(0);
+        *acc >>= whole * 8;
         *n_bits &= 7;
     };
-    // The extra bits of a sequence: every code's baseline is a multiple of
-    // its extra-bit span, so they are the value's low bits. The lengths go
-    // in, then the accumulator is stored, then the offset.
-    let extras = |s: &Seq, c: u32, acc: &mut u64, n_bits: &mut u32| {
-        let l_bits = u32::from(LL_BITS[(c & 0x3F) as usize]);
-        let m_bits = u32::from(ML_BITS[(c >> 8 & 0x3F) as usize]);
-        let l = u64::from(s.literal_length) & BIT_MASK[l_bits as usize];
-        let m = u64::from(s.match_length - 3) & BIT_MASK[m_bits as usize];
-        *acc |= (l | m << l_bits) << *n_bits;
-        *n_bits += l_bits + m_bits;
-    };
-    let offset = |s: &Seq, c: u32, acc: &mut u64, n_bits: &mut u32| {
-        let o_bits = c >> 16 & 0x1F;
-        *acc |= (u64::from(s.offset_value) & BIT_MASK[o_bits as usize]) << *n_bits;
-        *n_bits += o_bits;
-    };
 
-    let (last_seq, rest) = sequences.split_last().unwrap_or_else(|| unreachable!());
-    let last = codes[n_seq - 1];
+    let (last_seq, rest) = seqs.split_last().unwrap_or_else(|| unreachable!());
+    let last = last_seq.code;
     let mut ll_state = ll_enc.init_state_hi((last & 0xFF) as usize);
     let mut ml_state = ml_enc.init_state_hi((last >> 8 & 0xFF) as usize);
-    let mut of_state = of_enc.init_state_hi((last >> 16) as usize);
+    let mut of_state = of_enc.init_state_hi((last >> 16 & 0xFF) as usize);
     // The last sequence: its codes are the initial states, so only its
     // extra bits are written here.
-    extras(last_seq, last, &mut acc, &mut n_bits);
-    flush(buf, &mut pos, &mut acc, &mut n_bits);
-    offset(last_seq, last, &mut acc, &mut n_bits);
+    acc |= last_seq.extra;
+    n_bits += last >> 24;
     flush(buf, &mut pos, &mut acc, &mut n_bits);
 
-    for (s, &c) in rest.iter().zip(codes).rev() {
+    for &CodedSeq { extra: x, code: c } in rest.iter().rev() {
         // At most 7 bits are pending here; the transitions add at most
-        // 9 + 9 + 8 and the length extras at most 16 + 15: 64 in all.
+        // 9 + 9 + 8.
         let (st, b, nb) = of_enc.step_hi(of_state, (c >> 16 & 0x3F) as usize);
         of_state = st;
         acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
@@ -906,9 +1111,10 @@ fn encode_sequences_bitstream(
         ll_state = st;
         acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
         n_bits += nb;
-        extras(s, c, &mut acc, &mut n_bits);
         flush(buf, &mut pos, &mut acc, &mut n_bits);
-        offset(s, c, &mut acc, &mut n_bits);
+        // At most 7 + 55 bits.
+        acc |= x << n_bits;
+        n_bits += c >> 24;
         flush(buf, &mut pos, &mut acc, &mut n_bits);
     }
     let ll_state = ll_state - (1 << ll_enc.accuracy_log);
@@ -947,9 +1153,18 @@ impl Encoder {
             self.roll_history_from_pending();
             return;
         }
-        if let Some(body) = self.try_compress_block() {
-            Self::push_block_header(&mut self.out_buf, body.len() as u32, 2, last);
+        if let Some((body, second)) = self.try_compress_block() {
+            Self::push_block_header(
+                &mut self.out_buf,
+                body.len() as u32,
+                2,
+                last && second.is_none(),
+            );
             self.out_buf.extend_from_slice(&body);
+            if let Some(body) = second {
+                Self::push_block_header(&mut self.out_buf, body.len() as u32, 2, last);
+                self.out_buf.extend_from_slice(&body);
+            }
         } else {
             // Fall back to Raw_Block.
             Self::append_raw_block(&mut self.out_buf, &self.window[self.block_start..], last);
@@ -1003,7 +1218,7 @@ impl Encoder {
         if let Some(f) = &mut self.fast {
             f.clear();
         }
-        self.prev_huff_lengths = None;
+        self.carry = EntropyCarry::default();
     }
 
     /// Copy as much of `out_buf[out_idx..]` into `output[*written..]` as fits.
@@ -1038,17 +1253,13 @@ const PRICE_ONE: u32 = 1 << PRICE_SHIFT;
 /// `round(log2(x) * 256)` for `x ≥ 1`, via the integer part plus a mantissa
 /// interpolation. Converts FSE normalized counts into per-code bit prices
 /// without floating point (the crate is `no_std`).
+#[inline]
 fn log2_fp(x: u32) -> u32 {
-    if x <= 1 {
-        return 0;
-    }
-    let i = 31 - x.leading_zeros(); // floor(log2(x))
-    // Fractional part: the top PRICE_SHIFT mantissa bits below the leading 1.
-    let frac = if i >= PRICE_SHIFT {
-        (x >> (i - PRICE_SHIFT)) & (PRICE_ONE - 1)
-    } else {
-        (x << (PRICE_SHIFT - i)) & (PRICE_ONE - 1)
-    };
+    let x = x | 1;
+    let i = x.ilog2();
+    // Fractional part: the PRICE_SHIFT mantissa bits below the leading 1,
+    // which the shift puts at bit 31.
+    let frac = (x << (31 - i)) >> (31 - PRICE_SHIFT) & (PRICE_ONE - 1);
     // Linear approximation log2(1 + f) ≈ f over the mantissa (max error
     // < 0.09 bit) — plenty accurate for pricing decisions.
     i * PRICE_ONE + frac
@@ -1574,8 +1785,12 @@ fn optimal_parse_2pass(
 /// section the encoder would actually emit. Cheap relative to the parse itself.
 fn predicted_block_cost(buffer: &[u8], start: usize, sequences: &[Seq]) -> usize {
     let all_literals = reconstruct_literals(buffer, start, sequences);
-    let (lit_section, _) = build_literals_section(&all_literals, None);
-    let seq_section = build_sequences_section(sequences);
+    let freq = histogram(&all_literals);
+    let (lit_section, _) = build_literals_section(&all_literals, &freq, None);
+    let mut coded = Vec::with_capacity(sequences.len());
+    let mut hists = [[0u32; 64]; 3];
+    sequence_codes(sequences, &mut coded, &mut hists);
+    let (seq_section, _) = build_sequences_section(&coded, &hists, &[None; 3]);
     lit_section.len() + seq_section.len()
 }
 
@@ -1673,9 +1888,20 @@ fn pick_table(
     default_counts: &[i16],
     default_al: u8,
     max_al: u8,
-) -> (FseEncoder, u8, Vec<u8>) {
-    // Predicted bits using predefined distribution.
-    let pred_bits_default = predict_fse_bits(default_counts, hist, default_al);
+    prev: Option<&FseDist>,
+) -> (FseEncoder, u8, Vec<u8>, FseDist) {
+    // Predicted bytes using the predefined distribution.
+    let default_bytes = (predict_fse_bits(default_counts, hist, default_al) / 8 + 1) as usize;
+    // ... and the previous block's (no header either), if it codes every
+    // symbol present.
+    let repeat_bytes = prev.map(|d| {
+        let bits = predict_fse_bits(d.counts(), hist, d.accuracy_log);
+        if bits == u64::MAX {
+            usize::MAX
+        } else {
+            (bits / 8 + 1) as usize
+        }
+    });
 
     // Pick an accuracy_log for custom: roughly log2(n) but capped.
     let mut al = max_al;
@@ -1686,22 +1912,36 @@ fn pick_table(
         al = 5;
     }
 
+    let mut best_fixed = default_bytes;
+    if let Some(r) = repeat_bytes {
+        best_fixed = best_fixed.min(r);
+    }
     // Try to build normalised counts.
     let custom = build_normalised_counts(hist, n as u32, al);
     if let Some(counts) = custom {
         let pred_bits_custom = predict_fse_bits(&counts, hist, al);
         let header = encode_fse_table_header(&counts, al);
         let custom_bytes = (pred_bits_custom / 8 + 1) as usize + header.len();
-        let default_bytes = (pred_bits_default / 8 + 1) as usize;
         // Threshold: only switch to custom if it saves at least 2 bytes (to
         // pay for noise in the estimates without being too greedy).
-        if custom_bytes + 2 < default_bytes {
+        if custom_bytes + 2 < best_fixed {
             let enc = FseEncoder::from_normalized(&counts, al);
-            return (enc, 0b10, header);
+            return (enc, 0b10, header, FseDist::new(&counts, al));
         }
     }
+    if let (Some(d), Some(r)) = (prev, repeat_bytes)
+        && r < default_bytes
+    {
+        let enc = FseEncoder::from_normalized(d.counts(), d.accuracy_log);
+        return (enc, 0b11, Vec::new(), *d);
+    }
     let predef_enc = FseEncoder::from_normalized(default_counts, default_al);
-    (predef_enc, 0b00, Vec::new())
+    (
+        predef_enc,
+        0b00,
+        Vec::new(),
+        FseDist::new(default_counts, default_al),
+    )
 }
 
 /// Predict the bit count of an FSE bitstream over `codes_hist` (per-code
@@ -1714,25 +1954,21 @@ fn pick_table(
 /// `accuracy_log` bits). We just sum that across all occurrences.
 fn predict_fse_bits(counts: &[i16], hist: &[u32], accuracy_log: u8) -> u64 {
     let mut total: u64 = 0;
-    for s in 0..hist.len().min(counts.len()) {
-        let n = hist[s] as u64;
-        if n == 0 {
+    let al = u64::from(accuracy_log) * u64::from(PRICE_ONE);
+    for (s, &h) in hist.iter().enumerate() {
+        if h == 0 {
             continue;
         }
-        let c = counts[s];
-        let bits = if c == -1 || c == 1 {
-            accuracy_log as u64
-        } else if c > 1 {
-            let log2 = 31u32 - (c as u32).leading_zeros();
-            (accuracy_log as u64).saturating_sub(log2 as u64)
-        } else {
-            // Code present in the stream but has count 0 in distribution —
-            // can't actually be FSE-encoded. Return a huge cost.
+        // A code the distribution leaves out can't be encoded with it.
+        let c = counts.get(s).copied().unwrap_or(0);
+        if c == 0 {
             return u64::MAX;
-        };
-        total += n * bits;
+        }
+        // `al - log2(c)` bits per occurrence, in 1/256 bits.
+        let bits = al - u64::from(log2_fp(c.max(1) as u32));
+        total += u64::from(h) * bits;
     }
-    total
+    total >> PRICE_SHIFT
 }
 
 /// Are all bytes of `s` the same value? Used to detect RLE_Block opportunities.
@@ -1928,6 +2164,7 @@ fn build_raw_literals_section_one(literals: &[u8]) -> Vec<u8> {
 /// one is encoded.
 fn build_literals_section(
     literals: &[u8],
+    freq: &[u32; 256],
     prev_lengths: Option<&HuffLengths>,
 ) -> (Vec<u8>, Option<HuffLengths>) {
     let regen = literals.len();
@@ -1935,17 +2172,16 @@ fn build_literals_section(
     if regen < 32 {
         return raw(literals);
     }
-    let freq = histogram(literals);
     // Fresh tree and its serialisation.
-    let fresh = build_huff_lengths(&freq)
+    let fresh = build_huff_lengths(freq)
         .and_then(|lengths| huff_tree_description(&lengths).map(|tree| (lengths, tree)));
     // The previous tree is usable if it codes every byte present.
     let prev = prev_lengths.filter(|p| freq.iter().zip(p.iter()).all(|(&f, &l)| f == 0 || l != 0));
 
     let fresh_cost = fresh
         .as_ref()
-        .map(|(lengths, tree)| predicted_bits(lengths, &freq).div_ceil(8) as usize + tree.len());
-    let prev_cost = prev.map(|lengths| predicted_bits(lengths, &freq).div_ceil(8) as usize);
+        .map(|(lengths, tree)| predicted_bits(lengths, freq).div_ceil(8) as usize + tree.len());
+    let prev_cost = prev.map(|lengths| predicted_bits(lengths, freq).div_ceil(8) as usize);
     let use_prev = match (prev_cost, fresh_cost) {
         (Some(p), Some(f)) => p <= f,
         (Some(_), None) => true,
@@ -2374,6 +2610,6 @@ impl RawEncoder for Encoder {
         }
         self.header_written = false;
         self.prev_offsets = [1, 4, 8];
-        self.prev_huff_lengths = None;
+        self.carry = EntropyCarry::default();
     }
 }

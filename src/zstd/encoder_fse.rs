@@ -55,8 +55,9 @@ const MAX_SYMBOLS: usize = 64;
 /// FSE encoder context built from a normalized-count distribution.
 pub struct FseEncoder {
     pub accuracy_log: u8,
-    /// `state_table[i]` is a *decoder* state in `[0, table_size)`. Indexed in
-    /// encoding by `(prev_state_in_high_half >> nb_bits_out) + delta_find_state[sym]`.
+    /// `state_table[i]` is a *decoder* state in `[0, table_size)` plus
+    /// `table_size` (the encoder's form of the state). Indexed in encoding by
+    /// `(prev_state_in_high_half >> nb_bits_out) + delta_find_state[sym]`.
     /// Sized for the largest table (accuracy log 9), so a masked index needs
     /// no bounds check.
     state_table: [u16; MAX_TABLE],
@@ -126,7 +127,7 @@ impl FseEncoder {
             let sym = sym_signed as usize;
             let slot = next_per_sym[sym] as usize;
             next_per_sym[sym] += 1;
-            state_table[slot] = state as u16;
+            state_table[slot] = (table_size + state) as u16;
         }
 
         // Stage 4: symbol_tt deltas.
@@ -170,7 +171,7 @@ impl FseEncoder {
     /// encoding loop.
     pub fn init_state(&self, symbol: usize) -> u16 {
         let slot = self.cumul[symbol] as usize;
-        self.state_table[slot]
+        self.state_table[slot] - (1 << self.accuracy_log)
     }
 
     /// One FSE encoding step. Returns the new state.
@@ -193,7 +194,8 @@ impl FseEncoder {
         let bits = (s_enc as u64) & ((1u64 << nb_bits_out) - 1);
         let idx = ((s_enc >> nb_bits_out) + tt.delta_find_state) as usize;
         debug_assert!(idx < MAX_TABLE);
-        (self.state_table[idx % MAX_TABLE], bits, nb_bits_out)
+        let next = self.state_table[idx % MAX_TABLE] - (1 << self.accuracy_log);
+        (next, bits, nb_bits_out)
     }
 
     /// First state for `symbol` in the encoder's own form, offset by the
@@ -212,7 +214,7 @@ impl FseEncoder {
         let tt = self.symbol_tt[symbol % MAX_SYMBOLS];
         let nb_bits_out = state.wrapping_add(tt.delta_nb_bits as u32) >> 16;
         let idx = (state >> nb_bits_out).wrapping_add(tt.delta_find_state as u32) as usize;
-        let next = u32::from(self.state_table[idx % MAX_TABLE]) + (1 << self.accuracy_log);
+        let next = u32::from(self.state_table[idx % MAX_TABLE]);
         (next, u64::from(state), nb_bits_out)
     }
 
@@ -254,15 +256,20 @@ pub fn build_normalised_counts(hist: &[u32], total: u32, accuracy_log: u8) -> Op
             allocated += c as i64;
         }
     }
-    // Adjust to exactly table_size.
+    // Adjust to exactly table_size, one slot at a time, where it costs the
+    // least: taking a slot from a symbol of `h` occurrences and `c` slots
+    // adds about `h / (c - 1/2)` (times a constant) to the encoded size,
+    // giving one saves about `h / (c + 1/2)`.
     while allocated > table_size as i64 {
-        // Reduce the largest count > 1.
         let mut best = usize::MAX;
-        let mut best_v: i16 = 0;
+        let (mut best_h, mut best_d) = (0u64, 1u64);
         for (s, &c) in counts.iter().enumerate() {
-            if c > 1 && c > best_v {
-                best_v = c;
-                best = s;
+            if c > 1 {
+                let (h, d) = (u64::from(hist[s]), 2 * c as u64 - 1);
+                // h / d < best_h / best_d
+                if best == usize::MAX || h * best_d < best_h * d {
+                    (best, best_h, best_d) = (s, h, d);
+                }
             }
         }
         if best == usize::MAX {
@@ -272,13 +279,15 @@ pub fn build_normalised_counts(hist: &[u32], total: u32, accuracy_log: u8) -> Op
         allocated -= 1;
     }
     while allocated < table_size as i64 {
-        // Grow the largest count.
         let mut best = usize::MAX;
-        let mut best_v: i16 = 0;
+        let (mut best_h, mut best_d) = (0u64, 1u64);
         for (s, &c) in counts.iter().enumerate() {
-            if c >= 1 && c > best_v {
-                best_v = c;
-                best = s;
+            if c >= 1 {
+                let (h, d) = (u64::from(hist[s]), 2 * c as u64 + 1);
+                // h / d > best_h / best_d
+                if best == usize::MAX || h * best_d > best_h * d {
+                    (best, best_h, best_d) = (s, h, d);
+                }
             }
         }
         if best == usize::MAX {

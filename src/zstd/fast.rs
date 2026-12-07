@@ -240,7 +240,7 @@ impl Fast {
 /// where they first differ, so the usual outcome (no or a few bytes) costs
 /// no branch on the data.
 #[inline(always)]
-fn extend_back(buf: &[u8], b: usize, a: usize, max: usize) -> usize {
+pub(crate) fn extend_back(buf: &[u8], b: usize, a: usize, max: usize) -> usize {
     if a >= 8 {
         // The highest byte of each word is the one just before `a` / `b`.
         let x = read8(buf, a - 8) ^ read8(buf, b - 8);

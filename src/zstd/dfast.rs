@@ -18,7 +18,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::zstd::encoder::{SeqStore, assign_offset};
-use crate::zstd::fast::extend;
+use crate::zstd::fast::{extend, extend_back};
 use crate::zstd::matcher::MAX_MATCH;
 
 /// Table sizes (log2 of the entry count) for one level.
@@ -117,8 +117,8 @@ impl DoubleFast {
         if n < start + 16 {
             return start;
         }
-        // Every probe reads 8 bytes at `ip` and `ip + 1`.
-        let ilimit = n - 9;
+        // A probe reads 8 bytes.
+        let ilimit = n - 8;
         let mut anchor = start;
         let mut ip = start;
         // The repeat offsets live in a local for the loop.
@@ -127,119 +127,104 @@ impl DoubleFast {
         // `cand` (taken from a table at position `at`) is usable when it is
         // behind `at` and within the window.
         let in_window = |cand: usize, at: usize| at.wrapping_sub(cand).wrapping_sub(1) < max_dist;
+        // The repeat offset `rp[0]` can be tried at `ip + 1` once
+        // `ip >= rep_from`: it then stays inside the buffer, and it is never
+        // tried if it reaches beyond the window.
+        let rep_from = |r: u32| {
+            let r = r as usize;
+            if r <= max_dist { r - 1 } else { usize::MAX }
+        };
+        let mut r0_from = rep_from(rp[0]);
 
-        while ip < ilimit {
-            let v = read8(buf, ip);
-            let hl = self.hl(v);
-            let hs = self.hs(v);
-            let cand_l = self.long[hl] as usize;
-            let cand_s = self.short[hs] as usize;
-            self.long[hl] = ip as u32;
-            self.short[hs] = ip as u32;
-
-            let (mstart, mlen, dist);
-            // Repeat offset at ip + 1 (the literal run is then non-empty, so
-            // `rp[0]` codes as repeat 1).
-            let r0 = rp[0] as usize;
-            if r0 != 0
-                && r0 <= ip + 1
-                && r0 <= max_dist
-                && read4(buf, ip + 1) == read4(buf, ip + 1 - r0)
-            {
-                let max = (n - (ip + 1)).min(MAX_MATCH);
-                mstart = ip + 1;
-                mlen = (4 + extend(buf, ip + 1 - r0 + 4, ip + 1 + 4)).min(max);
-                dist = r0;
-            } else if in_window(cand_l, ip) && read8(buf, cand_l) == v {
-                let max = (n - ip).min(MAX_MATCH);
-                let l = (8 + extend(buf, cand_l + 8, ip + 8)).min(max);
-                let (s, _, l) = catch_up(buf, anchor, ip, cand_l, l);
-                mstart = s;
-                mlen = l;
-                dist = ip - cand_l;
-            } else if in_window(cand_s, ip) && read4(buf, cand_s) == v as u32 {
-                // A short hit: a long match one byte on is usually better.
-                let v1 = read8(buf, ip + 1);
-                let hl1 = self.hl(v1);
-                let cand_l1 = self.long[hl1] as usize;
-                self.long[hl1] = (ip + 1) as u32;
-                if in_window(cand_l1, ip + 1) && read8(buf, cand_l1) == v1 {
-                    let max = (n - (ip + 1)).min(MAX_MATCH);
-                    let l = (8 + extend(buf, cand_l1 + 8, ip + 1 + 8)).min(max);
-                    let (s, _, l) = catch_up(buf, anchor, ip + 1, cand_l1, l);
-                    mstart = s;
-                    mlen = l;
-                    dist = ip + 1 - cand_l1;
-                } else {
-                    let max = (n - ip).min(MAX_MATCH);
-                    let l = (4 + extend(buf, cand_s + 4, ip + 4)).min(max);
-                    let (s, _, l) = catch_up(buf, anchor, ip, cand_s, l);
-                    mstart = s;
-                    mlen = l;
-                    dist = ip - cand_s;
-                }
-            } else {
-                // One byte on, plus one per 256 bytes of literal run
-                // (libzstd's `kSearchStrength`), so incompressible stretches
-                // are crossed quickly.
-                ip += 1 + ((ip - anchor) >> 8);
-                continue;
+        'search: loop {
+            // Two positions, `ip` and `ip1`, per step: all four table slots
+            // are read before any candidate is checked, so the lookups
+            // overlap. After a miss the step moves on by two strides of
+            // one byte, plus one per 256 bytes of literal run (libzstd's
+            // `kSearchStrength`), so incompressible stretches are crossed
+            // quickly.
+            let stride = 1 + ((ip - anchor) >> 8);
+            let ip1 = ip + stride;
+            if ip1 >= ilimit {
+                break;
             }
+            let v0 = read8(buf, ip);
+            let v1 = read8(buf, ip1);
+            let (hl0, hs0) = (self.hl(v0), self.hs(v0));
+            let (hl1, hs1) = (self.hl(v1), self.hs(v1));
+            let cl0 = self.long[hl0] as usize;
+            let cs0 = self.short[hs0] as usize;
+            self.long[hl0] = ip as u32;
+            self.short[hs0] = ip as u32;
+            let cl1 = self.long[hl1] as usize;
+            let cs1 = self.short[hs1] as usize;
+            self.long[hl1] = ip1 as u32;
+            self.short[hs1] = ip1 as u32;
 
-            let ll = mstart - anchor;
-            let offset_value = assign_offset(dist as u32, ll as u32, &mut rp);
-            sink.push(buf, anchor, ll, mlen, offset_value);
-            ip = mstart + mlen;
-            anchor = ip;
+            // The match's position, its source, and how many of its bytes
+            // are known to agree. Long candidates come before short ones,
+            // and a short hit at `ip` gives way to a long one at `ip1`.
+            let r0 = rp[0] as usize;
+            let (mut p, mut c, mut known) =
+                if ip >= r0_from && read4(buf, ip + 1 - r0) == (v0 >> 8) as u32 {
+                    // Repeat offset at ip + 1 (the literal run is then
+                    // non-empty, so `rp[0]` codes as repeat 1).
+                    (ip + 1, ip + 1 - r0, 4)
+                } else if in_window(cl0, ip) && read8(buf, cl0) == v0 {
+                    (ip, cl0, 8)
+                } else if in_window(cs0, ip) && read4(buf, cs0) == v0 as u32 {
+                    if in_window(cl1, ip1) && read8(buf, cl1) == v1 {
+                        (ip1, cl1, 8)
+                    } else {
+                        (ip, cs0, 4)
+                    }
+                } else if ip1 >= r0_from && read4(buf, ip1 + 1 - r0) == (v1 >> 8) as u32 {
+                    (ip1 + 1, ip1 + 1 - r0, 4)
+                } else if in_window(cl1, ip1) && read8(buf, cl1) == v1 {
+                    (ip1, cl1, 8)
+                } else if in_window(cs1, ip1) && read4(buf, cs1) == v1 as u32 {
+                    (ip1, cs1, 4)
+                } else {
+                    ip += 2 * stride;
+                    continue;
+                };
 
-            if ip < ilimit {
+            loop {
+                let mut len = known + extend(buf, c + known, p + known);
+                // Grow the match backwards over the pending literals.
+                let back = extend_back(buf, p, c, (p - anchor).min(c));
+                len = (len + back).min(MAX_MATCH);
+                let s = p - back;
+                let ll = s - anchor;
+                let offset_value = assign_offset((p - c) as u32, ll as u32, &mut rp);
+                sink.push(buf, anchor, ll, len, offset_value);
+                ip = s + len;
+                anchor = ip;
+                if ip >= ilimit {
+                    break 'search;
+                }
                 // Index a couple of positions inside the match.
-                self.insert(buf, mstart + 2);
+                self.insert(buf, s + 2);
                 self.insert(buf, ip - 2);
                 let v = read8(buf, ip - 1);
                 let hs = self.hs(v);
                 self.short[hs] = (ip - 1) as u32;
 
-                // Immediate repeat with the second offset (literal run 0, so
-                // it codes as repeat 1).
-                while ip < ilimit {
-                    let r1 = rp[1] as usize;
-                    if r1 == 0 || r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1)
-                    {
-                        break;
-                    }
-                    let max = (n - ip).min(MAX_MATCH);
-                    let l = (4 + extend(buf, ip - r1 + 4, ip + 4)).min(max);
-                    let offset_value = assign_offset(r1 as u32, 0, &mut rp);
-                    sink.push(buf, ip, 0, l, offset_value);
-                    self.insert(buf, ip);
-                    ip += l;
-                    anchor = ip;
+                // An immediate repeat with the second offset (literal run 0,
+                // so it codes as repeat 1) is taken straight away.
+                let r1 = rp[1] as usize;
+                if r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1) {
+                    break;
                 }
+                p = ip;
+                c = ip - r1;
+                known = 4;
             }
+            r0_from = rep_from(rp[0]);
         }
         let counts = sink.finish();
         out.commit(counts);
         *reps = rp;
         anchor
     }
-}
-
-/// Grow a match at `ip` against `cand` (of length `len`) backwards over the
-/// pending literals while the preceding bytes agree. Returns the new start,
-/// candidate and length.
-#[inline(always)]
-fn catch_up(
-    buf: &[u8],
-    anchor: usize,
-    mut ip: usize,
-    mut cand: usize,
-    mut len: usize,
-) -> (usize, usize, usize) {
-    while ip > anchor && cand > 0 && len < MAX_MATCH && buf[ip - 1] == buf[cand - 1] {
-        ip -= 1;
-        cand -= 1;
-        len += 1;
-    }
-    (ip, cand, len)
 }
