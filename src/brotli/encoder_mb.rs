@@ -80,7 +80,13 @@ pub(crate) struct PendingMb {
     prev2: u8,
     /// The distance ring at its start, should it go out stored instead.
     pub(crate) ring: Option<DistRing>,
+    /// The distance of the last command's copy (0: none, or a dictionary
+    /// word).
+    last_dist: u32,
 }
+
+/// Longest copy a command can make (RFC 7932 §5: copy length code 23).
+const MAX_COPY: u64 = 2118 + (1 << 24) - 1;
 
 impl PendingMb {
     pub(crate) fn is_empty(&self) -> bool {
@@ -89,6 +95,7 @@ impl PendingMb {
 
     pub(crate) fn clear(&mut self) {
         self.cmds.clear();
+        self.last_dist = 0;
         self.len = 0;
         self.literals = 0;
         self.ring = None;
@@ -131,6 +138,30 @@ impl PendingMb {
             let own = c.insert.len() as u32;
             let ins_len = own + carry;
             carry = 0;
+            // A copy right after one from the same distance (the parse
+            // splits copies at `MAX_MATCH`, and at chunk ends) lengthens it.
+            if let CopyKind::Backref { distance } = c.kind
+                && ins_len == 0
+                && distance == self.last_dist
+                && let Some(prev) = self.cmds.last_mut()
+                && prev.copy_len == prev.copy_bytes
+                && prev.copy_len as u64 + c.copy_len as u64 <= MAX_COPY
+            {
+                debug_assert_eq!(ring.nth_last(1), distance as i32);
+                prev.copy_len += c.copy_len;
+                prev.copy_bytes = prev.copy_len;
+                let (ins_code, _, _) = insert_to_code(prev.ins_len);
+                let (copy_code, _, _) = copy_to_code(prev.copy_len);
+                let implied = prev.dkind == DK_NONE && ins_code < 8 && copy_code < 16;
+                if prev.dkind == DK_NONE && !implied {
+                    // Short code 0, the last distance.
+                    prev.dkind = DK_SHORT;
+                    prev.dist = 0;
+                }
+                prev.ic = ic_command_sym(ins_code, copy_code, implied) as u16;
+                emitted += c.copy_len as u64;
+                continue;
+            }
             let (ins_code, _, _) = insert_to_code(ins_len);
             let (copy_len, copy_bytes, dkind, dist, use_last) = match c.kind {
                 CopyKind::Backref { distance } => {
@@ -181,6 +212,10 @@ impl PendingMb {
             });
             self.literals += own as usize;
             emitted += own as u64 + copy_bytes as u64;
+            self.last_dist = match c.kind {
+                CopyKind::Backref { distance } => distance,
+                _ => 0,
+            };
         }
         self.len += emitted as usize;
         debug_assert_eq!(start + emitted as usize, data.len());

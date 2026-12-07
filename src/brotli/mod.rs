@@ -210,6 +210,7 @@ impl LevelParams {
             lazy: q >= 5,
             block: if q < 4 { 1 << 16 } else { MAX_BLOCK },
             mb: match q {
+                4..=8 => Some(encoder_mb::MbEffort { split_iters: 0 }),
                 9 => Some(encoder_mb::MbEffort { split_iters: 2 }),
                 10 => Some(encoder_mb::MbEffort { split_iters: 3 }),
                 11 => Some(encoder_mb::MbEffort { split_iters: 6 }),
