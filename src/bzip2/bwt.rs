@@ -946,7 +946,13 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
         cur += 1;
     }
     if (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(l) {
-        lanes(tt, origin as usize, &mut bufs.lane_bytes, &mut bufs.segments, out);
+        lanes(
+            tt,
+            origin as usize,
+            &mut bufs.lane_bytes,
+            &mut bufs.segments,
+            out,
+        );
         return;
     }
     // Step 4: walk. The LF-mapping walk from `origin` yields the
@@ -1186,8 +1192,8 @@ mod tests {
                 }
                 let mut cursor = [0u32; 256];
                 let mut acc = 0;
-                for c in 0..256 {
-                    cursor[c] = acc;
+                for (c, slot) in cursor.iter_mut().enumerate() {
+                    *slot = acc;
                     acc += l.iter().filter(|&&b| b as usize == c).count() as u32;
                 }
                 let mut want = vec![0u8; len];

@@ -132,7 +132,13 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
         }
         out.resize(base + n, 0);
         let (mut bytes, mut segments) = (Vec::new(), Vec::new());
-        lanes(&mut links, primary, &mut bytes, &mut segments, &mut out[base..]);
+        lanes(
+            &mut links,
+            primary,
+            &mut bytes,
+            &mut segments,
+            &mut out[base..],
+        );
         return Ok(());
     }
     let mut next = vec![0u32; n];

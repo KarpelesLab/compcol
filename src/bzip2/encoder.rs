@@ -592,10 +592,7 @@ fn optimize_tables(
         // For each group: score it under every table, pick the cheapest,
         // record the selector, and fold the group's symbols into the
         // winning table's frequencies.
-        for (sel, group) in selectors
-            .iter_mut()
-            .zip(symbols.chunks(HUFF_GROUP_SIZE))
-        {
+        for (sel, group) in selectors.iter_mut().zip(symbols.chunks(HUFF_GROUP_SIZE)) {
             let (mut lo, mut hi) = (0u64, 0u64);
             for &s in group {
                 let [a, b] = packed[s as usize];
