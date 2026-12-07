@@ -160,8 +160,8 @@ impl LevelParams {
         // Middle tiers find matches in small hash buckets rather than
         // hash chains (0 = chains).
         let bucket_ways = match q {
-            4 => 16,
-            5 => 32,
+            4 => 32,
+            5 => 64,
             6 => 64,
             7 => 128,
             8 => 128,
