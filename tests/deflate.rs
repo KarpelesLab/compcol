@@ -1287,3 +1287,49 @@ fn small_buffers_get_the_output_before_an_error_then_the_error() {
         assert!(dec.decode(&[], &mut buf).is_err());
     }
 }
+
+/// The same through `finish`, and with the input split so that the error
+/// comes right after output left over from an earlier call.
+#[cfg(not(feature = "embed"))]
+#[test]
+fn output_before_an_error_through_finish_and_split_input() {
+    let stream = abc_then_bad_distance();
+    let mut dec = Decoder::new();
+    let mut one = [0u8; 1];
+    let (p, _) = dec.decode(&stream, &mut one).unwrap();
+    assert_eq!((p.written, one[0]), (1, b'a'));
+    let mut got = Vec::new();
+    let err = loop {
+        match dec.finish(&mut one) {
+            Ok((p, _)) => {
+                assert_eq!(p.written, 1);
+                got.push(one[0]);
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!((err, &got[..]), (Error::InvalidDistance, &b"bc"[..]));
+
+    // Split after four bytes, say, the first call decodes "abc" and hands
+    // out "a"; the next one hands out "bc" and meets the bad distance.
+    for split in 1..stream.len() {
+        let mut dec = Decoder::new();
+        let mut got = Vec::new();
+        let (p, _) = dec.decode(&stream[..split], &mut one).unwrap();
+        got.extend_from_slice(&one[..p.written]);
+        let mut rest = &stream[p.consumed..];
+        let mut buf = [0u8; 8];
+        let err = loop {
+            match dec.decode(rest, &mut buf) {
+                Ok((p, _)) => {
+                    assert!(p.consumed + p.written > 0, "stalled at split {split}");
+                    got.extend_from_slice(&buf[..p.written]);
+                    rest = &rest[p.consumed..];
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::InvalidDistance, "split {split}");
+        assert_eq!(got, b"abc", "split {split}");
+    }
+}

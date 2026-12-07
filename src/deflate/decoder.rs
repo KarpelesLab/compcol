@@ -653,7 +653,7 @@ impl RawDecoder for Decoder {
                     self.deferred = Some(e);
                     (0, end)
                 }
-                Err((e, _)) => return Err(e),
+                Err((e, _)) => return self.fail(e, written),
             };
             let got = end - start;
             let take = got.min(n);
@@ -675,7 +675,10 @@ impl RawDecoder for Decoder {
             // Straight into the caller's buffer; the history is consulted
             // for matches that reach back before this call.
             self.window_size = self.hist_end.min(self.win_cap);
-            let (consumed, w) = self.decode_into(input, output, 0).map_err(|(e, _)| e)?;
+            let (consumed, w) = match self.decode_into(input, output, 0) {
+                Ok(v) => v,
+                Err((e, _)) => return self.fail(e, written),
+            };
             self.push_history(&output[..w]);
             return Ok(self.progress(consumed, written + w));
         }
@@ -688,7 +691,10 @@ impl RawDecoder for Decoder {
         let mut buf = core::mem::take(&mut self.window);
         let r = self.decode_into(input, &mut buf[..start + n], start);
         self.window = buf;
-        let (consumed, end) = r.map_err(|(e, _)| e)?;
+        let (consumed, end) = match r {
+            Ok(v) => v,
+            Err((e, _)) => return self.fail(e, written),
+        };
         let w = end - start;
         output[..w].copy_from_slice(&self.window[start..end]);
         self.hist_end = end;
@@ -696,9 +702,8 @@ impl RawDecoder for Decoder {
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        if self.poisoned {
-            return Err(Error::Corrupt);
-        }
+        // (A poisoned decoder still hands out the output it decoded before
+        // the error, then fails: `raw_decode` sees to both.)
         // All the input is in, but the bit reader may still hold the end of
         // the stream, and a match may be half copied, for want of output:
         // hand that out first. Only a stream that stops short with nothing
@@ -740,6 +745,17 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
+    /// Report the error `e` — after the `written` bytes of earlier output
+    /// handed out in this call, if any.
+    fn fail(&mut self, e: Error, written: usize) -> Result<RawProgress, Error> {
+        if written == 0 {
+            return Err(e);
+        }
+        self.poisoned = true;
+        self.deferred = Some(e);
+        Ok(self.progress(0, written))
+    }
+
     fn progress(&self, consumed: usize, written: usize) -> RawProgress {
         RawProgress {
             // Report completion so the bridge maps this to `Status::StreamEnd`.
