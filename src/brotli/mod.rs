@@ -500,6 +500,18 @@ impl Encoder {
         let start_bytes = self.out.len();
         let start_bw = self.bw.clone();
         let start_ring = self.ring;
+        // Incompressible input (random, already compressed) would go
+        // through the whole pipeline only to lose to a stored block below;
+        // spot it up front from a quick match scan and the literal
+        // entropy, and store it straight away.
+        if mlen >= 4096
+            && !scratch.mf.match_bytes_exceed(block, mlen / 128)
+            && encoder_ctx::literals_look_random(block, prev_out1, prev_out2)
+        {
+            write_stored_block(&mut self.bw, &mut self.out, block, is_last);
+            self.finish_block(start, mlen);
+            return;
+        }
         encode_meta_block(
             &mut self.bw,
             &mut self.out,
@@ -531,6 +543,12 @@ impl Encoder {
                 is_last,
             );
         }
+        self.finish_block(start, mlen);
+    }
+
+    /// Bookkeeping after `pending[start..start + mlen]` went out as one
+    /// meta-block of either kind.
+    fn finish_block(&mut self, start: usize, mlen: usize) {
         // Carry the last two output bytes of this block into the next
         // block's literal-context state (mirrors the decoder's p1/p2).
         let end = start + mlen;

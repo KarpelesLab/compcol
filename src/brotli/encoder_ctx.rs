@@ -169,6 +169,114 @@ fn mask_union(a: &SymMask, b: &SymMask) -> SymMask {
 /// the two stay consistent.
 const HEADER_COST_BITS: u64 = 140 * 256;
 
+/// `log2(1 + i / 256)` in Q16 for `i` in `0..=256`.
+static LOG2_MANTISSA: [u32; 257] = {
+    let mut t = [0u32; 257];
+    let mut i = 0;
+    while i <= 256 {
+        // Bit-by-bit binary logarithm of y = 1 + i/256 (Q32): square y;
+        // when it reaches 2 the next bit is 1 and y is halved.
+        let mut y: u128 = (1u128 << 32) + ((i as u128) << 24);
+        let mut r = 0u32;
+        let mut bit = 0;
+        while bit < 16 {
+            y = (y * y) >> 32;
+            r <<= 1;
+            if y >= 2u128 << 32 {
+                y >>= 1;
+                r |= 1;
+            }
+            bit += 1;
+        }
+        t[i] = if i == 256 { 1 << 16 } else { r };
+        i += 1;
+    }
+    t
+};
+
+/// `log2(x)` in Q16 for `x >= 1`, to within about 2^-16: integer part
+/// from the leading bit, fraction interpolated in [`LOG2_MANTISSA`].
+fn log2_q16(x: u32) -> u64 {
+    debug_assert!(x >= 1);
+    let floor = 31 - x.leading_zeros();
+    // Fraction of x / 2^floor in Q32.
+    let frac = ((x as u64) << (32 - floor)) & 0xFFFF_FFFF;
+    let i = (frac >> 24) as usize;
+    let t = (frac >> 8) & 0xFFFF;
+    let (a, b) = (LOG2_MANTISSA[i] as u64, LOG2_MANTISSA[i + 1] as u64);
+    ((floor as u64) << 16) + a + (((b - a) * t) >> 16)
+}
+
+/// Estimated entropy of the samples behind `hist` (`total` of them), in
+/// bits x 65536: the empirical entropy plus the Miller-Madow correction
+/// `(k - 1) / (2 ln 2)` bits for `k` used symbols, which undoes most of
+/// the underestimate a small sample of a wide alphabet gives.
+fn corrected_bits_q16(hist: &[u32; 256], total: u32) -> u64 {
+    if total == 0 {
+        return 0;
+    }
+    let mut sum = 0u64;
+    let mut used = 0u64;
+    for &c in hist {
+        if c != 0 {
+            sum += c as u64 * log2_q16(c);
+            used += 1;
+        }
+    }
+    total as u64 * log2_q16(total) - sum + (used - 1) * 47_274
+}
+
+/// Whether coding `payload` as literals, under any literal context mode
+/// the encoder could pick, would still cost close to 8 bits a byte -
+/// i.e. whether nothing short of LZ77 matches could make a compressed
+/// meta-block beat a stored one. `prev1`/`prev2` are the two bytes before
+/// the payload.
+///
+/// The order-0 entropy goes first (it rejects text and most binaries at
+/// once), then each mode's per-context entropies. A context with fewer
+/// than 512 bytes is too small a sample for its entropy estimate to mean
+/// much (and too small to pay for a tree of its own); those are pooled.
+pub(crate) fn literals_look_random(payload: &[u8], prev1: u8, prev2: u8) -> bool {
+    const MIN_SAMPLE: u32 = 512;
+    let n = payload.len() as u64;
+    let mut order0 = [0u32; 256];
+    for &b in payload {
+        order0[b as usize] += 1;
+    }
+    // Order-0: within 0.01 bit a byte of uniform.
+    if corrected_bits_q16(&order0, n as u32) < n * (8 * 65536 - 655) {
+        return false;
+    }
+    // Per context: within 0.03 bit a byte.
+    let mut hist = alloc::vec![[0u32; 256]; NUM_CONTEXTS];
+    for &mode in &CANDIDATE_MODES {
+        hist.iter_mut().for_each(|h| h.fill(0));
+        let (mut p1, mut p2) = (prev1, prev2);
+        for &b in payload {
+            hist[context_id(mode, p1, p2) as usize][b as usize] += 1;
+            p2 = p1;
+            p1 = b;
+        }
+        let mut pool = [0u32; 256];
+        let mut pool_total = 0u32;
+        let mut bits = 0u64;
+        for h in &hist {
+            let total: u32 = h.iter().sum();
+            if total >= MIN_SAMPLE {
+                bits += corrected_bits_q16(h, total);
+            } else {
+                pool.iter_mut().zip(h).for_each(|(p, &c)| *p += c);
+                pool_total += total;
+            }
+        }
+        bits += corrected_bits_q16(&pool, pool_total);
+        if bits < n * (8 * 65536 - 1966) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Cluster the per-context histograms (already tallied for `mode`) into
 /// at most `max_trees` literal trees, then estimate the model's total
 /// encoded cost so the caller can compare context modes.
@@ -386,5 +494,52 @@ mod tests {
         for c in 0..COUNT_LOG2_TABLE as u32 + 4 {
             assert_eq!(count_log2(c), c as u64 * log2_fixed(c.max(1) as u64));
         }
+    }
+
+    #[test]
+    fn log2_q16_is_accurate() {
+        for (x, want) in [
+            (1u32, 0.0f64),
+            (2, 1.0),
+            (3, 1.584_962_5),
+            (1000, 9.965_784_3),
+        ] {
+            let got = log2_q16(x) as f64 / 65536.0;
+            assert!((got - want).abs() < 1e-4, "log2({x}) = {got}");
+        }
+        assert_eq!(log2_q16(65536), 16 << 16);
+    }
+
+    #[test]
+    fn literals_look_random_only_for_random_bytes() {
+        let mut s: u64 = 0x1234_5678_9ABC_DEF1;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            (s >> 24) as u8
+        };
+        for _ in 0..8 {
+            let random: Vec<u8> = (0..65536).map(|_| next()).collect();
+            assert!(literals_look_random(&random, 0, 0));
+        }
+        // Flat byte histogram, but each byte is the previous one plus a
+        // small step: only a context model sees the structure.
+        let mut b = 0u8;
+        let walk: Vec<u8> = (0..65536)
+            .map(|_| {
+                b = b.wrapping_add(next() % 16);
+                b
+            })
+            .collect();
+        assert!(!literals_look_random(&walk, 0, 0));
+        // Text.
+        let text: Vec<u8> = b"the quick brown fox jumps over the lazy dog. "
+            .iter()
+            .cycle()
+            .take(65536)
+            .copied()
+            .collect();
+        assert!(!literals_look_random(&text, 0, 0));
     }
 }

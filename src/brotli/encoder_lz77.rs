@@ -80,6 +80,38 @@ impl MatchFinder {
         self.head.fill(NIL);
     }
 
+    /// Quick greedy LZ77 pass over `buffer` with a single candidate per
+    /// hash bucket: returns whether the matches it finds cover more than
+    /// `limit` bytes. Used to rule out incompressible blocks cheaply; it
+    /// leaves the finder reset.
+    pub(crate) fn match_bytes_exceed(&mut self, buffer: &[u8], limit: usize) -> bool {
+        self.reset();
+        let n = buffer.len();
+        let mut covered = 0usize;
+        let mut pos = 0usize;
+        let mut exceeded = false;
+        while pos + 8 <= n.min(BUFFER_SIZE) {
+            let idx = hash4_at(buffer, pos) as usize & (HASH_SIZE - 1);
+            let cand = self.head[idx];
+            self.head[idx] = pos as u32;
+            if cand != NIL && pos - cand as usize <= WINDOW_SIZE {
+                let len = match_len_at(buffer, pos, pos - cand as usize);
+                if len >= MIN_MATCH {
+                    covered += len;
+                    if covered > limit {
+                        exceeded = true;
+                        break;
+                    }
+                    pos += len;
+                    continue;
+                }
+            }
+            pos += 1;
+        }
+        self.reset();
+        exceeded
+    }
+
     /// Splice position `pos` into the hash chain for the 4 bytes at
     /// `buffer[pos..pos+4]`.
     #[inline]
