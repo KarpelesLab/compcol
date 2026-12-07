@@ -24,6 +24,10 @@
 //!   can desync at the memory-restart point and return [`Error::Corrupt`]
 //!   rather than decoding — it fails closed (never wrong bytes); see the
 //!   `glue_free_blocks` note in `ppmd7`.
+//! - **7z decoder**: [`SevenZDecoder`] decodes the packed stream of a 7z
+//!   PPMd coder, configured from the coder's 5 property bytes (order and
+//!   arena size in bytes, so the sub-MiB arenas 7-Zip picks for small
+//!   inputs work) and the folder's unpack size. It streams.
 //! - **ZIP method 98 decoder**: [`ZipDecoder`] decodes PPMd variant I
 //!   rev. 1 (`ppmd8`, a port of the LZMA SDK's `Ppmd8.c`) as stored in a
 //!   ZIP entry: a 2-byte header with the order, memory size and restore
@@ -78,10 +82,20 @@
 //! was encoded for, so the cap decides which streams are accepted, not how
 //! well they decode.
 //!
-//! The cap is on the model arena only. The standalone decoder also buffers
-//! its input and its decoded output (at most 64 MiB); bound the latter with
-//! [`LimitedDecoder`](crate::limit::LimitedDecoder), which this decoder
-//! honours before decoding.
+//! A 7z coder names its arena in bytes, up to 4 GiB; [`SevenZDecoder`]
+//! applies the same cap ([`SevenZDecoder::with_max_memory`], or
+//! [`SevenZDecoder::with_config`]) and refuses a larger arena with
+//! [`Error::Unsupported`] before allocating it.
+//!
+//! The cap is on the model arena only. Every decoder here streams: besides
+//! the arena it keeps a small input window (64 KiB) and writes its output
+//! straight to the caller's buffer, so the output can be of any length.
+//! The length comes from the header (or the container) and nothing else
+//! ends the stream; bound it with
+//! [`LimitedDecoder`](crate::limit::LimitedDecoder) or
+//! [`set_output_limit`](crate::Decoder::set_output_limit), which the
+//! standalone and 7z decoders check against the declared length before
+//! decoding anything.
 //!
 //! ### References
 //!
@@ -102,9 +116,12 @@ mod decoder;
 mod ppmd7;
 mod ppmd8;
 mod range_dec;
+mod sevenz;
+mod stream7;
 mod zip;
 
 pub use decoder::Decoder;
+pub use sevenz::SevenZDecoder;
 pub use zip::ZipDecoder;
 
 // Re-exported for the RAR3/4 PPMd path; unused when `ppmd` is built alone.

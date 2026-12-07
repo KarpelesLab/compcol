@@ -177,6 +177,12 @@ impl Ppmd7 {
         Ok(p)
     }
 
+    /// Arena size in bytes, as passed to [`Ppmd7::new`].
+    #[inline]
+    pub(crate) fn mem_size(&self) -> u32 {
+        self.size
+    }
+
     /// `Ppmd7_Construct` — the fixed lookup tables.
     fn construct_tables(&mut self) {
         let mut k = 0usize;

@@ -71,7 +71,7 @@ flag accept; *Ext* is what `factory::extension(name)` returns.
 | ADC (Apple DMG) | `adc` | `adc` | `.adc` | LZSS-style greedy match-finder | full | hand-built fixtures |
 | PackBits (Apple / TIFF / PSD) | `packbits` | `packbits` | `.packbits` | full (libtiff-equivalent greedy) | full | PIL TIFF PackBits fixtures |
 | bzip2 | `bzip2` | `bzip2` | `.bz2` | full (byte-identical to libbzip2: RLE-1 + `BZ2_blockSort` BWT + MTF + RLE-2 + dynamic Huffman) | full | `bzip2(1)` both directions |
-| PPMd (Shkarin's PPMII variants H and I) | `ppmd` | `ppmd` | `.ppmd` | `Unsupported` (decoder-only; PPM model is intricate) | full: variant H (7z / RAR3+); variant I rev. 1 for ZIP method 98 via `ZipDecoder`, incl. restart / cut-off on memory exhaustion | `python3 ppmd-cffi`; `7zz` ZIP PPMd entries (orders 2–16, 1–32 MB) |
+| PPMd (Shkarin's PPMII variants H and I) | `ppmd` | `ppmd` | `.ppmd` | `Unsupported` (decoder-only; PPM model is intricate) | full: variant H (7z / RAR3+; 7z coders via `SevenZDecoder`, byte-sized arenas); variant I rev. 1 for ZIP method 98 via `ZipDecoder`, incl. restart / cut-off on memory exhaustion | `python3 ppmd-cffi`; `7zz` 7z PPMd coders (orders 2–32, 64 KiB–256 MiB); `7zz` ZIP PPMd entries (orders 2–16, 1–32 MB) |
 | Microsoft Xpress (plain LZ77) | `xpress` | `xpress` | `.xpress` | full | full (per [MS-XCA] §2.2) | hand-built fixtures |
 | Microsoft Xpress Huffman | `xpress_huffman` | `xpress-huffman` | `.xph` | full (LZ77 + canonical Huffman) | full (per [MS-XCA] §2.1; used in WIM / CompactOS NTFS) | hand-built fixtures |
 | LZNT1 (NTFS native compression) | `lznt1` | `lznt1` | `.lznt1` | full | full (per [MS-XCA] §2.5; 4 KiB-chunked LZ77, no entropy coding) | hand-built fixtures |

@@ -50,6 +50,7 @@ jobs:
           - decoder_amiga_lzx
           - decoder_ppmd
           - decoder_ppmd_zip
+          - decoder_ppmd_7z
           - decoder_xpress_huffman
           - decoder_lznt1
           - decoder_xpress
