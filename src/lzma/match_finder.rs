@@ -116,20 +116,47 @@ fn delta(cur: u32, s: u32, max_dist: usize) -> Option<usize> {
 
 const HASH_MUL: u32 = 0x9E37_79B1;
 
+/// The hash of [`HashChain`], before masking.
+#[inline(always)]
+fn hash3(b0: u8, b1: u8, b2: u8) -> usize {
+    ((b0 as u32).wrapping_mul(2_654_435_761)
+        ^ (b1 as u32).wrapping_mul(2_246_822_519)
+        ^ (b2 as u32).wrapping_mul(3_266_489_917)) as usize
+}
+
 // ─── hash chain ───────────────────────────────────────────────────────────
 
 /// Bucket count floor for [`HashChain`].
 const HC_HASH_MIN_BITS: u32 = 14;
 
+/// Fewest buckets of a [`HashChain`] head table sized to its input.
+const HC_HEAD_MIN_BITS: u32 = 12;
+
 /// Sliding-window 3-byte hash-chain match finder.
 ///
 /// `prev` is a ring of `prev.len()` slots indexed `pos & prev_mask`, sized
 /// larger than `dict_size + MAX_MATCH_LEN` so every legally reachable link
-/// (distance ≤ `dict_size`) is still intact. The bucket table is sized to the
-/// same window so chains stay short on incompressible input.
+/// (distance ≤ `dict_size`) is still intact. The hash is sized to the same
+/// window (`hash_mask`) so chains stay short on incompressible input.
+///
+/// A finder made for an input known to be small ([`Self::new_sized`]) has a
+/// head table sized to that input rather than to the hash, so that it
+/// touches a few pages rather than tens of MiB of buckets scattered by the
+/// hash. Such a table buckets by the hash's low bits, so its chains are
+/// supersets of the full-size table's, in the same (newest first) order,
+/// and a walk skips (without counting them) the links to another full
+/// hash: every walk visits exactly the candidates the full-size table
+/// gives, and the output does not depend on the table's size. Should more
+/// input come than expected, the table grows to the full size, each chain
+/// split into those of the buckets it becomes.
 pub(crate) struct HashChain {
     head: Vec<u32>,
     head_mask: usize,
+    /// Mask of the full hash (and of the full-size head table).
+    hash_mask: usize,
+    /// Inserting this position (or a later one) grows the head table to
+    /// the full size (`u64::MAX` once it is).
+    grow_at: u64,
     prev: Vec<u32>,
     prev_mask: usize,
 }
@@ -138,42 +165,144 @@ impl HashChain {
     /// A finder covering `dict_size` (capped by `cap_hint` when the total
     /// input is known to be smaller).
     pub(crate) fn new(dict_size: u32, cap_hint: usize) -> Self {
+        Self::new_sized(dict_size, cap_hint, usize::MAX)
+    }
+
+    /// [`Self::new`] (the same hash, so the same matches), for an input
+    /// expected to have about `len` positions: the head table is no larger
+    /// than twice that.
+    pub(crate) fn new_sized(dict_size: u32, cap_hint: usize, len: usize) -> Self {
         let needed = (dict_size as usize)
             .saturating_add(MAX_MATCH_LEN as usize)
             .saturating_add(2);
         let want = needed.min(cap_hint.max(1));
         let cap = want.max(1).next_power_of_two();
-        let head_bits = cap.trailing_zeros().clamp(HC_HASH_MIN_BITS, 24);
+        let hash_bits = cap.trailing_zeros().clamp(HC_HASH_MIN_BITS, 24);
+        let len_bits = len
+            .checked_next_power_of_two()
+            .map_or(usize::BITS, |n| n.trailing_zeros());
+        let head_bits = (len_bits + 1).clamp(HC_HEAD_MIN_BITS, hash_bits);
         Self {
             head: vec![0; 1 << head_bits],
             head_mask: (1 << head_bits) - 1,
+            hash_mask: (1 << hash_bits) - 1,
+            grow_at: if head_bits == hash_bits {
+                u64::MAX
+            } else {
+                1 << head_bits
+            },
             prev: vec![0; cap],
             prev_mask: cap - 1,
         }
     }
 
+    /// The full hash of the three bytes at `win[i..]`.
     #[inline]
     fn hash(&self, win: &[u8], i: usize) -> usize {
-        let h = (win[i] as u32).wrapping_mul(2_654_435_761)
-            ^ (win[i + 1] as u32).wrapping_mul(2_246_822_519)
-            ^ (win[i + 2] as u32).wrapping_mul(3_266_489_917);
-        h as usize & self.head_mask
+        hash3(win[i], win[i + 1], win[i + 2]) & self.hash_mask
     }
 
     /// Splice absolute position `pos` into its chain. No-op if fewer than
     /// three bytes follow in the window.
+    #[inline]
     pub(crate) fn insert(&mut self, win: &[u8], base: u64, pos: u64) {
         let i = (pos - base) as usize;
-        if i + 3 > win.len() {
+        let Some(&[b0, b1, b2]) = win.get(i..).and_then(|t| t.first_chunk()) else {
             return;
+        };
+        if pos >= self.grow_at {
+            self.grow(win, base, pos);
         }
-        let h = self.hash(win, i);
-        self.prev[pos as usize & self.prev_mask] = self.head[h];
-        self.head[h] = stored(pos);
+        let b = hash3(b0, b1, b2) & self.head_mask;
+        self.prev[pos as usize & self.prev_mask] = self.head[b];
+        self.head[b] = stored(pos);
+    }
+
+    /// Replace the head table by the full-size one before `pos` is
+    /// inserted, splitting every chain of the old one into those of the
+    /// buckets it becomes (old bucket `b` becomes the buckets
+    /// `b + k * old_len`). Positions before the window or further back than
+    /// the ring, out of any walk's reach, are left out.
+    #[cold]
+    #[inline(never)]
+    fn grow(&mut self, win: &[u8], base: u64, pos: u64) {
+        let old_bits = (self.head_mask + 1).trailing_zeros();
+        let mask = self.hash_mask;
+        let old = core::mem::replace(&mut self.head, vec![0u32; mask + 1]);
+        let cur_s = stored(pos);
+        let reach = (self.prev.len() as u64).min(pos - base);
+        let parts = (mask + 1) >> old_bits;
+        // The newest and oldest (so far) position of each part, stored.
+        let mut first = vec![0u32; parts];
+        let mut last = vec![0u32; parts];
+        // A lightly loaded table: skip runs of empty buckets wholesale.
+        for (c, chunk) in old.chunks(16).enumerate() {
+            if chunk.iter().fold(0, |a, &x| a | x) == 0 {
+                continue;
+            }
+            for (j, &h) in chunk.iter().enumerate() {
+                if h == 0 {
+                    continue;
+                }
+                let b = c * 16 + j;
+                let mut s = h;
+                let mut prev_d = 0u64;
+                while s != 0 {
+                    let d = cur_s.wrapping_sub(s) as u64;
+                    // Distances grow along a chain; anything else is stale.
+                    if d <= prev_d || d > reach {
+                        break;
+                    }
+                    prev_d = d;
+                    let p = pos - d;
+                    let slot = p as usize & self.prev_mask;
+                    let next = self.prev[slot];
+                    let i = (p - base) as usize;
+                    let Some(&[b0, b1, b2]) = win.get(i..).and_then(|t| t.first_chunk()) else {
+                        break;
+                    };
+                    let k = (hash3(b0, b1, b2) & mask) >> old_bits;
+                    if last[k] == 0 {
+                        first[k] = s;
+                    } else {
+                        self.prev[(last[k] as usize).wrapping_sub(1) & self.prev_mask] = s;
+                    }
+                    last[k] = s;
+                    s = next;
+                }
+                for k in 0..parts {
+                    if last[k] != 0 {
+                        self.head[b + (k << old_bits)] = first[k];
+                        self.prev[(last[k] as usize).wrapping_sub(1) & self.prev_mask] = 0;
+                        last[k] = 0;
+                    }
+                }
+            }
+        }
+        self.head_mask = mask;
+        self.grow_at = u64::MAX;
     }
 
     /// The longest match at `pos` (greedy use): `(len, dist0based)`.
+    #[inline]
     pub(crate) fn find_longest(
+        &self,
+        win: &[u8],
+        base: u64,
+        pos: u64,
+        dict_size: u32,
+        max_chain: usize,
+        nice_match: u32,
+    ) -> Option<(u32, u32)> {
+        if self.head_mask != self.hash_mask {
+            self.find_longest_in::<false>(win, base, pos, dict_size, max_chain, nice_match)
+        } else {
+            self.find_longest_in::<true>(win, base, pos, dict_size, max_chain, nice_match)
+        }
+    }
+
+    /// [`Self::find_longest`]; `EXACT`: the head table is full-size.
+    fn find_longest_in<const EXACT: bool>(
         &self,
         win: &[u8],
         base: u64,
@@ -191,13 +320,20 @@ impl HashChain {
         let cur_s = stored(pos);
         let mut best_len: u32 = 0;
         let mut best_dist: u32 = 0;
-        let mut s = self.head[self.hash(win, pi)];
+        let h = self.hash(win, pi);
+        let mut s = self.head[h & self.head_mask];
         let mut steps = 0usize;
         while steps < max_chain {
             let Some(dist) = delta(cur_s, s, max_dist) else {
                 break;
             };
             let ci = pi - dist;
+            if !EXACT && self.hash(win, ci) != h {
+                // A link of a smaller table's chain to another full hash:
+                // not a candidate the full-size table would give.
+                s = self.prev[(pos - dist as u64) as usize & self.prev_mask];
+                continue;
+            }
             if best_len < max_len && win[ci + best_len as usize] == win[pi + best_len as usize] {
                 let len = match_len_at(win, ci, pi, max_len as usize);
                 if len >= MATCH_LEN_MIN && len > best_len {
@@ -608,6 +744,45 @@ mod tests {
         bt.skip_to(&win, base, probe);
         assert!(bt.find(&win, base, probe, &mut out) >= 50);
         assert_eq!(out.last().map(|m| m.1), Some(49));
+    }
+
+    /// A hash chain sized for a small input finds exactly what the
+    /// full-size one does, before and after it grows (fed far more than it
+    /// was sized for), through a sliding window.
+    #[test]
+    fn sized_hash_chain_matches_full_size() {
+        let mut win = data(300_000);
+        // Some incompressible stretches, for long superset chains.
+        let mut r = 1u32;
+        for b in &mut win[100_000..140_000] {
+            r = r.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *b = (r >> 24) as u8;
+        }
+        for (dict, len) in [(1u32 << 16, 1000usize), (1 << 20, 5000), (1 << 22, 70_000)] {
+            let cap_hint = dict as usize + 1_000_000;
+            let mut full = HashChain::new(dict, cap_hint);
+            let mut small = HashChain::new_sized(dict, cap_hint, len);
+            assert!(small.head.len() < full.head.len());
+            // The window keeps the last 2 * dict bytes or so, like the
+            // encoders do.
+            let mut base = 0u64;
+            for pos in 0..win.len() as u64 {
+                if pos - base > 2 * dict as u64 + 1000 {
+                    base = pos - dict as u64 - 500;
+                }
+                let w = &win[base as usize..];
+                for chain in [1usize, 4, 48] {
+                    assert_eq!(
+                        full.find_longest(w, base, pos, dict, chain, 64),
+                        small.find_longest(w, base, pos, dict, chain, 64),
+                        "dict {dict} len {len} pos {pos} chain {chain}"
+                    );
+                }
+                full.insert(w, base, pos);
+                small.insert(w, base, pos);
+            }
+            assert_eq!(small.head.len(), full.head.len());
+        }
     }
 
     fn data(n: usize) -> Vec<u8> {

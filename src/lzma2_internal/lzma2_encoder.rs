@@ -133,8 +133,11 @@ const CHUNK_COMP_CAP: usize = 58_000;
 /// container framing.
 pub(crate) struct Lzma2StreamEncoder {
     core: LzmaEncCore,
-    /// Match finder of the greedy levels (`opt_window == 0`).
-    hc: HashChain,
+    /// Match finder of the greedy levels (`opt_window == 0`), made at the
+    /// first chunk (see [`Self::greedy_finder`]); `None` before.
+    hc: Option<HashChain>,
+    /// The `cap_hint` the greedy match finder is made with.
+    hc_cap_hint: usize,
     /// Match finder of the optimal-parse levels.
     bt: BinTree,
     dict_size: u32,
@@ -169,7 +172,8 @@ impl Lzma2StreamEncoder {
         let greedy = params.opt_window == 0;
         Self {
             core: LzmaEncCore::new(),
-            hc: HashChain::new(dict_size, if greedy { cap_hint } else { 1 }),
+            hc: None,
+            hc_cap_hint: cap_hint,
             bt: if greedy {
                 BinTree::new(0, 1, 1, 0)
             } else {
@@ -297,9 +301,12 @@ impl Lzma2StreamEncoder {
         let base = self.win_base;
         let start = self.pos;
         let actual_end = if self.params.opt_window == 0 {
+            let hc = self.hc.get_or_insert_with(|| {
+                Self::greedy_finder(self.dict_size, self.hc_cap_hint, self.appended)
+            });
             encode_greedy(
                 &mut self.core,
-                &mut self.hc,
+                hc,
                 &self.win,
                 base,
                 start,
@@ -322,6 +329,19 @@ impl Lzma2StreamEncoder {
         };
         self.core.rc.flush();
         (self.core.rc.out.clone(), actual_end)
+    }
+
+    /// The greedy levels' match finder, made for the first chunk, when the
+    /// stream has `appended` bytes so far. A stream shorter than a chunk (a
+    /// first chunk is only encoded early by `flush` or `finish`) has its
+    /// head table sized to it, which leaves the matches unchanged; see
+    /// [`HashChain`].
+    fn greedy_finder(dict_size: u32, cap_hint: usize, appended: u64) -> HashChain {
+        if appended < CHUNK_UNCOMP_MAX as u64 {
+            HashChain::new_sized(dict_size, cap_hint, appended as usize)
+        } else {
+            HashChain::new(dict_size, cap_hint)
+        }
     }
 
     /// Drop window history older than `dict_size + WINDOW_SLOP` before `pos`, so

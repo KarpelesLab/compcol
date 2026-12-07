@@ -142,21 +142,15 @@ impl LevelParams {
         }
     }
 
-    /// The match finders for these knobs: the greedy levels' hash chain, or
-    /// the optimal levels' binary tree (the other one is a stub).
-    fn match_finders(self, dict_size: u32, cap_hint: usize) -> (HashChain, BinTree) {
+    /// The optimal levels' binary tree for these knobs (a stub for the
+    /// greedy levels).
+    fn bin_tree(self, dict_size: u32, cap_hint: usize) -> BinTree {
         let e = self.engine();
         if self.opt_window == 0 {
-            (
-                HashChain::new(dict_size, cap_hint),
-                BinTree::new(0, 1, 1, 0),
-            )
+            BinTree::new(0, 1, 1, 0)
         } else {
-            (
-                HashChain::new(0, 1),
-                BinTree::new(dict_size, cap_hint, e.bt_depth(), e.bt_nice())
-                    .thin_skips(e.bt_skip_keep()),
-            )
+            BinTree::new(dict_size, cap_hint, e.bt_depth(), e.bt_nice())
+                .thin_skips(e.bt_skip_keep())
         }
     }
 
@@ -275,8 +269,17 @@ fn lookahead_margin(params: LevelParams) -> usize {
 /// [`finish`](Self::finish).
 struct LzmaStreamEncoder {
     core: LzmaEncCore,
-    /// Match finder of the greedy levels.
-    hc: HashChain,
+    /// Match finder of the greedy levels, made at their first encode;
+    /// `None` before.
+    hc: Option<HashChain>,
+    /// The `cap_hint` the greedy match finder is made with.
+    hc_cap_hint: usize,
+    /// The greedy levels put off encoding until [`DEFER_LIMIT`] bytes are
+    /// buffered (or `flush` / `finish`), so that the match finder of a small
+    /// input can be sized to it: the ends of the ranges each `push` would
+    /// have encoded, encoded in turn once the finder is made, so that the
+    /// output stays the same.
+    deferred: Vec<u64>,
     /// Match finder of the optimal-parse levels.
     bt: BinTree,
     params: LevelParams,
@@ -308,6 +311,10 @@ struct LzmaStreamEncoder {
 /// parse only. Mirrors the old `encode_all` GUARD_LIMIT.
 const GUARD_LIMIT: usize = 64 * 1024;
 
+/// Input the greedy levels buffer before they start encoding (see
+/// `LzmaStreamEncoder::deferred`).
+const DEFER_LIMIT: usize = 1 << 20;
+
 impl LzmaStreamEncoder {
     fn new(params: LevelParams, framing: Framing) -> Self {
         // Advertise (and cap matches at) the level's dictionary size, clamped to
@@ -317,11 +324,12 @@ impl LzmaStreamEncoder {
         let cap_hint = (dict_size as usize)
             .saturating_add(MAX_MATCH_LEN as usize)
             .saturating_add(WINDOW_SLOP + lookahead_margin(params));
-        let (hc, bt) = params.match_finders(dict_size, cap_hint);
         Self {
             core: LzmaEncCore::new(),
-            hc,
-            bt,
+            hc: None,
+            hc_cap_hint: cap_hint,
+            deferred: Vec::new(),
+            bt: params.bin_tree(dict_size, cap_hint),
             params,
             framing,
             dict_size,
@@ -357,6 +365,12 @@ impl LzmaStreamEncoder {
         // Only encode up to `appended - margin` so the parser keeps full
         // forward context; the tail is encoded at `finish`.
         let encode_to = self.appended.saturating_sub(margin as u64);
+        if self.params.opt_window == 0 && self.hc.is_none() && self.appended < DEFER_LIMIT as u64 {
+            if encode_to > self.deferred.last().copied().unwrap_or(self.pos) {
+                self.deferred.push(encode_to);
+            }
+            return self.take_output();
+        }
         if encode_to > self.pos {
             self.encode_range(encode_to);
             self.trim_window();
@@ -414,7 +428,7 @@ impl LzmaStreamEncoder {
 
         let opt_body = {
             let mut core = LzmaEncCore::new();
-            let (_, mut bt) = params.match_finders(dict_size, input.len().max(1));
+            let mut bt = params.bin_tree(dict_size, input.len().max(1));
             encode_optimal(
                 &mut core,
                 &mut bt,
@@ -465,14 +479,37 @@ impl LzmaStreamEncoder {
     }
 
     /// Encode absolute positions `[self.pos, end)` into the continuous range
-    /// coder, advancing `self.pos`.
+    /// coder, advancing `self.pos`; the greedy levels first make their match
+    /// finder and encode the ranges put off (see `deferred`).
     fn encode_range(&mut self, end: u64) {
+        if self.params.opt_window == 0 && self.hc.is_none() {
+            // Before `DEFER_LIMIT` bytes, this is `flush` or `finish`: the
+            // stream (so far) is all there is, and the head table is sized
+            // to it, which leaves the matches unchanged.
+            self.hc = Some(if self.appended < DEFER_LIMIT as u64 {
+                HashChain::new_sized(self.dict_size, self.hc_cap_hint, self.appended as usize)
+            } else {
+                HashChain::new(self.dict_size, self.hc_cap_hint)
+            });
+            for e in core::mem::take(&mut self.deferred) {
+                self.encode_range_now(e);
+                self.trim_window();
+            }
+        }
+        self.encode_range_now(end);
+    }
+
+    /// [`Self::encode_range`] once the match finder is there.
+    fn encode_range_now(&mut self, end: u64) {
         let base = self.win_base;
         let start = self.pos;
         if self.params.opt_window == 0 {
+            let Some(hc) = self.hc.as_mut() else {
+                return;
+            };
             encode_greedy(
                 &mut self.core,
-                &mut self.hc,
+                hc,
                 &self.win,
                 base,
                 start,
