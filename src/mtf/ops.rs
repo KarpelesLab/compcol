@@ -7,7 +7,10 @@
 /// of keeping the list (see [`Encoder`]).
 const CHUNK: usize = 512;
 /// Mean rank above which a chunk is encoded with the rank table.
-const RANKED_MEAN: usize = 48;
+const RANKED_MEAN: usize = 10;
+
+/// Rank-form batches take up to this many distinct bytes.
+const BATCH: usize = 4;
 
 /// The encoder's MTF state, kept in one of two forms, whichever suits
 /// the data:
@@ -15,10 +18,14 @@ const RANKED_MEAN: usize = 48;
 /// * **List** (`list`): the bytes front to back. Encoding scans for the
 ///   byte while sliding each entry it passes back one place, about one
 ///   cycle per rank: the fastest way when ranks are small.
-/// * **Ranks** (`pos`): each byte's index in the list. The rank is a
-///   single load; moving `b` to the front raises every smaller rank by
-///   one, a branch-free pass over all 256 entries that vectorises: a
-///   constant cost, cheaper once ranks are large (noisy data).
+/// * **Ranks** (`pos`): each byte's index in the list, stored with its
+///   top bit flipped so that signed byte compares order them. A rank is
+///   a single load, and the list is updated a batch of up to
+///   [`BATCH`] distinct bytes at a time: a byte not in the batch moves
+///   back one place for each batch byte that was behind it, a
+///   branch-free pass over all 256 entries that vectorises, and the
+///   batch bytes then take the front places, the last one first. A
+///   constant cost per byte, cheaper once ranks are large (noisy data).
 ///
 /// Each chunk of input uses the form its predecessor's mean rank calls
 /// for; switching rebuilds the other form (256 steps). Both give the
@@ -26,23 +33,36 @@ const RANKED_MEAN: usize = 48;
 #[derive(Debug, Clone)]
 pub(crate) struct Encoder {
     list: [u8; 256],
-    pos: [u8; 256],
+    pos: [i8; 256],
     /// Whether `pos`, rather than `list`, is the current form.
     ranked: bool,
+}
+
+/// A rank as stored in [`Encoder::pos`], and back.
+#[inline(always)]
+fn biased(r: u8) -> i8 {
+    (r ^ 0x80) as i8
+}
+
+#[inline(always)]
+fn unbiased(p: i8) -> u8 {
+    p as u8 ^ 0x80
 }
 
 impl Encoder {
     /// The list `0, 1, …, 255`.
     pub(crate) const IDENTITY: Self = {
         let mut list = [0u8; 256];
+        let mut pos = [0i8; 256];
         let mut i = 0;
         while i < 256 {
             list[i] = i as u8;
+            pos[i] = (i as u8 ^ 0x80) as i8;
             i += 1;
         }
         Self {
             list,
-            pos: list,
+            pos,
             ranked: false,
         }
     };
@@ -60,11 +80,11 @@ impl Encoder {
             if ranked != self.ranked {
                 if ranked {
                     for (k, &b) in self.list.iter().enumerate() {
-                        self.pos[b as usize] = k as u8;
+                        self.pos[b as usize] = biased(k as u8);
                     }
                 } else {
                     for (b, &k) in self.pos.iter().enumerate() {
-                        self.list[k as usize] = b as u8;
+                        self.list[unbiased(k) as usize] = b as u8;
                     }
                 }
                 self.ranked = ranked;
@@ -103,17 +123,37 @@ impl Encoder {
     fn encode_ranked(&mut self, input: &[u8], out: &mut [u8]) -> usize {
         let pos = &mut self.pos;
         let mut sum = 0usize;
-        for (&b, o) in input.iter().zip(out.iter_mut()) {
-            let r = pos[b as usize];
-            if r != 0 {
-                // Ranks below `r` go up by one, `b`'s becomes 0.
-                for p in pos.iter_mut() {
-                    let up = *p + u8::from(*p < r);
-                    *p = if *p == r { 0 } else { up };
+        let mut i = 0;
+        while i < input.len() {
+            // The batch: up to `BATCH` bytes, none twice. `old[j]` is the
+            // `j`th one's rank before the batch; unused slots hold the
+            // lowest value, behind nothing.
+            let rest = &input[i..];
+            let mut old = [i8::MIN; BATCH];
+            let mut m = 0;
+            while m < BATCH.min(rest.len()) {
+                let b = rest[m];
+                if rest[..m].contains(&b) {
+                    break;
                 }
+                let r0 = pos[b as usize];
+                // Each earlier batch byte that was behind `b` is now in
+                // front of it.
+                let ahead: u8 = old.iter().map(|&x| u8::from(x > r0)).sum();
+                let r = unbiased(r0) + ahead;
+                out[i + m] = r;
+                sum += r as usize;
+                old[m] = r0;
+                m += 1;
             }
-            *o = r;
-            sum += r as usize;
+            for p in pos.iter_mut() {
+                let behind: i8 = old.iter().map(|&x| i8::from(x > *p)).sum();
+                *p = p.wrapping_add(behind);
+            }
+            for (j, &b) in rest[..m].iter().enumerate() {
+                pos[b as usize] = biased((m - 1 - j) as u8);
+            }
+            i += m;
         }
         sum
     }
