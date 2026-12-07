@@ -247,7 +247,8 @@ pub(crate) struct ParseTables {
     cand: Vec<Cand>,
     /// `cand[cand_off[p]..cand_off[p + 1]]` are position `p`'s.
     cand_off: Vec<u32>,
-    /// The dictionary candidate of every position.
+    /// The dictionary candidates, in position order (most positions have
+    /// none).
     dict: Vec<DictCand>,
     /// Literal, command and distance histograms of the last block's
     /// parse, to price the first pass of the next.
@@ -290,9 +291,11 @@ impl Cand {
     }
 }
 
-/// A dictionary-match candidate at some position (`emit_len == 0`: none).
-#[derive(Clone, Copy, Default)]
+/// A dictionary-match candidate.
+#[derive(Clone, Copy)]
 struct DictCand {
+    /// Position in the block.
+    pos: u32,
     distance: u32,
     word_idx: u16,
     dcode: u8,
@@ -387,7 +390,6 @@ impl ParseTables {
         self.cand_off.clear();
         self.dict.clear();
         self.cand_off.reserve(n + 1);
-        self.dict.reserve(n);
 
         let mut buf = [(0u32, 0u32); 16];
         // Positions before this lie inside a copy of at least `LONG_COPY`
@@ -405,7 +407,6 @@ impl ParseTables {
                 if p + LONG_COPY_TAIL >= skip_until || !periodic {
                     tree.insert_and_find(data, start + p, finder.max_chain, &mut []);
                 }
-                self.dict.push(DictCand::default());
                 continue;
             }
             let first = self.cand.len();
@@ -430,13 +431,25 @@ impl ParseTables {
             // A dictionary word is looked for only if it would be longer
             // than the longest match: a copy from the window that long
             // costs less (the words' distances are beyond the window).
-            self.dict.push(
-                dict_candidate(payload, dict_index, prev_total_out, max_dist, p, longest)
-                    .unwrap_or_default(),
-            );
+            self.dict.extend(dict_candidate(
+                payload,
+                dict_index,
+                prev_total_out,
+                max_dist,
+                p,
+                longest,
+            ));
         }
         self.cand_off.push(self.cand.len() as u32);
     }
+}
+
+/// The dictionary candidate at `pos` (a dictionary node's copy start has
+/// one).
+fn dict_at(dict: &[DictCand], pos: usize) -> DictCand {
+    let i = dict.partition_point(|d| (d.pos as usize) < pos);
+    debug_assert_eq!(dict[i].pos as usize, pos);
+    dict[i]
 }
 
 /// Compute the single dictionary-match candidate at position `p` longer
@@ -470,6 +483,7 @@ fn dict_candidate(
         return None;
     }
     Some(DictCand {
+        pos: p as u32,
         distance: distance as u32,
         word_idx: u16::try_from(dm.word_idx).ok()?,
         dcode: dcode as u8,
@@ -517,6 +531,8 @@ fn forward_dp(
     // Positions before this lie inside a long copy taken whole (see
     // `LONG_COPY`): only the literal step is relaxed there.
     let mut skip_copies_until = 0usize;
+    // The first dictionary candidate not at an earlier position.
+    let mut next_dict = 0;
     for p in 0..n {
         let here = nodes[p];
         if !here.cost.is_finite() {
@@ -688,8 +704,10 @@ fn forward_dp(
         }
 
         // (c) Dictionary reference (precomputed).
-        let dc = dict[p];
-        if dc.emit_len != 0 {
+        while dict.get(next_dict).is_some_and(|d| (d.pos as usize) < p) {
+            next_dict += 1;
+        }
+        if let Some(&dc) = dict.get(next_dict).filter(|d| d.pos as usize == p) {
             let dest = p + dc.emit_len as usize;
             let (copy_code, _, _) = copy_to_code(dc.word_len as u32);
             let cost = copy_start_cost
@@ -851,7 +869,7 @@ fn histogram_path(
             continue;
         }
         let copy_field = if node.is_dict() {
-            dict[copy_start].word_len as u32
+            dict_at(dict, copy_start).word_len as u32
         } else {
             node.copy_len()
         };
@@ -907,7 +925,7 @@ fn emit_path(
                 kind: CopyKind::None,
             });
         } else if node.is_dict() {
-            let dc = dict[copy_start];
+            let dc = dict_at(dict, copy_start);
             cmds.push(Command {
                 insert: buf,
                 copy_len: dc.word_len as u32,
