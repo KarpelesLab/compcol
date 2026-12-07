@@ -64,6 +64,7 @@ jobs:
           - decoder_lha
           - decoder_h2_huffman
           - decoder_bcj
+          - decoder_bcj2
           - decoder_delta
           - decoder_arc_crunch
           - decoder_arc_squeeze

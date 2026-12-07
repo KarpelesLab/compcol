@@ -228,6 +228,13 @@ doc              = false
 bench            = false
 
 [[bin]]
+name             = "decoder_bcj2"
+path             = "fuzz_targets/decoder_bcj2.rs"
+test             = false
+doc              = false
+bench            = false
+
+[[bin]]
 name             = "decoder_delta"
 path             = "fuzz_targets/decoder_delta.rs"
 test             = false
