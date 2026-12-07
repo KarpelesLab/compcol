@@ -701,51 +701,22 @@ impl Default for MatchFinder {
 /// a recently-used distance costs only a 2–6 bit short code instead of a
 /// full distance symbol plus up to 24 extra bits, so even a somewhat
 /// shorter repeat-distance match can win on total bits.
+#[inline]
 pub(crate) fn match_len_at(buffer: &[u8], pos: usize, dist: usize) -> usize {
     if dist == 0 || dist > pos {
         return 0;
     }
-    let buf_len = buffer.len();
-    let max_len = MAX_MATCH.min(buf_len - pos);
-    if max_len == 0 {
-        return 0;
-    }
+    let max_len = MAX_MATCH.min(buffer.len() - pos);
     let src = pos - dist;
-    let cand = &buffer[src..src + max_len];
-    let target = &buffer[pos..pos + max_len];
-    let mut len = 0usize;
-    while len + 8 <= max_len {
-        let a = u64::from_le_bytes([
-            cand[len],
-            cand[len + 1],
-            cand[len + 2],
-            cand[len + 3],
-            cand[len + 4],
-            cand[len + 5],
-            cand[len + 6],
-            cand[len + 7],
-        ]);
-        let b = u64::from_le_bytes([
-            target[len],
-            target[len + 1],
-            target[len + 2],
-            target[len + 3],
-            target[len + 4],
-            target[len + 5],
-            target[len + 6],
-            target[len + 7],
-        ]);
-        let diff = a ^ b;
-        if diff != 0 {
-            len += (diff.trailing_zeros() / 8) as usize;
-            return len;
+    // Most probes differ within the first eight bytes.
+    if max_len >= 8 {
+        let a = u64::from_le_bytes(buffer[src..src + 8].try_into().expect("8 bytes"));
+        let b = u64::from_le_bytes(buffer[pos..pos + 8].try_into().expect("8 bytes"));
+        if a != b {
+            return ((a ^ b).trailing_zeros() / 8) as usize;
         }
-        len += 8;
     }
-    while len < max_len && cand[len] == target[len] {
-        len += 1;
-    }
-    len
+    common_prefix(&buffer[src..src + max_len], &buffer[pos..pos + max_len])
 }
 
 /// Hash four bytes into a 15-bit bucket.

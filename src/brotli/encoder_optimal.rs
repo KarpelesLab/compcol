@@ -544,9 +544,7 @@ fn forward_dp(
                 for_each_copy_code(first, maxl, |code, lo, hi| {
                     let cost =
                         copy_start_cost + repeat_command_cost(model, ins_code, code, k as u32);
-                    for len in lo..=hi {
-                        relax(nodes, p + len, cost, insert_len, len as u32, d, None);
-                    }
+                    relax_band(nodes, p, lo, hi, cost, insert_len, d);
                 });
             }
 
@@ -577,9 +575,7 @@ fn forward_dp(
                         }
                         None => copy_start_cost + full,
                     };
-                    for l in lo..=hi {
-                        relax(nodes, p + l, cost, insert_len, l as u32, cdist, None);
-                    }
+                    relax_band(nodes, p, lo, hi, cost, insert_len, cdist);
                 });
                 prev_len = maxl;
             }
@@ -672,6 +668,31 @@ fn ring_short_code(ring4: &[u32; 4], seed: &DistRing, dist: u32) -> Option<u32> 
         }
     }
     None
+}
+
+/// Relax the copies from `p` of every length in `lo..=hi`, all at
+/// distance `dist` and costing `cost`.
+#[inline]
+fn relax_band(
+    nodes: &mut [Node],
+    p: usize,
+    lo: usize,
+    hi: usize,
+    cost: f32,
+    insert_len: u32,
+    dist: u32,
+) {
+    for (len, nd) in (lo..).zip(&mut nodes[p + lo..=p + hi]) {
+        if cost < nd.cost {
+            *nd = Node {
+                cost,
+                insert_len,
+                copy_len: len as u32,
+                dist,
+                ..Node::INF
+            };
+        }
+    }
 }
 
 /// Relax a copy transition landing at `dest`.
