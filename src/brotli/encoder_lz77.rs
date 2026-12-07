@@ -32,10 +32,12 @@ use alloc::boxed::Box;
 /// as literals.
 pub(crate) const MIN_MATCH: usize = 4;
 
-/// Maximum match length we'll search for. Capped well below the
-/// largest representable copy length (`COPY_BASE[23] + 2^24 ≈ 16M`)
-/// to keep the inner loop fast on long matches.
-pub(crate) const MAX_MATCH: usize = 4096;
+/// Maximum match length we'll search for, well below the largest
+/// representable copy length (`COPY_BASE[23] + 2^24 ≈ 16M`). Every copy
+/// longer than 2117 bytes costs the same (its length takes 24 extra
+/// bits), so runs are best covered in as few copies as possible; the
+/// finders get through a long match in time linear in its length.
+pub(crate) const MAX_MATCH: usize = 1 << 16;
 
 /// Empty slot of a hash head, chain link or tree child.
 const NIL: u32 = u32::MAX;

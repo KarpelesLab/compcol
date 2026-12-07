@@ -4,7 +4,7 @@
 //!
 //! # Scope of this build
 //!
-//! - **Encoder**: emits compressed Brotli meta-blocks of up to 64 KiB
+//! - **Encoder**: emits compressed Brotli meta-blocks of up to 256 KiB
 //!   with a single block-type per category (NBLTYPESL/I/D = 1), literal
 //!   context modelling (a context map over up to a few literal trees),
 //!   and the simplest distance parameter set (NPOSTFIX = 0, NDIRECT = 0).
@@ -268,8 +268,9 @@ impl BitWriter {
 // Wire format produced (per RFC 7932 §9.2):
 //
 //   WBITS                 (1, 4 or 7 bits, §9.1: the window, 22 by
-//                          default; 16, a single 0 bit, for a whole
-//                          stream of at most 64 KiB - 16)
+//                          default; less for a whole stream of at most
+//                          MAX_BLOCK bytes: 16, a single 0 bit, up to
+//                          64 KiB - 16)
 //   [meta-block]*         (one compressed meta-block per ≤ MAX_BLOCK bytes
 //                          of input, plus an empty ISLAST=1/ISLASTEMPTY=1
 //                          terminator when input is empty)
@@ -306,7 +307,10 @@ impl BitWriter {
 //   MSKIPBYTES            (2 bits) = 0 → MSKIPLEN is zero, no bytes follow
 //   <zero bits up to the byte boundary>
 
-const MAX_BLOCK: usize = 1 << 16; // 65_536
+/// Largest meta-block the encoder writes. Larger meta-blocks spread the
+/// cost of their prefix codes over more data; the parse and the
+/// statistics of one meta-block take memory in proportion.
+const MAX_BLOCK: usize = 1 << 18;
 
 /// Window size (`log2`) the encoder uses unless told otherwise
 /// ([`Encoder::with_window_bits`]); the reference encoder's default.
@@ -331,13 +335,13 @@ enum EncStage {
 /// Copies reach back up to the window: `2^window_bits − 16` bytes
 /// ([`DEFAULT_WINDOW_BITS`] = 22, i.e. 4 MiB, unless set with
 /// [`Encoder::with_window_bits`]), across meta-blocks. A stream whose whole
-/// input is known to be shorter when its header is written (input under
-/// 64 KiB passed to [`finish`](crate::Encoder::finish) without an earlier
-/// flush) declares a smaller window, which costs nothing.
+/// input is known to be shorter when its header is written (at most
+/// 256 KiB passed to [`finish`](crate::Encoder::finish) without an
+/// earlier flush) declares a smaller window, which costs nothing.
 ///
 /// The encoder holds the window's worth of input it has already compressed
-/// plus up to a quarter window (at least 64 KiB) more before shifting it,
-/// and up to two 64 KiB blocks of new input; on top of that, the match
+/// plus up to a quarter window (at least 256 KiB) more before shifting
+/// it, and up to two 256 KiB blocks of new input; on top of that, the match
 /// finder of the quality, with `W = 2^window_bits`:
 ///
 /// | quality | match finder                                  | memory            |
@@ -714,7 +718,7 @@ impl Encoder {
     /// (all input taken and none of it written yet): a window that is
     /// larger than the input is no use, so the smallest one covering it
     /// is declared instead (`WBITS = 16`, the one-bit header, for
-    /// anything up to 64 KiB).
+    /// anything up to 64 KiB − 16).
     fn ensure_header(&mut self, whole_input: Option<usize>) {
         if self.stage != EncStage::NeedHeader {
             return;
@@ -1720,7 +1724,8 @@ fn plan_commands(
 fn stored_block_end(start_bit: u64, mlen: usize, is_last: bool) -> u64 {
     // ISLAST, MNIBBLES, MLEN-1, ISUNCOMPRESSED; zero bits to the byte
     // boundary; the bytes.
-    let mut end = (start_bit + 20).next_multiple_of(8) + mlen as u64 * 8;
+    let header = 4 + 4 * mlen_nibbles(mlen as u32) as u64;
+    let mut end = (start_bit + header).next_multiple_of(8) + mlen as u64 * 8;
     if is_last {
         // ISLAST, ISLASTEMPTY, padding.
         end = (end + 2).next_multiple_of(8);
@@ -1736,10 +1741,7 @@ fn write_stored_block(bw: &mut BitWriter, out: &mut Vec<u8>, payload: &[u8], is_
     debug_assert!((1..=MAX_BLOCK).contains(&payload.len()));
     // ISLAST = 0
     bw.write(0, 1, out);
-    // MNIBBLES = 0 → 4 nibbles
-    bw.write(0, 2, out);
-    // MLEN - 1 in 16 bits
-    bw.write(payload.len() as u32 - 1, 16, out);
+    write_mlen(bw, out, payload.len() as u32);
     // ISUNCOMPRESSED = 1
     bw.write(1, 1, out);
     bw.align(out);
@@ -1749,6 +1751,22 @@ fn write_stored_block(bw: &mut BitWriter, out: &mut Vec<u8>, payload: &[u8], is_
         bw.write(0b11, 2, out);
         bw.align(out);
     }
+}
+
+/// Nibbles MLEN − 1 takes in a meta-block header: 4 to 6, as few as hold
+/// it (RFC 7932 §9.2 has no leading zero nibble past the fourth).
+fn mlen_nibbles(mlen: u32) -> u32 {
+    let bits = 32 - (mlen - 1).leading_zeros();
+    bits.div_ceil(4).max(4)
+}
+
+/// Write MNIBBLES and MLEN − 1 of a meta-block of `mlen` bytes
+/// (`1..=2^24`).
+fn write_mlen(bw: &mut BitWriter, out: &mut Vec<u8>, mlen: u32) {
+    debug_assert!((1..=1 << 24).contains(&mlen));
+    let nibbles = mlen_nibbles(mlen);
+    bw.write(nibbles - 4, 2, out);
+    bw.write(mlen - 1, 4 * nibbles, out);
 }
 
 /// Build the meta-block header bits *up to but not including* the
@@ -1766,10 +1784,7 @@ fn write_meta_block_header(bw: &mut BitWriter, out: &mut Vec<u8>, mlen: u32, is_
         // ISLASTEMPTY = 0
         bw.write(0, 1, out);
     }
-    // MNIBBLES = 0 → 4 nibbles
-    bw.write(0, 2, out);
-    // MLEN - 1 in 4 nibbles = 16 bits
-    bw.write(mlen - 1, 16, out);
+    write_mlen(bw, out, mlen);
     if !is_last {
         // ISUNCOMPRESSED = 0
         bw.write(0, 1, out);

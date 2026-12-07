@@ -1319,19 +1319,24 @@ fn window_bits_are_clamped() {
 }
 
 /// A stream whose whole input is known when its header is written (no
-/// flush before `finish`, at most 64 KiB) declares the smallest window
-/// that covers it, the one-bit `WBITS = 16` for anything up to 64 KiB −
-/// 16; a smaller configured window stays.
+/// flush before `finish`, at most one 256 KiB meta-block) declares the
+/// smallest window that covers it, the one-bit `WBITS = 16` for anything
+/// up to 64 KiB − 16; a smaller configured window stays.
 #[test]
 fn whole_small_input_declares_a_small_window() {
-    let text = window_corpus(70_000, 10_000, 7);
+    let text = window_corpus(270_000, 10_000, 7);
     for (n, wbits, want) in [
         (0usize, 22u8, 16u32),
         (1_000, 22, 16),
         (65_520, 22, 16),
         (65_521, 22, 17),
         (65_536, 24, 17),
-        (65_537, 22, 22),
+        (65_537, 22, 17),
+        (131_056, 22, 17),
+        (131_057, 22, 18),
+        (262_144, 22, 19),
+        (262_145, 22, 22),
+        (262_144, 18, 18),
         (1_000, 12, 12),
         (60_000, 16, 16),
         (65_536, 16, 16),
