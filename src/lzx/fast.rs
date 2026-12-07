@@ -135,7 +135,7 @@ pub(crate) fn decode_run(
     let win_size = window.len();
     let wpos0 = *window_pos;
     let f0 = out.len;
-    if wpos0 >= win_size || room <= MAX_MATCH as usize {
+    if wpos0 >= win_size || room <= MAX_MATCH as usize || input.len() < *consumed + 16 {
         return 0;
     }
     let end = f0 + room;
@@ -150,6 +150,8 @@ pub(crate) fn decode_run(
     // if need be; a refill leaves at least 49 bits buffered and reads (at
     // most) 8 input bytes.
     let mut ip = *consumed;
+    // Tokens start while at least 16 input bytes remain.
+    let ip_max = input.len() - 16;
     let mut f = f0;
     let f_end = end - MAX_MATCH as usize;
     // How far back from `f` the window starts to hold the source: bytes
@@ -185,21 +187,32 @@ pub(crate) fn decode_run(
         }};
     }
 
-    while f < f_end && input.len().saturating_sub(ip) >= 16 {
-        let saved = (acc, nbits, ip);
+    'tokens: while f < f_end && ip <= ip_max {
         if nbits < 32 {
             refill!();
         }
-        let Some((sym, len)) = trees.main.decode_top(acc) else {
-            (acc, nbits, ip) = saved;
+        // Where to go back to if this token turns out to need the state
+        // machine (a refill only moves whole words into the buffer).
+        let mut saved = (acc, nbits, ip);
+        let Some((mut sym, mut len)) = trees.main.decode_top(acc) else {
             break;
         };
-        take!(len);
-        if (sym as usize) < NUM_CHARS {
+        // Runs of literals: while one leaves a whole token's worth (32 bits)
+        // buffered, the next code can be decoded straight away.
+        while (sym as usize) < NUM_CHARS {
+            take!(len);
             buf[f] = sym as u8;
             f += 1;
-            continue;
+            if nbits < 32 || f >= f_end {
+                continue 'tokens;
+            }
+            saved = (acc, nbits, ip);
+            let Some(next) = trees.main.decode_top(acc) else {
+                break 'tokens;
+            };
+            (sym, len) = next;
         }
+        take!(len);
         let m = sym - NUM_CHARS as u16;
         let pos_slot = (m >> 3) as usize;
         let mut length = MIN_MATCH + (m & NUM_PRIMARY_LENGTHS);
@@ -246,7 +259,9 @@ pub(crate) fn decode_run(
             }
         };
         let dist = n0 as usize;
-        if dist == 0 || dist > win_size || n0 as u64 > hist_base.saturating_add(f as u64) {
+        // 1 <= dist <= min(window, history so far).
+        let reach = (win_size as u64).min(hist_base.saturating_add(f as u64));
+        if (n0 as u64).wrapping_sub(1) >= reach {
             (acc, nbits, ip) = saved;
             break;
         }
