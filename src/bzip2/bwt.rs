@@ -47,7 +47,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::lanes::{LANE_ROWS, LaneBufs, lanes, tagged_mark};
+use super::lanes::{LaneBufs, lanes};
 
 /// Compute the forward Burrows–Wheeler transform.
 ///
@@ -927,8 +927,12 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
     // L[i] in its top byte (rows fit in 24 bits: bzip2 blocks are at
     // most 900 000 bytes), so a step of the walk touches one random
     // memory location instead of two.
-    let mut cursor = start;
     out.resize(n, 0);
+    if n >= LANES_MIN && !few_runs(l) {
+        lanes(l, &start, origin as usize, &mut bufs.lanes, out);
+        return;
+    }
+    let mut cursor = start;
     let tt = at_least(&mut bufs.links, n);
     // The cursor of the current byte stays in a register through a
     // run of it (BWT output is full of runs), rather than making
@@ -943,11 +947,6 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
         }
         *t = cur | (b as u32) << 24;
         cur += 1;
-    }
-    if (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(l) {
-        let mark = tagged_mark(count[0] as usize, n);
-        lanes(tt, mark, origin as usize, &mut bufs.lanes, out);
-        return;
     }
     // Step 4: walk. The LF-mapping walk from `origin` yields the
     // original string in REVERSE order: at each step we move "one

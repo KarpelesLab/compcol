@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::error::Error;
 
-use super::lanes::{LANE_ROWS, LaneBufs, lanes, lanes_wide, tagged_mark};
+use super::lanes::{LaneBufs, lanes};
 
 /// Forward BWT of a single non-empty block.
 ///
@@ -132,7 +132,7 @@ pub(super) fn inverse(
     // through memory in order, the hardware prefetches both arrays, and
     // the critical path is shorter without the bookkeeping.
     let runs = !few_runs(last_col);
-    let many = n >= LANES_MIN && runs;
+    let many = (LANES_MIN..=u32::MAX as usize).contains(&n) && runs;
     let two_way = !many && runs;
     let base = out.len();
     out.resize(base + n, 0);
@@ -143,29 +143,9 @@ pub(super) fn inverse(
     let mut cur_b = last_col[0];
     let mut cur = cursor[cur_b as usize];
     if many {
-        // `links[i]` is `LF(i)`, with `l[i]` in its top byte when the
-        // rows leave room for it.
-        let tagged = n <= LANE_ROWS;
-        let links = at_least(&mut bufs.links, n);
-        for (t, &b) in links.iter_mut().zip(last_col) {
-            if b != cur_b {
-                cursor[cur_b as usize] = cur;
-                cur_b = b;
-                cur = cursor[b as usize];
-            }
-            *t = if tagged {
-                cur as u32 | (b as u32) << 24
-            } else {
-                cur as u32
-            };
-            cur += 1;
-        }
-        if tagged {
-            let mark = tagged_mark(counts[0], n);
-            lanes(links, mark, primary, &mut bufs.lanes, out);
-        } else {
-            lanes_wide(links, last_col, primary, &mut bufs.lanes, out);
-        }
+        // `n` came from a `u32` field, so the rows fit one.
+        let start = start.map(|s| s as u32);
+        lanes(last_col, &start, primary, &mut bufs.lanes, out);
         return Ok(());
     }
     if two_way {
@@ -365,85 +345,11 @@ mod transform_tests {
         roundtrip(&varied);
     }
 
-    /// The links of `lanes` (tagged) and `lanes_wide` for column `l`.
-    fn both_links(l: &[u8]) -> (Vec<u32>, Vec<u32>) {
-        let mut count = [0u32; 256];
-        for &b in l {
-            count[b as usize] += 1;
-        }
-        let mut cursor = [0u32; 256];
-        let mut acc = 0;
-        for (slot, &c) in cursor.iter_mut().zip(&count) {
-            *slot = acc;
-            acc += c;
-        }
-        let mut tagged = Vec::new();
-        let mut wide = Vec::new();
-        for &b in l {
-            let r = cursor[b as usize];
-            cursor[b as usize] += 1;
-            tagged.push(r | (b as u32) << 24);
-            wide.push(r);
-        }
-        (tagged, wide)
-    }
-
-    /// The wide walk gives what the tagged one gives, on genuine columns
-    /// and on arbitrary (corrupt) ones of several cycles, with the
-    /// buffers reused from call to call and chains that fill several
-    /// chunks of the lane buffer.
-    #[test]
-    fn wide_lanes_match_tagged() {
-        use super::super::lanes::{LaneBufs, lanes, lanes_wide, tagged_mark};
-        let mut x = 0x2545_F491u32;
-        let mut rnd = move || {
-            x ^= x << 13;
-            x ^= x >> 17;
-            x ^= x << 5;
-            x
-        };
-        let (mut b1, mut b2) = (LaneBufs::default(), LaneBufs::default());
-        let mut columns: Vec<(Vec<u8>, usize, Option<Vec<u8>>)> = Vec::new();
-        for (len, alpha) in [
-            (4096usize, 256u32),
-            (5000, 2),
-            (5000, 1),
-            (70_001, 40),
-            (200_000, 256),
-        ] {
-            let l: Vec<u8> = (0..len).map(|_| (rnd() % alpha) as u8).collect();
-            let origin = rnd() as usize % len;
-            columns.push((l, origin, None));
-        }
-        let data: Vec<u8> = (0..100_000u32)
-            .map(|i| (i % 251 * (i % 251) % 251) as u8)
-            .collect();
-        let (l, p) = forward(&data);
-        columns.push((l, p, Some(data)));
-        for (l, origin, want) in &columns {
-            let (mut tagged, mut wide) = both_links(l);
-            let mut o1 = vec![0u8; l.len()];
-            let mut o2 = vec![1u8; l.len()];
-            let zeros = l.iter().filter(|&&b| b == 0).count();
-            lanes(
-                &mut tagged,
-                tagged_mark(zeros, l.len()),
-                *origin,
-                &mut b1,
-                &mut o1,
-            );
-            lanes_wide(&mut wide, l, *origin, &mut b2, &mut o2);
-            assert_eq!(o1, o2, "len {}", l.len());
-            if let Some(w) = want {
-                assert_eq!(&o1, w);
-            }
-        }
-    }
-
-    /// A block too long for the tagged links goes through the wide walk.
+    /// A block too long for tagged links (more than 2^24 rows) goes
+    /// through the wide walk, and a genuine column of one comes back.
     #[test]
     fn inverse_wide_block() {
-        let n = LANE_ROWS + 4097;
+        let n = (1 << 24) + 4097;
         let mut s = 7u32;
         let block: Vec<u8> = (0..n)
             .map(|_| {
@@ -452,40 +358,58 @@ mod transform_tests {
             })
             .collect();
         // Not the block's BWT, but any column has an inverse; check it
-        // against the plain single walk.
+        // against the single walk round the origin's cycle.
         let primary = n / 3;
         let mut got = vec![9u8];
         inverse(&block, primary, &mut got, &mut InverseBufs::default()).unwrap();
-        let mut want = vec![9u8];
-        want.resize(n + 1, 0);
-        let (_, wide) = both_links(&block);
-        // A random column's LF has several cycles: lay out the cycle
-        // through `primary` the way `lanes` does.
+        assert_eq!(got.len(), n + 1);
+        assert_eq!(got[0], 9);
+        let mut count = [0usize; 256];
+        for &b in &block {
+            count[b as usize] += 1;
+        }
+        let mut cursor = [0usize; 256];
+        let mut acc = 0;
+        for (c, k) in cursor.iter_mut().zip(count) {
+            *c = acc;
+            acc += k;
+        }
+        let lf: Vec<u32> = block
+            .iter()
+            .map(|&b| {
+                cursor[b as usize] += 1;
+                (cursor[b as usize] - 1) as u32
+            })
+            .collect();
         let mut cycle = Vec::new();
         let mut r = primary;
         loop {
             cycle.push(block[r]);
-            r = wide[r] as usize;
+            r = lf[r] as usize;
             if r == primary {
                 break;
             }
         }
         let len = cycle.len();
-        let out = &mut want[1..];
+        let out = &got[1..];
         if len == n {
-            for (o, &b) in out.iter_mut().rev().zip(&cycle) {
-                *o = b;
-            }
+            assert!(out.iter().rev().eq(cycle.iter()));
         } else {
             let half = n / 2;
-            for (k, o) in out[half..].iter_mut().rev().enumerate() {
-                *o = cycle[k % len];
-            }
-            for (k, o) in out[..half].iter_mut().enumerate() {
-                *o = cycle[len - 1 - k % len];
-            }
+            assert!(
+                out[half..]
+                    .iter()
+                    .rev()
+                    .enumerate()
+                    .all(|(k, &o)| o == cycle[k % len])
+            );
+            assert!(
+                out[..half]
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &o)| o == cycle[len - 1 - k % len])
+            );
         }
-        assert!(got == want);
     }
 
     #[test]
