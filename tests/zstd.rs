@@ -410,6 +410,76 @@ fn negative_levels_interoperate_with_system_zstd() {
     }
 }
 
+/// Input whose statistics change every 40 KiB (words, skewed bytes,
+/// structured binary records, repeats of earlier stretches), over more
+/// than the levels' windows: blocks that are cut in two, entropy tables
+/// that are repeated from one block to the next or not, windows that are
+/// cut and positions shifted with them.
+fn shifting_corpus() -> Vec<u8> {
+    let mut out = Vec::new();
+    let words = gen_words(400_000);
+    let mut k = 0u32;
+    while out.len() < 2_600_000 {
+        let seg = match k % 4 {
+            0 => words[(k as usize * 7919) % 300_000..][..40_960].to_vec(),
+            1 => lcg_bytes(k, 40_960)
+                .iter()
+                .map(|&b| b & (b >> 3) & 0x3F)
+                .collect(),
+            2 => (0..40_960u32)
+                .map(|i| match i % 16 {
+                    0..=3 => (i / 16) as u8,
+                    4..=7 => ((i / 16) >> 8) as u8,
+                    8 => k as u8,
+                    _ => (i * 7) as u8 & 0x0F,
+                })
+                .collect(),
+            _ => {
+                let from = out.len() / 3;
+                out[from..from + 40_960].to_vec()
+            }
+        };
+        out.extend_from_slice(&seg);
+        k += 1;
+    }
+    out
+}
+
+#[test]
+fn fast_levels_round_trip_shifting_statistics() {
+    let input = shifting_corpus();
+    for level in [-5, -1, 1, 2, 3] {
+        let mut enc = Encoder::with_config(EncoderConfig { level });
+        let encoded = encode_chunked(&mut enc, &input, 100_003, 7_777);
+        assert!(encoded.len() < input.len() / 2, "level {level}");
+        let decoded = decode_chunked(&encoded, 65_536, 65_536).unwrap();
+        assert!(decoded == input, "level {level} round trip");
+    }
+}
+
+#[test]
+fn fast_levels_interoperate_with_system_zstd() {
+    let available = std::process::Command::new("zstd")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !available {
+        println!("skipping: zstd not installed");
+        return;
+    }
+    let input = shifting_corpus();
+    for level in [1, 2, 3] {
+        let encoded = encode_at_level(&input, level);
+        let out = run_tool("zstd", &["-d", "-c"], &encoded);
+        assert!(
+            out.status.success(),
+            "zstd -d rejected level {level}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout == input, "zstd -d decoded level {level} wrong");
+    }
+}
+
 // ─── reset / reuse ──────────────────────────────────────────────────────
 
 #[test]
