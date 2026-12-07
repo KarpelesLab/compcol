@@ -33,7 +33,10 @@ pub struct DecoderConfig {
     /// 32 KiB deflate window is the default). A smaller window lets the
     /// decoder read streams produced for a small-window decoder — e.g.
     /// qemu/qcow2 inflates compressed clusters with a 4 KiB window
-    /// (`inflateInit2(-12)`) — and uses proportionally less memory. Any
+    /// (`inflateInit2(-12)`) — and uses proportionally less memory: the
+    /// decoder's history buffer is `3 × window_size + 32` bytes (the window
+    /// plus twice its size of decode room; 96 KiB + 32 B for the default
+    /// window, 12 KiB + 32 B for a 4 KiB one). Any
     /// back-reference farther than `window_size` is rejected with
     /// `Error::InvalidDistance`, so this also lets an encoder prove its
     /// output stays within a given window (pair with
@@ -88,10 +91,19 @@ const DIST_TABLE: usize = 1 << 8;
 const FAST_OUT_MARGIN: usize = 3 + 258 + 16;
 /// ... and at least this much input: two 8-byte refills per iteration.
 const FAST_IN_MARGIN: usize = 16;
-/// Bytes past the end of the history ring, there only so that the fast
+/// Bytes past the end of the history buffer, there only so that the fast
 /// loop's chunked copies out of the window (two 16-byte chunks at least)
 /// may over-read.
 const WINDOW_SLACK: usize = 32;
+/// Room after the history for a call's output to be decoded in place, as a
+/// multiple of the window size (so 64 KiB for the full 32 KiB window, and
+/// proportionally less for a smaller one). A call whose output buffer fits
+/// there decodes into the history buffer, where every match source lies in
+/// one contiguous slice, and copies the result out; a larger buffer is
+/// decoded into directly (most of its matches then lie in the buffer
+/// itself), with the history consulted only for matches that reach back
+/// before the call.
+const DECODE_AREA_WINDOWS: usize = 2;
 
 // ─── per-block work buffers ──────────────────────────────────────────────
 
@@ -180,17 +192,29 @@ enum FastExit {
 
 pub struct Decoder {
     bit_reader: BitReader,
-    /// Circular history buffer of `win_cap` bytes (heap-allocated to the
-    /// configured window size, ≤ 32 KiB, plus [`WINDOW_SLACK`]). It holds the output of earlier
-    /// calls: within a call, matches read the bytes written so far straight
-    /// from the caller's output, and the window is brought up to date as
-    /// the call returns.
+    /// History buffer, `win_cap + area + WINDOW_SLACK` bytes (96 KiB + 32 B
+    /// for the default 32 KiB window, 12 KiB + 32 B for a 4 KiB one):
+    /// `window[..hist_end]` is the most recent output (or preset
+    /// dictionary), oldest first. When it would overflow, its last
+    /// `win_cap` bytes slide down to the front.
+    ///
+    /// A call with a small output buffer decodes straight after
+    /// `hist_end` and copies the new bytes out; a call with a large one
+    /// decodes into the caller's buffer, reads matches that reach before
+    /// the call from here, and appends its output as it returns.
     window: Box<[u8]>,
-    /// Ring capacity = the sliding-window size = the maximum legal match
-    /// distance. `1..=WINDOW_SIZE`.
+    /// The sliding-window size = the maximum legal match distance.
+    /// `1..=WINDOW_SIZE`.
     win_cap: usize,
-    window_pos: usize,
-    window_size: usize, // 0..=win_cap; how many valid bytes lie behind window_pos
+    /// The decode room after the history: `DECODE_AREA_WINDOWS * win_cap`.
+    area: usize,
+    /// End of the valid bytes in `window`.
+    hist_end: usize,
+    /// For the call in progress: how many bytes of history lie outside the
+    /// output slice being decoded into, just before `hist_end`. Zero when
+    /// the call decodes inside `window`, where the history is the start of
+    /// the output slice itself.
+    window_size: usize,
     tables: Box<Tables>,
     state: DecState,
     last_block: bool,
@@ -288,11 +312,13 @@ impl Decoder {
     /// legal back-reference distance.
     fn with_window_capacity(cap: usize) -> Self {
         let cap = cap.clamp(1, WINDOW_SIZE);
+        let area = DECODE_AREA_WINDOWS * cap;
         Self {
             bit_reader: BitReader::new(),
-            window: alloc::vec![0u8; cap + WINDOW_SLACK].into_boxed_slice(),
+            window: alloc::vec![0u8; cap + area + WINDOW_SLACK].into_boxed_slice(),
             win_cap: cap,
-            window_pos: 0,
+            area,
+            hist_end: 0,
             window_size: 0,
             tables: Box::new(Tables {
                 lit: Table::new(),
@@ -328,8 +354,7 @@ impl Decoder {
     /// (anything older is unreachable from a deflate back-reference).
     /// Replaces any prior window contents.
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) {
-        self.window_pos = 0;
-        self.window_size = 0;
+        self.hist_end = 0;
         self.push_history(dict);
     }
 
@@ -364,22 +389,26 @@ impl Decoder {
         }
     }
 
-    /// Append `data` to the history ring, keeping its last `win_cap` bytes.
+    /// Move the last `keep` (at most `hist_end`) bytes of history down to
+    /// the front of the buffer.
+    fn slide(&mut self, keep: usize) {
+        let keep = keep.min(self.hist_end);
+        self.window
+            .copy_within(self.hist_end - keep..self.hist_end, 0);
+        self.hist_end = keep;
+    }
+
+    /// Append `data` to the history, keeping (at least) its last `win_cap`
+    /// bytes.
     fn push_history(&mut self, data: &[u8]) {
-        let cap = self.win_cap;
-        let data = &data[data.len().saturating_sub(cap)..];
+        let data = &data[data.len().saturating_sub(self.win_cap)..];
         let n = data.len();
-        if n == 0 {
-            return;
+        if self.hist_end + n > self.win_cap + self.area {
+            // Only what `data` leaves reachable needs to move.
+            self.slide(self.win_cap - n);
         }
-        let first = n.min(cap - self.window_pos);
-        self.window[self.window_pos..self.window_pos + first].copy_from_slice(&data[..first]);
-        self.window[..n - first].copy_from_slice(&data[first..]);
-        self.window_pos += n;
-        if self.window_pos >= cap {
-            self.window_pos -= cap;
-        }
-        self.window_size = (self.window_size + n).min(cap);
+        self.window[self.hist_end..self.hist_end + n].copy_from_slice(data);
+        self.hist_end += n;
     }
 
     /// Copy up to `len` bytes of the match at `distance` into
@@ -399,21 +428,9 @@ impl Decoder {
             // before its end.
             let back = distance - *written;
             let take = back.min(n);
-            let mut src = if self.window_pos >= back {
-                self.window_pos - back
-            } else {
-                self.window_pos + self.win_cap - back
-            };
-            while done < take {
-                let span = (take - done).min(self.win_cap - src);
-                output[*written + done..*written + done + span]
-                    .copy_from_slice(&self.window[src..src + span]);
-                done += span;
-                src += span;
-                if src == self.win_cap {
-                    src = 0;
-                }
-            }
+            let src = self.hist_end - back;
+            output[*written..*written + take].copy_from_slice(&self.window[src..src + take]);
+            done = take;
         }
         copy_overlapping(output, *written + done, distance, n - done);
         *written += n;
@@ -576,46 +593,39 @@ impl RawDecoder for Decoder {
         if self.poisoned {
             return Err(Error::Corrupt);
         }
-        let mut consumed = 0usize;
-        let mut written = 0usize;
-        self.block_ended = false;
-        let mut stopped = false;
-
-        loop {
-            // Reached Done? Caller should now call finish(); return whatever progress we made.
-            if matches!(self.state, DecState::Done) {
-                break;
-            }
-
-            let initial_consumed = consumed;
-            let initial_written = written;
-            self.refill(input, &mut consumed);
-
-            let made_progress = self.step(input, &mut consumed, output, &mut written)?;
-
-            if self.block_ended && self.stop_at_block {
-                stopped = true;
-                break;
-            }
-            // If nothing changed, we're blocked on more input, more output, or both.
-            if !made_progress && consumed == initial_consumed && written == initial_written {
-                break;
+        let n = output.len();
+        let limit = self.win_cap + self.area;
+        if n != 0 && n <= self.area && self.hist_end + n > limit {
+            // Slide the window down to make room — but only once at least
+            // a window's worth of output has piled up since the last slide,
+            // so that calls which take a few bytes each into a large buffer
+            // do not pay for a window's worth of copying every time.
+            if self.hist_end >= 2 * self.win_cap {
+                self.slide(self.win_cap);
             }
         }
-        self.unfeed(stopped, &mut consumed);
-        self.push_history(&output[..written]);
-
-        Ok(RawProgress {
-            // Report completion so the bridge maps this to `Status::StreamEnd`.
-            // Reporting `false` here once the BFINAL block has been consumed
-            // leaves a stream with trailing bytes returning `OutputFull` with
-            // nothing consumed and nothing written, and a caller that loops
-            // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
-            // forever on unchanged state.
-            done: matches!(self.state, DecState::Done),
-            consumed,
-            written,
-        })
+        if n == 0 || self.hist_end + n > limit {
+            // Straight into the caller's buffer; the history is consulted
+            // for matches that reach back before this call.
+            self.window_size = self.hist_end.min(self.win_cap);
+            let (consumed, written) = self.decode_into(input, output, 0)?;
+            self.push_history(&output[..written]);
+            return Ok(self.progress(consumed, written));
+        }
+        // Decode right after the history, so that every match source is in
+        // the slice decoded into, then copy out. The decoder sees exactly
+        // as much room as `output` has, so it stops where it would have
+        // stopped decoding into `output` directly.
+        let start = self.hist_end;
+        self.window_size = 0;
+        let mut buf = core::mem::take(&mut self.window);
+        let r = self.decode_into(input, &mut buf[..start + n], start);
+        self.window = buf;
+        let (consumed, end) = r?;
+        let written = end - start;
+        output[..written].copy_from_slice(&self.window[start..end]);
+        self.hist_end = end;
+        Ok(self.progress(consumed, written))
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
@@ -649,7 +659,7 @@ impl RawDecoder for Decoder {
     fn raw_reset(&mut self) {
         self.bit_reader.reset();
         // Configuration survives a reset: seed the window with the preset
-        // dictionary again (this also rewinds `window_pos`/`window_size`).
+        // dictionary again (this also rewinds `hist_end`).
         let dictionary = core::mem::take(&mut self.dictionary);
         self.load_dictionary(&dictionary);
         self.dictionary = dictionary;
@@ -661,6 +671,59 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
+    fn progress(&self, consumed: usize, written: usize) -> RawProgress {
+        RawProgress {
+            // Report completion so the bridge maps this to `Status::StreamEnd`.
+            // Reporting `false` here once the BFINAL block has been consumed
+            // leaves a stream with trailing bytes returning `OutputFull` with
+            // nothing consumed and nothing written, and a caller that loops
+            // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
+            // forever on unchanged state.
+            done: matches!(self.state, DecState::Done),
+            consumed,
+            written,
+        }
+    }
+
+    /// Decode from `input` into `output[written..]`, where `output[..written]`
+    /// and the `window_size` bytes of history before `hist_end` are what
+    /// matches may reach. Returns the bytes consumed and the new end of the
+    /// output.
+    fn decode_into(
+        &mut self,
+        input: &[u8],
+        output: &mut [u8],
+        mut written: usize,
+    ) -> Result<(usize, usize), Error> {
+        let mut consumed = 0usize;
+        self.block_ended = false;
+        let mut stopped = false;
+
+        loop {
+            // Reached Done? Caller should now call finish(); return whatever progress we made.
+            if matches!(self.state, DecState::Done) {
+                break;
+            }
+
+            let initial_consumed = consumed;
+            let initial_written = written;
+            self.refill(input, &mut consumed);
+
+            let made_progress = self.step(input, &mut consumed, output, &mut written)?;
+
+            if self.block_ended && self.stop_at_block {
+                stopped = true;
+                break;
+            }
+            // If nothing changed, we're blocked on more input, more output, or both.
+            if !made_progress && consumed == initial_consumed && written == initial_written {
+                break;
+            }
+        }
+        self.unfeed(stopped, &mut consumed);
+        Ok((consumed, written))
+    }
+
     /// Decode literal/length/distance codes straight from `input` while at
     /// least [`FAST_IN_MARGIN`] input bytes and [`FAST_OUT_MARGIN`] output
     /// bytes remain, with no per-field bookkeeping: the bit buffer is
@@ -919,17 +982,12 @@ impl Decoder {
         distance: usize,
         length: usize,
     ) -> usize {
-        let win_cap = self.win_cap;
-        // The match starts `back` bytes before the end of the window.
+        // The match starts `back` bytes before the end of the history.
         let back = distance - op;
-        let src = if back <= self.window_pos {
-            self.window_pos - back
-        } else {
-            self.window_pos + win_cap - back
-        };
-        if length <= back && src + length <= win_cap {
-            // Wholly inside the window and not wrapping: chunked,
-            // over-reading into the window's slack. Two chunks whatever the
+        let src = self.hist_end - back;
+        if length <= back {
+            // Wholly inside the history: chunked, over-reading past its
+            // end (into the decode area or the slack). Two chunks whatever the
             // length, as in `copy_match_fast`, then a loop for long ones.
             let w = &self.window;
             let end = op + length;

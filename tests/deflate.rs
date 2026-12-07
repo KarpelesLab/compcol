@@ -1093,3 +1093,140 @@ fn finish_with_no_room_keeps_pending_output() {
     }
     assert_eq!(out, plain);
 }
+
+// ─── output buffer sizes ─────────────────────────────────────────────────
+//
+// The decoder decodes a call with a small output buffer inside its own
+// history buffer and copies the result out, and a call with a large one
+// straight into the caller's buffer; these mix the two, with matches that
+// reach across calls, windows and the preset dictionary.
+
+/// Data whose matches reach far back: stretches copied from up to 32 KiB
+/// earlier with a few bytes changed, short-period runs, and noise.
+#[cfg(not(feature = "embed"))]
+fn far_match_corpus(len: usize) -> Vec<u8> {
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(len + 4096);
+    while out.len() < len {
+        let r = next();
+        let n = 64 + (r % 3000) as usize;
+        match r >> 60 {
+            0..=5 if out.len() > 40_000 => {
+                let back = 1 + (next() % 32_000) as usize;
+                let start = out.len() - back;
+                for i in 0..n {
+                    let b = out[start + i];
+                    out.push(if next() % 97 == 0 { b ^ 0x20 } else { b });
+                }
+            }
+            6..=8 => {
+                let period = 1 + (next() % 12) as usize;
+                let seed = next().to_le_bytes();
+                for i in 0..n {
+                    out.push(seed[i % period % 8]);
+                }
+            }
+            _ => {
+                for _ in 0..n {
+                    out.push(b'a' + (next() % 20) as u8);
+                }
+            }
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+/// Decode `encoded` with output buffers cycling through `sizes`, feeding
+/// the input `in_chunk` bytes at a time.
+#[cfg(not(feature = "embed"))]
+fn decode_sizes(mut dec: Decoder, encoded: &[u8], in_chunk: usize, sizes: &[usize]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; sizes.iter().copied().max().unwrap()];
+    let (mut ip, mut k, mut idle) = (0usize, 0usize, 0usize);
+    loop {
+        let n = sizes[k % sizes.len()];
+        k += 1;
+        let end = ip.saturating_add(in_chunk).min(encoded.len());
+        let (p, status) = dec.decode(&encoded[ip..end], &mut buf[..n]).unwrap();
+        assert!(p.written <= n);
+        out.extend_from_slice(&buf[..p.written]);
+        ip += p.consumed;
+        if status == Status::StreamEnd {
+            return out;
+        }
+        idle = if p.consumed == 0 && p.written == 0 {
+            idle + 1
+        } else {
+            0
+        };
+        assert!(idle <= sizes.len() + 1, "decoder stalled");
+    }
+}
+
+#[cfg(not(feature = "embed"))]
+#[test]
+fn any_output_buffer_size_decodes_the_same() {
+    let input = far_match_corpus(400_000);
+    for level in [1u8, 6, 9] {
+        let encoded = encode_at_level(&input, level);
+        for sizes in [
+            &[1usize][..],
+            &[256],
+            &[1024],
+            &[8192],
+            &[65536],
+            &[65537],
+            &[1 << 20],
+            &[100_000, 1000, 50_000, 7, 65536, 32768, 40000],
+            &[33000, 65536, 3, 70000, 277, 276, 278, 300],
+        ] {
+            if sizes == [1] && level != 6 {
+                continue;
+            }
+            for in_chunk in [usize::MAX, 1, 4096] {
+                if in_chunk == 1 && sizes.len() == 1 && sizes[0] < 8192 {
+                    continue;
+                }
+                let got = decode_sizes(Decoder::new(), &encoded, in_chunk, sizes);
+                assert!(
+                    got == input,
+                    "level {level} sizes {sizes:?} in_chunk {in_chunk}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "embed"))]
+#[test]
+fn small_window_and_dictionary_with_any_output_buffer_size() {
+    let input = far_match_corpus(200_000);
+    let dict = far_match_corpus(50_000)[10_000..].to_vec();
+    for window in [4096usize, 1000, 32768] {
+        let cfg = EncoderConfig::default().with_max_distance(window);
+        let mut enc = Encoder::with_config(cfg).with_dictionary(&dict);
+        let encoded = encode_chunked(&mut enc, &input, 4096, 4096);
+        for sizes in [
+            &[1024usize][..],
+            &[65536],
+            &[1 << 20],
+            &[70000, 5, 30000, 65536],
+            &[8192, 3, 6000, 2000, 1000, 8193],
+        ] {
+            let dec = Decoder::with_config(
+                DecoderConfig::default()
+                    .with_window_size(window)
+                    .with_dictionary(dict.clone()),
+            );
+            let got = decode_sizes(dec, &encoded, 3000, sizes);
+            assert!(got == input, "window {window} sizes {sizes:?}");
+        }
+    }
+}
