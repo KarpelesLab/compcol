@@ -9,6 +9,8 @@ use alloc::vec::Vec;
 
 use crate::error::Error;
 
+use super::lanes::{LANE_ROWS, lanes};
+
 /// Forward BWT of a single non-empty block.
 ///
 /// Returns `(last_column, primary_index)` where `last_column.len() ==
@@ -109,14 +111,36 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
     // few runs (a block of one repeated byte, say): a single plain walk
     // then goes through memory in order, the hardware prefetches both
     // arrays, and the critical path is shorter without the mask.
-    let two_way = n <= 1 << 24 && !few_runs(last_col);
+    let many = (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(last_col);
+    let two_way = !many && n <= 1 << 24 && !few_runs(last_col);
+    let base = out.len();
+    if many {
+        // As many chains at once as `lanes` keeps going, which lays the
+        // block out just as the two-way walk does, corrupt or not.
+        let mut cursor = start;
+        let mut cur_b = last_col[0];
+        let mut cur = cursor[cur_b as usize];
+        let mut links = vec![0u32; n];
+        for (t, &b) in links.iter_mut().zip(last_col) {
+            if b != cur_b {
+                cursor[cur_b as usize] = cur;
+                cur_b = b;
+                cur = cursor[b as usize];
+            }
+            *t = cur as u32 | (b as u32) << 24;
+            cur += 1;
+        }
+        out.resize(base + n, 0);
+        let (mut bytes, mut segments) = (Vec::new(), Vec::new());
+        lanes(&mut links, primary, &mut bytes, &mut segments, &mut out[base..]);
+        return Ok(());
+    }
     let mut next = vec![0u32; n];
     // Keep the current byte's cursor in a register through a run of it,
     // instead of each step waiting on the previous one's store.
     let mut cursor = start;
     let mut cur_b = last_col[0];
     let mut cur = cursor[cur_b as usize];
-    let base = out.len();
     out.resize(base + n, 0);
     let out = &mut out[base..];
     if two_way {
@@ -166,6 +190,10 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
     }
     Ok(())
 }
+
+/// Blocks at least this long take the [`lanes`] walk (if they fit it),
+/// unless their column has only a few runs.
+const LANES_MIN: usize = 4096;
 
 /// Whether `col` has at most 16 runs of equal bytes (stops early).
 /// Inside a run, eight bytes are checked at a time.

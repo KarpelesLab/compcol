@@ -70,6 +70,11 @@ mod crc;
 mod decoder;
 mod encoder;
 mod huffman;
+// The many-chain inverse walk is shared with the standalone `bwt` codec,
+// included by path so bzip2 builds without `bwt`.
+#[path = "../bwt/lanes.rs"]
+#[allow(clippy::duplicate_mod)]
+mod lanes;
 mod mtf;
 // The MTF list operations are shared with the standalone `mtf` codec.
 // Included by path rather than `use`d so bzip2 builds without `mtf`.

@@ -58,7 +58,9 @@
 //! that links each row to its predecessor in the original order, then walk
 //! `len` steps from the primary index, emitting one byte per step. Large
 //! blocks walk from both ends at once (the LF mapping backwards and its
-//! inverse forwards), two independent chains of memory accesses.
+//! inverse forwards), two independent chains of memory accesses; blocks of
+//! up to 2^20 bytes run twelve LF chains from arbitrary rows and stitch the
+//! pieces together from the primary row's.
 //!
 //! ## Edge cases
 //!
@@ -82,6 +84,7 @@ use alloc::vec::Vec;
 use crate::error::Error;
 use crate::traits::{Algorithm, RawDecoder, RawEncoder, RawProgress};
 
+mod lanes;
 mod sais;
 mod transform;
 
