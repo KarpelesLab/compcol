@@ -817,6 +817,11 @@ fn copy_fast(buf: &mut [u8], pos: usize, dist1: usize, n: usize, ring: usize) {
             buf[pos..pos + 16].copy_from_slice(&t);
             return;
         }
+        if n <= dist1 && n > 64 {
+            // Long and not overlapping: one block move.
+            buf.copy_within(src..src + n, pos);
+            return;
+        }
         // Each 16-byte step reads bytes already final.
         let mut i = 0;
         while i < n {
