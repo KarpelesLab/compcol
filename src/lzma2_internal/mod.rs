@@ -2,7 +2,7 @@
 //!
 //! These submodules implement the LZMA payload encode/decode used inside
 //! LZMA2 compressed chunks. They are reused by both the `.xz` container
-//! ([`crate::xz`]) and the raw LZMA2 decoder ([`crate::lzma2`]) so neither
+//! (`crate::xz`) and the raw LZMA2 decoder (`crate::lzma2`) so neither
 //! feature has to depend on the other. Crate-internal; not part of the
 //! public API.
 

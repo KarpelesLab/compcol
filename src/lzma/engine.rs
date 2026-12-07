@@ -1120,16 +1120,7 @@ impl LenPriceCache {
     /// Price of distance `dist` for a match of length `len` (the same as
     /// `LzmaEncCore::distance_price` at the last rebuild).
     #[inline]
-    fn dist_price(
-        &mut self,
-        core: &LzmaEncCore,
-        prices: &[u32; PRICE_TABLE_SIZE],
-        len: u32,
-        dist: u32,
-    ) -> u32 {
-        if !self.dist_valid {
-            self.fill_dist(core, prices);
-        }
+    fn dist_price(&self, len: u32, dist: u32) -> u32 {
         let ls = ((len - MATCH_LEN_MIN) as usize).min(DIST_STATES - 1);
         if (dist as usize) < FULL_DISTANCES {
             self.dist_full[ls][dist as usize]
@@ -1148,14 +1139,14 @@ impl LenPriceCache {
         self.dist_valid = false;
     }
 
+    /// The match-length price row for `pos_state`, built if needed.
     #[inline]
-    fn match_price(
+    fn match_row(
         &mut self,
         core: &LzmaEncCore,
         prices: &[u32; PRICE_TABLE_SIZE],
         pos_state: u32,
-        len_sym: u32,
-    ) -> u32 {
+    ) -> &[u32; LEN_SYMBOLS] {
         let ps = pos_state as usize;
         if !self.match_valid[ps] {
             if !self.match_high_valid {
@@ -1171,17 +1162,17 @@ impl LenPriceCache {
             );
             self.match_valid[ps] = true;
         }
-        self.match_len[ps][len_sym as usize]
+        &self.match_len[ps]
     }
 
+    /// The rep-length price row for `pos_state`, built if needed.
     #[inline]
-    fn rep_price(
+    fn rep_row(
         &mut self,
         core: &LzmaEncCore,
         prices: &[u32; PRICE_TABLE_SIZE],
         pos_state: u32,
-        len_sym: u32,
-    ) -> u32 {
+    ) -> &[u32; LEN_SYMBOLS] {
         let ps = pos_state as usize;
         if !self.rep_valid[ps] {
             if !self.rep_high_valid {
@@ -1197,7 +1188,7 @@ impl LenPriceCache {
             );
             self.rep_valid[ps] = true;
         }
-        self.rep_len[ps][len_sym as usize]
+        &self.rep_len[ps]
     }
 }
 
@@ -1590,9 +1581,10 @@ fn parse_window(
             };
             let cap = (limit - cur) as u32;
             let maxr = rlen.min(cap);
+            let row = lpc.rep_row(core, prices, pos_state);
             let mut l = MATCH_LEN_MIN;
             while l <= maxr {
-                let len_price = lpc.rep_price(core, prices, pos_state, l - MATCH_LEN_MIN);
+                let len_price = row[(l - MATCH_LEN_MIN) as usize];
                 let np = node.price.saturating_add(choice + rep0_long + len_price);
                 let to = cur + l as usize;
                 if np < opt.opt[to].price {
@@ -1624,6 +1616,12 @@ fn parse_window(
             } else {
                 0
             };
+            if !lpc.dist_valid {
+                lpc.fill_dist(core, prices);
+            }
+            lpc.match_row(core, prices, pos_state);
+            let lpc: &LenPriceCache = lpc;
+            let row = &lpc.match_len[pos_state as usize];
             let nmatches = opt.matches.len();
             for mi in 0..nmatches {
                 let (mlen, mdist) = opt.matches[mi];
@@ -1640,10 +1638,10 @@ fn parse_window(
                 let mut dist_state = usize::MAX;
                 let mut dist_price = 0u32;
                 while l <= band_end {
-                    let len_price = lpc.match_price(core, prices, pos_state, l - MATCH_LEN_MIN);
+                    let len_price = row[(l - MATCH_LEN_MIN) as usize];
                     let ds = ((l - MATCH_LEN_MIN) as usize).min(DIST_STATES - 1);
                     if ds != dist_state {
-                        dist_price = lpc.dist_price(core, prices, l, mdist);
+                        dist_price = lpc.dist_price(l, mdist);
                         dist_state = ds;
                     }
                     let np = node

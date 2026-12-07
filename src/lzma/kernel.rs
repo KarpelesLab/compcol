@@ -1,6 +1,6 @@
 //! The LZMA decoder kernel shared by every LZMA-based decoder in the crate:
-//! the `.lzma` / ZIP method-14 decoder ([`crate::lzma::Decoder`]) and the
-//! LZMA2 chunk decoder behind [`crate::lzma2`] and [`crate::xz`].
+//! the `.lzma` / ZIP method-14 decoder (`crate::lzma::Decoder`) and the
+//! LZMA2 chunk decoder behind `crate::lzma2` and `crate::xz`.
 //!
 //! The kernel is the range decoder, the probability model and the LZ
 //! state, plus the one loop that decodes packets (literals, matches, the

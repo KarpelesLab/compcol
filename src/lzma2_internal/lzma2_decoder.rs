@@ -29,7 +29,7 @@ use crate::lzma::kernel::{Limits, LzmaDec, Props, Window, run_contiguous, run_wi
 pub(crate) use crate::lzma::kernel::test_stats;
 
 /// Default limit on the dictionary a stream may declare for the decoders
-/// that keep a window ([`crate::xz`], [`crate::lzma2`]): 128 MiB.
+/// that keep a window (`crate::xz`, `crate::lzma2`): 128 MiB.
 pub const DEFAULT_MAX_DICT_SIZE: u64 = 128 * 1024 * 1024;
 
 /// Largest dictionary such a limit can allow: what the LZMA2 dictionary
@@ -172,7 +172,7 @@ impl LzmaCore {
     /// mode with a core that an earlier part of the stream used with a
     /// window.
     ///
-    /// Used by the [`crate::xz`] decoder; dead under an lzma2-only build.
+    /// Used by the `crate::xz` decoder; dead under an lzma2-only build.
     #[cfg_attr(not(feature = "xz"), allow(dead_code))]
     pub fn release_window(&mut self) {
         if self.win.allocated() != 0 {
@@ -238,7 +238,7 @@ impl LzmaCore {
     /// range coder has been checked to end exactly there (see
     /// [`Self::finish_chunk`]).
     ///
-    /// Used by the raw [`crate::lzma2`] decoder; dead under an xz-only build.
+    /// Used by the raw `crate::lzma2` decoder; dead under an xz-only build.
     #[cfg_attr(not(any(feature = "lzma2", test)), allow(dead_code))]
     pub fn decode_chunk(&mut self, buf: &[u8], out: &mut [u8]) -> Result<(), Error> {
         let mut written = 0usize;
@@ -335,7 +335,7 @@ impl LzmaCore {
     /// would decode more if only it had room to write to: a cut match is
     /// waiting, or enough compressed bytes are there for another packet.
     ///
-    /// Used by the [`crate::xz`] decoder; dead under an lzma2-only build.
+    /// Used by the `crate::xz` decoder; dead under an lzma2-only build.
     #[cfg_attr(not(feature = "xz"), allow(dead_code))]
     pub fn can_continue(&self, buf: &[u8], margin: usize) -> bool {
         self.dec.has_pending() || buf.len().saturating_sub(self.dec.in_pos) >= margin
