@@ -809,3 +809,224 @@ fn empty_stored_block_does_not_strand_the_next_block() {
         assert_eq!(pos, 8, "consumed past the stream end (chunk {chunk})");
     }
 }
+
+/// Writes fixed-Huffman deflate64 streams, least significant bit first.
+#[derive(Default)]
+struct FixedWriter {
+    out: Vec<u8>,
+    acc: u64,
+    n: u32,
+}
+
+impl FixedWriter {
+    fn bits(&mut self, v: u32, n: u32) {
+        self.acc |= u64::from(v) << self.n;
+        self.n += n;
+        while self.n >= 8 {
+            self.out.push(self.acc as u8);
+            self.acc >>= 8;
+            self.n -= 8;
+        }
+    }
+    /// A Huffman code (most significant bit first).
+    fn code(&mut self, c: u32, n: u32) {
+        self.bits(c.reverse_bits() >> (32 - n), n);
+    }
+    fn header(&mut self, last: bool) {
+        self.bits(u32::from(last), 1);
+        self.bits(1, 2);
+    }
+    fn literal(&mut self, b: u8) {
+        match b {
+            0..=143 => self.code(0x30 + u32::from(b), 8),
+            _ => self.code(0x190 + u32::from(b) - 144, 9),
+        }
+    }
+    /// A match with length code 285 (any length 3..=65538) and distance
+    /// code 31 (49153..=65536) or 0 (1).
+    fn far_match(&mut self, length: u32, distance: u32) {
+        self.code(0xC5, 8); // 285
+        self.bits(length - 3, 16);
+        if distance == 1 {
+            self.code(0, 5);
+        } else {
+            self.code(31, 5);
+            self.bits(distance - 49153, 14);
+        }
+    }
+    fn end_of_block(&mut self) {
+        self.code(0, 7);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.n > 0 {
+            self.out.push(self.acc as u8);
+        }
+        self.out
+    }
+}
+
+/// Matches reaching the far end of the 64 KiB window, short and long,
+/// decode the same into small buffers as in one go: the decoder then
+/// decodes ahead inside its history ring and must not overwrite history a
+/// match can still reach.
+#[test]
+fn far_matches_with_small_output_buffers() {
+    let mut w = FixedWriter::default();
+    let mut plain = Vec::new();
+    w.header(true);
+    let mut x = 0x1234_5678u32;
+    for _ in 0..70_000 {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        let b = (x >> 24) as u8;
+        w.literal(b);
+        plain.push(b);
+    }
+    let shapes = [
+        (3, 65536),
+        (40, 65536),
+        (300, 65521),
+        (17, 65535),
+        (0, 65536), // the longest match, give or take a few bytes
+        (5, 1),
+        (258, 65530),
+        (65538, 65536),
+        (16, 65520),
+    ];
+    for (i, &(length, distance)) in shapes.iter().cycle().take(40).enumerate() {
+        for _ in 0..i % 3 {
+            w.literal(i as u8);
+            plain.push(i as u8);
+        }
+        let length = if length == 0 {
+            65538 - i as u32
+        } else {
+            length
+        };
+        w.far_match(length, distance);
+        for _ in 0..length {
+            plain.push(plain[plain.len() - distance as usize]);
+        }
+    }
+    w.end_of_block();
+    let stream = w.finish();
+    for out_chunk in [1, 7, 256, 1000, 1024, 4096, 65535, 65536, 65537, 1 << 20] {
+        let got = decode_chunked(&stream, 1 << 20, out_chunk).unwrap();
+        assert!(got == plain, "output chunk {out_chunk}");
+        let got = decode_chunked(&stream, 3, out_chunk).unwrap();
+        assert!(got == plain, "input chunk 3, output chunk {out_chunk}");
+    }
+}
+
+/// Output decoded ahead of the caller is not "complete" until it has all
+/// been handed out.
+#[test]
+fn not_complete_until_all_output_is_handed_out() {
+    let plain: Vec<u8> = (0..5000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let stream = encode_chunked(&mut Encoder::new(), &plain, plain.len(), 1 << 16);
+    let mut dec = Decoder::new();
+    let mut buf = [0u8; 100];
+    let mut got = Vec::new();
+    let mut pos = 0;
+    loop {
+        let (p, status) = dec.decode(&stream[pos..], &mut buf).unwrap();
+        pos += p.consumed;
+        got.extend_from_slice(&buf[..p.written]);
+        if status == Status::StreamEnd {
+            break;
+        }
+        assert!(!dec.is_complete());
+        assert!(p.written > 0 || p.consumed > 0);
+    }
+    assert!(dec.is_complete());
+    assert_eq!(pos, stream.len());
+    assert_eq!(got, plain);
+}
+
+/// A fixed-Huffman stream: the literals `abc`, then a match reaching 7
+/// bytes back, before the start of the output.
+fn abc_then_bad_distance() -> Vec<u8> {
+    let mut w = FixedWriter::default();
+    w.header(true);
+    for b in b"abc" {
+        w.literal(*b);
+    }
+    w.code(0b000_0001, 7); // length code 257: 3 bytes
+    w.code(0b00101, 5); // distance code 5: 7..=8
+    w.bits(0, 1); // its extra bit: distance 7
+    w.end_of_block();
+    w.bits(0, 8);
+    w.finish()
+}
+
+/// Output the decoder produced before hitting an error is handed out
+/// before the error, whatever the size of the output buffers.
+#[test]
+fn small_buffers_get_the_output_before_an_error_then_the_error() {
+    let stream = abc_then_bad_distance();
+    for size in [1usize, 2, 3, 4, 1024, 1 << 20] {
+        let mut dec = Decoder::new();
+        let mut buf = vec![0u8; size];
+        let mut got = Vec::new();
+        let mut consumed = 0;
+        let err = loop {
+            match dec.decode(&stream[consumed..], &mut buf) {
+                Ok((p, _)) => {
+                    assert!(p.consumed + p.written > 0, "stalled at size {size}");
+                    consumed += p.consumed;
+                    got.extend_from_slice(&buf[..p.written]);
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::InvalidDistance, "size {size}");
+        assert_eq!(got, b"abc", "size {size}");
+        // Poisoned from then on.
+        assert!(dec.decode(&[], &mut buf).is_err());
+        assert!(!dec.is_complete());
+    }
+}
+
+/// The same through `finish`, and with the input split so that the error
+/// comes right after output left over from an earlier call.
+#[test]
+fn output_before_an_error_through_finish_and_split_input() {
+    let stream = abc_then_bad_distance();
+    let mut dec = Decoder::new();
+    let mut one = [0u8; 1];
+    let (p, _) = dec.decode(&stream, &mut one).unwrap();
+    assert_eq!((p.written, one[0]), (1, b'a'));
+    let mut got = Vec::new();
+    let err = loop {
+        match dec.finish(&mut one) {
+            Ok((p, _)) => {
+                assert_eq!(p.written, 1);
+                got.push(one[0]);
+            }
+            Err(e) => break e,
+        }
+    };
+    assert_eq!((err, &got[..]), (Error::InvalidDistance, &b"bc"[..]));
+
+    for split in 1..stream.len() {
+        let mut dec = Decoder::new();
+        let mut got = Vec::new();
+        let (p, _) = dec.decode(&stream[..split], &mut one).unwrap();
+        got.extend_from_slice(&one[..p.written]);
+        let mut rest = &stream[p.consumed..];
+        let mut buf = [0u8; 8];
+        let err = loop {
+            match dec.decode(rest, &mut buf) {
+                Ok((p, _)) => {
+                    assert!(p.consumed + p.written > 0, "stalled at split {split}");
+                    got.extend_from_slice(&buf[..p.written]);
+                    rest = &rest[p.consumed..];
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::InvalidDistance, "split {split}");
+        assert_eq!(got, b"abc", "split {split}");
+    }
+}

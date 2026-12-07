@@ -35,8 +35,18 @@ const COPY_SLOP: usize = 16;
 /// ... and at least this much input: two 8-byte refills per iteration.
 const FAST_IN_MARGIN: usize = 16;
 /// Bytes past the end of the history ring, there only so that the fast
-/// loop's 16-byte chunked copies out of the window may over-read.
+/// loop's 16-byte chunked copies may over-read and over-write it.
 const WINDOW_SLACK: usize = 16;
+/// How much bigger the ring is than the window. Decoding inside the ring
+/// overwrites the byte `ring` positions back, which no match may reach;
+/// the fast loop's chunked copies also write up to 15 bytes past a match,
+/// and this keeps those bytes out of reach too: a byte that far ahead of
+/// the write position is more than a window back.
+const RING_GAP: usize = 32;
+/// A call whose output buffer is no larger than this decodes ahead inside
+/// the ring (see [`Decoder::window`]); a larger one is decoded into
+/// directly.
+const AHEAD_MAX: usize = WINDOW_SIZE;
 
 /// Configuration for the deflate64 decoder.
 ///
@@ -135,17 +145,40 @@ enum FastExit {
 
 pub struct Decoder {
     bit_reader: BitReader,
-    /// Circular history buffer of `win_cap` (64 KiB) bytes, plus
-    /// [`WINDOW_SLACK`]. It holds the output of earlier calls: within a
-    /// call, matches read the bytes written so far straight from the
-    /// caller's output, and the window is brought up to date as the call
-    /// returns.
+    /// Circular history buffer of `ring` bytes (the 64 KiB window plus
+    /// [`RING_GAP`]), plus [`WINDOW_SLACK`]. The `window_size` bytes before
+    /// `window_pos` (wrapping) are the most recent output.
+    ///
+    /// A call with a small output buffer decodes ahead inside the ring,
+    /// from `window_pos` up to the ring's end, overwriting history too old
+    /// to be reached; it hands out what fits and keeps the rest (`pending`)
+    /// for the next calls. A call with a large buffer decodes into it
+    /// directly, reads matches that reach before the call from here, and
+    /// appends its output as it returns.
     window: Box<[u8]>,
-    /// Ring capacity = the sliding-window size = the maximum legal match
-    /// distance (always `WINDOW_SIZE`).
+    /// The sliding-window size = the maximum legal match distance (always
+    /// `WINDOW_SIZE`).
     win_cap: usize,
+    /// Ring size: `win_cap + RING_GAP`.
+    ring: usize,
     window_pos: usize,
     window_size: usize, // 0..=win_cap; how many valid bytes lie behind window_pos
+    /// How many of the bytes just before `window_pos` were decoded ahead
+    /// of the caller and not handed out yet. They are handed out before
+    /// anything else is decoded, and never straddle the end of the ring.
+    pending: usize,
+    /// An error met while decoding ahead, reported once the output decoded
+    /// before it has all been handed out (the decoder is poisoned
+    /// meanwhile).
+    deferred: Option<Error>,
+    /// For the decoding pass in progress: the history that lies before
+    /// index 0 of the slice decoded into, for the distance check (a match
+    /// may reach `hist_base + written` bytes back).
+    hist_base: usize,
+    /// The pass in progress decodes inside the ring (taken out of
+    /// `window` meanwhile): a match reaching before index 0 wraps to the
+    /// ring's end.
+    in_ring: bool,
     tables: Box<Tables>,
     state: DecState,
     last_block: bool,
@@ -160,9 +193,10 @@ pub struct Decoder {
 
 impl Decoder {
     /// True iff the decoder has consumed a complete deflate64 stream (the
-    /// last BFINAL=1 block ended in EOB).
+    /// last BFINAL=1 block ended in EOB), with all of its output handed
+    /// out.
     pub fn is_complete(&self) -> bool {
-        matches!(self.state, DecState::Done)
+        matches!(self.state, DecState::Done) && self.pending == 0 && !self.poisoned
     }
 
     /// Align the bit reader to a byte boundary and return any whole bytes
@@ -192,12 +226,18 @@ impl Decoder {
     /// legal back-reference distance.
     fn with_window_capacity(cap: usize) -> Self {
         let cap = cap.clamp(1, WINDOW_SIZE);
+        let ring = cap + RING_GAP;
         Self {
             bit_reader: BitReader::new(),
-            window: alloc::vec![0u8; cap + WINDOW_SLACK].into_boxed_slice(),
+            window: alloc::vec![0u8; ring + WINDOW_SLACK].into_boxed_slice(),
             win_cap: cap,
+            ring,
             window_pos: 0,
             window_size: 0,
+            pending: 0,
+            deferred: None,
+            hist_base: 0,
+            in_ring: false,
             tables: Box::new(Tables {
                 lit: Table::new(),
                 dist: Table::new(),
@@ -227,6 +267,7 @@ impl Decoder {
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) {
         self.window_pos = 0;
         self.window_size = 0;
+        self.pending = 0;
         self.push_history(dict);
     }
 
@@ -235,6 +276,9 @@ impl Decoder {
     /// history across chunk boundaries.
     pub fn reset_keep_window(&mut self) {
         self.bit_reader.reset();
+        // Output decoded ahead but not taken is dropped with the stream.
+        self.pending = 0;
+        self.deferred = None;
         self.state = DecState::BlockHeader;
         self.last_block = false;
         self.poisoned = false;
@@ -253,51 +297,65 @@ impl Decoder {
     /// Append `data` to the history ring, keeping its last `win_cap` bytes.
     fn push_history(&mut self, data: &[u8]) {
         let cap = self.win_cap;
+        let ring = self.ring;
         let data = &data[data.len().saturating_sub(cap)..];
         let n = data.len();
         if n == 0 {
             return;
         }
-        let first = n.min(cap - self.window_pos);
+        let first = n.min(ring - self.window_pos);
         self.window[self.window_pos..self.window_pos + first].copy_from_slice(&data[..first]);
         self.window[..n - first].copy_from_slice(&data[first..]);
         self.window_pos += n;
-        if self.window_pos >= cap {
-            self.window_pos -= cap;
+        if self.window_pos >= ring {
+            self.window_pos -= ring;
         }
         self.window_size = (self.window_size + n).min(cap);
     }
 
     /// Copy up to `len` bytes of the match at `distance` into
-    /// `output[*written..]` (as many as fit); returns how many. `distance`
-    /// must be within the history: the window plus `output[..*written]`.
+    /// `output[*written..limit]` (as many as fit); returns how many.
+    /// `distance` must be within the history: `hist_base` bytes before
+    /// `output` plus `output[..*written]`.
     fn copy_match(
         &self,
         output: &mut [u8],
+        limit: usize,
         written: &mut usize,
         distance: usize,
         len: usize,
     ) -> usize {
-        let n = len.min(output.len() - *written);
+        let n = len.min(limit - *written);
         let mut done = 0;
         if distance > *written {
-            // The start of the match lies in the window, `back` bytes
-            // before its end.
+            // The start of the match lies before `output`, `back` bytes
+            // before its start.
             let back = distance - *written;
             let take = back.min(n);
-            let mut src = if self.window_pos >= back {
-                self.window_pos - back
+            if self.in_ring {
+                // `output` is the ring, decoded into from where the history
+                // ends: the match starts `back` bytes before the ring's end,
+                // in history this pass has not overwritten (it lies ahead
+                // of the write position), and does not wrap before it
+                // reaches index 0.
+                let src = self.ring - back;
+                output.copy_within(src..src + take, *written);
+                done = take;
             } else {
-                self.window_pos + self.win_cap - back
-            };
-            while done < take {
-                let span = (take - done).min(self.win_cap - src);
-                output[*written + done..*written + done + span]
-                    .copy_from_slice(&self.window[src..src + span]);
-                done += span;
-                src += span;
-                if src == self.win_cap {
-                    src = 0;
+                let mut src = if self.window_pos >= back {
+                    self.window_pos - back
+                } else {
+                    self.window_pos + self.ring - back
+                };
+                while done < take {
+                    let span = (take - done).min(self.ring - src);
+                    output[*written + done..*written + done + span]
+                        .copy_from_slice(&self.window[src..src + span]);
+                    done += span;
+                    src += span;
+                    if src == self.ring {
+                        src = 0;
+                    }
                 }
             }
         }
@@ -370,6 +428,51 @@ fn copy_overlapping(out: &mut [u8], dst: usize, distance: usize, n: usize) {
             let span = (distance + done).min(n - done);
             out.copy_within(src..src + span, dst + done);
             done += span;
+        }
+    }
+}
+
+/// [`copy_match_fast`] for the fast loop decoding inside the ring, where
+/// the source is at `src`: `distance` bytes back, or, for a match that
+/// wraps round the ring, at least 16 bytes after `dst`, with `distance`
+/// set to 16 or more. Same overrun.
+#[inline(always)]
+fn copy_match_ring(out: &mut [u8], src: usize, dst: usize, distance: usize, n: usize) {
+    if distance < 16 {
+        // Never a wrapping match.
+        copy_match_fast(out, dst, distance, n);
+        return;
+    }
+    if n > 258 {
+        if src > dst {
+            out.copy_within(src..src + n, dst);
+        } else {
+            copy_overlapping(out, dst, distance, n);
+        }
+        return;
+    }
+    // A chunk is read before it is overwritten: the source is either at
+    // least 16 bytes back or at least 16 bytes ahead.
+    // As in `copy_match_fast`: 16 bytes, then another 16, then a loop.
+    let (mut s, mut d) = (src, dst);
+    let end = dst + n;
+    let chunk: [u8; 16] = out[s..s + 16].try_into().unwrap();
+    out[d..d + 16].copy_from_slice(&chunk);
+    if n > 16 {
+        let chunk: [u8; 16] = out[s + 16..s + 32].try_into().unwrap();
+        out[d + 16..d + 32].copy_from_slice(&chunk);
+    }
+    if n > 32 {
+        s += 32;
+        d += 32;
+        loop {
+            let chunk: [u8; 16] = out[s..s + 16].try_into().unwrap();
+            out[d..d + 16].copy_from_slice(&chunk);
+            s += 16;
+            d += 16;
+            if d >= end {
+                break;
+            }
         }
     }
 }
@@ -471,12 +574,176 @@ impl Default for Decoder {
 
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
-        if self.poisoned {
-            return Err(Error::Corrupt);
+        // Output decoded ahead by an earlier call goes out first.
+        let mut written = 0;
+        if self.pending != 0 {
+            written = self.pending.min(output.len());
+            // Pending output never straddles the end of the ring.
+            let from = if self.window_pos == 0 {
+                self.ring
+            } else {
+                self.window_pos
+            } - self.pending;
+            output[..written].copy_from_slice(&self.window[from..from + written]);
+            self.pending -= written;
+            if self.pending != 0 || written == output.len() || self.poisoned {
+                return Ok(self.progress(0, written));
+            }
         }
-        let mut consumed = 0usize;
-        let mut written = 0usize;
+        if self.poisoned {
+            return Err(self.deferred.take().unwrap_or(Error::Corrupt));
+        }
+        let n = output.len() - written;
+        if n == 0 || n > AHEAD_MAX {
+            // Straight into the caller's buffer; the ring is consulted for
+            // matches that reach back before this call.
+            let out = &mut output[written..];
+            self.hist_base = self.window_size;
+            let (consumed, w, err) = match self.decode_into(input, 0, out, 0, n) {
+                Ok((c, w)) => (c, w, None),
+                Err((e, w)) => (0, w, Some(e)),
+            };
+            self.push_history(&out[..w]);
+            written += w;
+            return match err {
+                None => Ok(self.progress(consumed, written)),
+                Some(e) => self.fail(e, written),
+            };
+        }
+        // Decode ahead inside the ring, from where the history ends up to
+        // the ring's end, so that the fast loop has room to run to near its
+        // end; hand out what fits and keep the rest for the next calls.
+        // Small output buffers then cost a copy each, not a decoder round
+        // trip with most of the output decoded symbol by symbol near the
+        // buffer's end. Only history out of reach is overwritten: the ring
+        // is `RING_GAP` bytes larger than the window.
+        let mut consumed = 0;
+        let mut buf = core::mem::take(&mut self.window);
+        self.in_ring = true;
+        let mut err = None;
+        while !matches!(self.state, DecState::Done) {
+            let start = self.window_pos;
+            // Until the history fills the window, nothing has wrapped and
+            // it all lies before `start`.
+            self.hist_base = if self.window_size == self.win_cap {
+                self.win_cap
+            } else {
+                0
+            };
+            let end = match self.decode_into(input, consumed, &mut buf, start, self.ring) {
+                Ok((c, end)) => {
+                    consumed = c;
+                    end
+                }
+                Err((e, end)) => {
+                    err = Some(e);
+                    end
+                }
+            };
+            let got = end - start;
+            let take = got.min(output.len() - written);
+            output[written..written + take].copy_from_slice(&buf[start..start + take]);
+            written += take;
+            self.pending = got - take;
+            self.window_pos = if end == self.ring { 0 } else { end };
+            self.window_size = (self.window_size + got).min(self.win_cap);
+            // Carry on from the start of the ring only if this pass filled
+            // it to the end and all of it went out.
+            if err.is_some() || end != self.ring || self.pending != 0 || written == output.len() {
+                break;
+            }
+        }
+        self.window = buf;
+        self.in_ring = false;
+        match err {
+            None => Ok(self.progress(consumed, written)),
+            Some(e) => self.fail(e, written),
+        }
+    }
 
+    fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
+        // (A poisoned decoder still hands out the output it decoded before
+        // the error, then fails: `raw_decode` sees to both.)
+        // All the input is in, but the bit reader may still hold the end of
+        // the stream, and a match may be half copied, for want of output:
+        // hand that out first. Only a stream that stops short with nothing
+        // left to give is truncated.
+        let p = self.raw_decode(&[], output)?;
+        // A match or a literal waiting for room is output still owed, not a
+        // truncated stream, even if this call had no room to take any of it:
+        // the caller comes back with a buffer.
+        let owes_output = self.pending != 0
+            || matches!(
+                self.state,
+                DecState::HuffmanBlock(
+                    HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
+                )
+            );
+        if matches!(self.state, DecState::Done) || p.written > 0 || owes_output {
+            return Ok(RawProgress {
+                consumed: 0,
+                written: p.written,
+                done: p.done,
+            });
+        }
+        Err(self.poison(Error::UnexpectedEnd))
+    }
+
+    fn raw_reset(&mut self) {
+        self.bit_reader.reset();
+        // Configuration survives a reset: seed the window with the preset
+        // dictionary again (this also rewinds `window_pos`/`window_size`
+        // and drops pending output).
+        let dictionary = core::mem::take(&mut self.dictionary);
+        self.load_dictionary(&dictionary);
+        self.dictionary = dictionary;
+        self.state = DecState::BlockHeader;
+        self.last_block = false;
+        self.poisoned = false;
+        self.deferred = None;
+    }
+}
+
+impl Decoder {
+    /// Report the error `e` — after the `written` bytes of output handed
+    /// out in this call, if any: then the error waits for the next call.
+    fn fail(&mut self, e: Error, written: usize) -> Result<RawProgress, Error> {
+        self.poisoned = true;
+        if written == 0 {
+            return Err(e);
+        }
+        self.deferred = Some(e);
+        Ok(self.progress(0, written))
+    }
+
+    fn progress(&self, consumed: usize, written: usize) -> RawProgress {
+        RawProgress {
+            // Report completion so the bridge maps this to `Status::StreamEnd`.
+            // Reporting `false` here once the BFINAL block has been consumed
+            // leaves a stream with trailing bytes returning `OutputFull` with
+            // nothing consumed and nothing written, and a caller that loops
+            // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
+            // forever on unchanged state.
+            done: self.is_complete(),
+            consumed,
+            written,
+        }
+    }
+
+    /// Decode from `input[consumed..]` into `output[written..limit]`, where
+    /// `output[..written]` and the `hist_base` bytes of history before it
+    /// are what matches may reach. `output` may extend past `limit`: the
+    /// fast loop's chunked copies may then over-write up to 15 bytes past
+    /// it. Returns the new input position and the new end of the output; an
+    /// error comes with the end of the output decoded before it.
+    fn decode_into(
+        &mut self,
+        input: &[u8],
+        mut consumed: usize,
+        output: &mut [u8],
+        mut written: usize,
+        limit: usize,
+    ) -> Result<(usize, usize), (Error, usize)> {
         loop {
             // Reached Done? Caller should now call finish(); return whatever progress we made.
             if matches!(self.state, DecState::Done) {
@@ -487,7 +754,10 @@ impl RawDecoder for Decoder {
             let initial_written = written;
             self.refill(input, &mut consumed);
 
-            let made_progress = self.step(input, &mut consumed, output, &mut written)?;
+            let made_progress = match self.step(input, &mut consumed, output, &mut written, limit) {
+                Ok(p) => p,
+                Err(e) => return Err((e, written)),
+            };
 
             // If nothing changed, we're blocked on more input, more output, or both.
             if !made_progress && consumed == initial_consumed && written == initial_written {
@@ -495,59 +765,7 @@ impl RawDecoder for Decoder {
             }
         }
         self.unfeed(&mut consumed);
-        self.push_history(&output[..written]);
-
-        Ok(RawProgress {
-            // Report completion so the bridge maps this to `Status::StreamEnd`.
-            // Reporting `false` here once the BFINAL block has been consumed
-            // leaves a stream with trailing bytes returning `OutputFull` with
-            // nothing consumed and nothing written, and a caller that loops
-            // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
-            // forever on unchanged state.
-            done: matches!(self.state, DecState::Done),
-            consumed,
-            written,
-        })
-    }
-
-    fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        if self.poisoned {
-            return Err(Error::Corrupt);
-        }
-        // All the input is in, but the bit reader may still hold the end of
-        // the stream, and a match may be half copied, for want of output:
-        // hand that out first. Only a stream that stops short with nothing
-        // left to give is truncated.
-        let p = self.raw_decode(&[], output)?;
-        // A match or a literal waiting for room is output still owed, not a
-        // truncated stream, even if this call had no room to take any of it:
-        // the caller comes back with a buffer.
-        let owes_output = matches!(
-            self.state,
-            DecState::HuffmanBlock(
-                HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
-            )
-        );
-        if matches!(self.state, DecState::Done) || p.written > 0 || owes_output {
-            return Ok(RawProgress {
-                consumed: 0,
-                written: p.written,
-                done: matches!(self.state, DecState::Done),
-            });
-        }
-        Err(self.poison(Error::UnexpectedEnd))
-    }
-
-    fn raw_reset(&mut self) {
-        self.bit_reader.reset();
-        // Configuration survives a reset: seed the window with the preset
-        // dictionary again (this also rewinds `window_pos`/`window_size`).
-        let dictionary = core::mem::take(&mut self.dictionary);
-        self.load_dictionary(&dictionary);
-        self.dictionary = dictionary;
-        self.state = DecState::BlockHeader;
-        self.last_block = false;
-        self.poisoned = false;
+        Ok((consumed, written))
     }
 }
 
@@ -558,19 +776,26 @@ impl Decoder {
     /// refilled 8 bytes at a time and every field of a match is decoded in
     /// one go. Decodes exactly what the symbol-by-symbol path would.
     #[inline(never)]
-    fn fast_huffman(
+    fn fast_huffman<const RING: bool>(
         &mut self,
         input: &[u8],
         consumed: &mut usize,
         output: &mut [u8],
         written: &mut usize,
     ) -> Result<FastExit, Error> {
+        // Decoding inside the ring, `output` is the whole ring buffer and
+        // the output ends at the ring's end, [`WINDOW_SLACK`] bytes before
+        // the end of `output`; otherwise it ends at the end of `output`.
+        // Taking it from `output.len()` lets the compiler see that the
+        // writes stay in bounds.
+        let limit = output.len() - if RING { WINDOW_SLACK } else { 0 };
         let (mut acc, mut nbits) = self.bit_reader.parts();
         let mut ip = *consumed;
         let mut op = *written;
         let lit = &self.tables.lit;
         let dist_t = &self.tables.dist;
-        let history = self.window_size;
+        let history = self.hist_base;
+        let ring = self.ring;
         let win_cap = self.win_cap;
         let mut exit = FastExit::Margin;
         let mut err = None;
@@ -602,13 +827,13 @@ impl Decoder {
         // load overlaps the work in between (a match copy, say). It is
         // only acted on once the loop has checked its margins, and dropped
         // unused when the loop ends, so the slow path decodes it again.
-        if input.len() - ip < FAST_IN_MARGIN || output.len() - op < FAST_OUT_MARGIN {
+        if input.len() - ip < FAST_IN_MARGIN || limit - op < FAST_OUT_MARGIN {
             return Ok(exit);
         }
         refill!();
         let mut e = lit.lookup(acc);
         let in_end = input.len() - FAST_IN_MARGIN;
-        let out_end = output.len() - FAST_OUT_MARGIN;
+        let out_end = limit - FAST_OUT_MARGIN;
         while ip <= in_end && op <= out_end {
             refill!();
             let mut saved = acc;
@@ -668,7 +893,7 @@ impl Decoder {
                 err = Some(Error::InvalidDistance);
                 break;
             }
-            if length > output.len() - op - COPY_SLOP {
+            if length > limit - op - COPY_SLOP {
                 // Only a deflate64 long match (code 285) can get here.
                 exit = FastExit::Match {
                     distance: distance as u32,
@@ -676,7 +901,32 @@ impl Decoder {
                 };
                 break;
             }
-            if distance <= op {
+            if RING {
+                // Decoding inside the ring: a match reaching before index
+                // 0 starts at the ring's end, ahead of the write position
+                // and at least `RING_GAP` bytes from it, so it copies like
+                // a far match, by chunks, unless it wraps round to index 0.
+                // Picking the source without a branch keeps the matches
+                // near the start of the ring as cheap as the others.
+                //
+                // `back` is how far before index 0 the match starts (it
+                // wraps to a huge number when it does not): one compare
+                // finds the rare match that runs past the ring's end.
+                let back = distance.wrapping_sub(op);
+                if back.wrapping_sub(1) < length - 1 {
+                    op = self.copy_from_window(output, op, distance, length);
+                    continue;
+                }
+                let wrapped = distance > op;
+                let src = core::hint::select_unpredictable(
+                    wrapped,
+                    op.wrapping_add(ring).wrapping_sub(distance),
+                    op.wrapping_sub(distance),
+                );
+                let period = core::hint::select_unpredictable(wrapped, RING_GAP, distance);
+                copy_match_ring(output, src, op, period, length);
+                op += length;
+            } else if distance <= op {
                 copy_match_fast(output, op, distance, length);
                 op += length;
             } else {
@@ -684,6 +934,9 @@ impl Decoder {
             }
         }
         if let Some(e) = err {
+            // The output before the bad symbol is good, and is handed out
+            // before the error.
+            *written = op;
             return Err(self.poison(e));
         }
         self.bit_reader.set_parts(acc, nbits);
@@ -695,9 +948,11 @@ impl Decoder {
         Ok(exit)
     }
 
-    /// The fast loop's copy of a match that starts in the window (the
-    /// output of earlier calls), out of line to keep the loop tight.
-    /// Returns the new output position.
+    /// The fast loop's copy of a match that starts before `output[0]`: in
+    /// the output of earlier calls or, decoding inside the ring, one that
+    /// runs past the ring's end. Out of line to keep the loop tight.
+    /// Returns the new output position. Like [`copy_match_fast`], it may
+    /// write up to 15 bytes past the match.
     #[inline(never)]
     fn copy_from_window(
         &self,
@@ -706,35 +961,34 @@ impl Decoder {
         distance: usize,
         length: usize,
     ) -> usize {
-        let win_cap = self.win_cap;
-        // The match starts `back` bytes before the end of the window.
+        let ring = self.ring;
+        // The match starts `back` bytes before `output[0]`.
         let back = distance - op;
-        let src = if back <= self.window_pos {
-            self.window_pos - back
-        } else {
-            self.window_pos + win_cap - back
-        };
-        if length <= back && src + length <= win_cap {
-            // Wholly inside the window and not wrapping: chunked,
-            // over-reading into the window's slack.
-            let mut s = src;
-            let mut d = op;
-            let end = op + length;
-            loop {
-                let chunk: [u8; 16] = self.window[s..s + 16].try_into().unwrap();
-                output[d..d + 16].copy_from_slice(&chunk);
-                s += 16;
-                d += 16;
-                if d >= end {
-                    break;
+        if !self.in_ring && length <= back {
+            let mut s = if back <= self.window_pos {
+                self.window_pos - back
+            } else {
+                self.window_pos + ring - back
+            };
+            if s + length <= ring {
+                // Wholly inside the ring and not wrapping: chunked,
+                // over-reading into the ring's slack.
+                let mut d = op;
+                let end = op + length;
+                loop {
+                    let chunk: [u8; 16] = self.window[s..s + 16].try_into().unwrap();
+                    output[d..d + 16].copy_from_slice(&chunk);
+                    s += 16;
+                    d += 16;
+                    if d >= end {
+                        return end;
+                    }
                 }
             }
-            end
-        } else {
-            let mut w = op;
-            self.copy_match(output, &mut w, distance, length);
-            w
         }
+        let mut w = op;
+        self.copy_match(output, op + length, &mut w, distance, length);
+        w
     }
 
     /// Advance the state machine by one substep. Returns `Ok(true)` if forward
@@ -745,6 +999,7 @@ impl Decoder {
         consumed: &mut usize,
         output: &mut [u8],
         written: &mut usize,
+        limit: usize,
     ) -> Result<bool, Error> {
         match core::mem::replace(&mut self.state, DecState::Done) {
             // ── Done is the absorbing state ──────────────────────────────
@@ -814,10 +1069,7 @@ impl Decoder {
             DecState::Stored { mut remaining } => {
                 // First drain any buffered bytes still in the bit reader.
                 let mut progress = false;
-                while remaining > 0
-                    && self.bit_reader.bits_available() >= 8
-                    && *written < output.len()
-                {
+                while remaining > 0 && self.bit_reader.bits_available() >= 8 && *written < limit {
                     output[*written] = self.bit_reader.peek(8) as u8;
                     *written += 1;
                     self.bit_reader.drop_bits(8);
@@ -827,7 +1079,7 @@ impl Decoder {
                 // Then copy raw input bytes directly.
                 let n = (remaining as usize)
                     .min(input.len() - *consumed)
-                    .min(output.len() - *written);
+                    .min(limit - *written);
                 if n > 0 {
                     output[*written..*written + n]
                         .copy_from_slice(&input[*consumed..*consumed + n]);
@@ -1030,10 +1282,16 @@ impl Decoder {
                     match phase {
                         HuffmanPhase::NextSymbol => {
                             if input.len() - *consumed >= FAST_IN_MARGIN
-                                && output.len() - *written >= FAST_OUT_MARGIN
+                                && limit - *written >= FAST_OUT_MARGIN
                             {
                                 let before = (*consumed, *written, self.bit_reader.parts());
-                                let exit = self.fast_huffman(input, consumed, output, written)?;
+                                let exit = if self.in_ring {
+                                    debug_assert_eq!(limit, output.len() - WINDOW_SLACK);
+                                    self.fast_huffman::<true>(input, consumed, output, written)?
+                                } else {
+                                    debug_assert_eq!(limit, output.len());
+                                    self.fast_huffman::<false>(input, consumed, output, written)?
+                                };
                                 if before != (*consumed, *written, self.bit_reader.parts()) {
                                     progress = true;
                                 }
@@ -1059,7 +1317,7 @@ impl Decoder {
                             progress = true;
                             if e & LIT != 0 {
                                 let byte = inftable::value(e) as u8;
-                                if *written >= output.len() {
+                                if *written >= limit {
                                     // No room: hold the literal until the
                                     // next call.
                                     phase = HuffmanPhase::PendingLiteral(byte);
@@ -1125,7 +1383,7 @@ impl Decoder {
                             // the output (the window plus what this call has
                             // written).
                             if distance == 0
-                                || (distance as usize) > self.window_size + *written
+                                || (distance as usize) > self.hist_base + *written
                                 || (distance as usize) > self.win_cap
                             {
                                 return Err(self.poison(Error::InvalidDistance));
@@ -1142,6 +1400,7 @@ impl Decoder {
                         } => {
                             let n = self.copy_match(
                                 output,
+                                limit,
                                 written,
                                 distance as usize,
                                 remaining as usize,
@@ -1161,7 +1420,7 @@ impl Decoder {
                             }
                         }
                         HuffmanPhase::PendingLiteral(byte) => {
-                            if *written >= output.len() {
+                            if *written >= limit {
                                 break;
                             }
                             output[*written] = byte;
