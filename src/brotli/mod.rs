@@ -89,7 +89,7 @@ use huffman::{BitSource, HuffmanDecoder};
 
 use encoder_dict::DictIndex;
 use encoder_huffman::reverse_bits;
-use encoder_lz77::MatchFinder;
+use encoder_lz77::{BucketFinder, MatchFinder};
 
 /// Zero-sized marker type implementing [`Algorithm`] for Brotli.
 #[derive(Debug, Clone, Copy, Default)]
@@ -157,6 +157,16 @@ impl LevelParams {
             // 11 (and clamp-from-above)
             _ => (1024, 1024, true, true),
         };
+        // Middle tiers find matches in small hash buckets rather than
+        // hash chains (0 = chains).
+        let bucket_ways = match q {
+            4 => 16,
+            5 => 32,
+            6 => 64,
+            7 => 128,
+            8 => 128,
+            _ => 0,
+        };
         // Iterative optimal parse on the slowest tiers, where the extra
         // DP passes buy meaningful ratio over greedy.
         let opt_passes = match q {
@@ -170,6 +180,7 @@ impl LevelParams {
                 max_chain,
                 nice_match,
                 cost_match,
+                bucket_ways,
             },
             use_dict,
             opt_passes,
@@ -344,6 +355,8 @@ struct EncScratch {
     /// meta-blocks rather than re-allocating its 128 KiB worth of
     /// Box<[u32; …]> tables.
     mf: MatchFinder,
+    /// Bucketed match finder of the middle qualities, built on first use.
+    bf: Option<BucketFinder>,
     /// Commands produced by the LZ77 pass — each carries an
     /// `insert: Vec<u8>`.
     cmds: Vec<Command>,
@@ -383,6 +396,7 @@ impl EncScratch {
     fn new() -> Self {
         Self {
             mf: MatchFinder::new(),
+            bf: None,
             cmds: Vec::new(),
             insert_pool: Vec::new(),
             ic_sym: Vec::new(),
@@ -398,6 +412,9 @@ impl EncScratch {
     /// Reset everything for a new meta-block. Capacity is retained.
     fn prepare(&mut self) {
         self.mf.reset();
+        if let Some(bf) = &mut self.bf {
+            bf.reset();
+        }
         // Move existing Command::insert buffers into the pool before
         // clearing `cmds`, so we keep their capacity across blocks.
         while let Some(c) = self.cmds.pop() {
@@ -883,10 +900,21 @@ fn lz77_to_commands(
     // `&mut EncScratch`.
     let EncScratch {
         mf,
+        bf,
         cmds,
         insert_pool,
         ..
     } = scratch;
+    let mut bucket: Option<&mut BucketFinder> = None;
+    if finder_params.bucket_ways > 0 {
+        if bf
+            .as_ref()
+            .is_none_or(|b| b.ways() < finder_params.bucket_ways)
+        {
+            *bf = Some(BucketFinder::new(finder_params.bucket_ways));
+        }
+        bucket = bf.as_mut();
+    }
 
     // Pending literal-run accumulator for the next command. Reuses an
     // existing `Vec<u8>` from the insert-buffer free list to keep the
@@ -904,13 +932,20 @@ fn lz77_to_commands(
     // last distance — short code 0 does not push); dictionary refs never
     // push. This must stay in lockstep with `plan_commands`.
     let mut ring = ring_start;
+    // Searches in a row that found nothing; see the end of the loop.
+    const SKIP_AFTER_MISSES: usize = 128;
+    let skip_misses = bucket.is_some();
+    let mut misses = 0usize;
 
     // We mirror the decoder's `total_out`: it's `prev_total_out` plus
     // the number of input bytes encoded so far in this meta-block. For
     // dictionary references this drives `max_dist` so the chosen
     // distance survives the magnitude comparison against `max_dist`.
     while pos < payload_len {
-        mf.insert(payload, pos);
+        match bucket.as_deref_mut() {
+            Some(b) => b.insert(payload, pos),
+            None => mf.insert(payload, pos),
+        }
 
         let mut best_len: usize = 0;
         // 0 = none, 1 = match, 2 = dict
@@ -925,7 +960,9 @@ fn lz77_to_commands(
         //    cost-aware finder, which prefers closer (cheaper-distance)
         //    matches over marginally longer far ones.
         let found = if pos + MIN_MATCH <= payload_len {
-            if finder_params.cost_match {
+            if let Some(b) = bucket.as_deref() {
+                b.find_match_cost(payload, pos, finder_params)
+            } else if finder_params.cost_match {
                 mf.find_match_cost(payload, pos, finder_params)
             } else {
                 mf.find_match(payload, pos, finder_params)
@@ -1038,7 +1075,10 @@ fn lz77_to_commands(
             for j in 1..best_len {
                 let p = pos + j;
                 if p + MIN_MATCH <= payload_len {
-                    mf.insert(payload, p);
+                    match bucket.as_deref_mut() {
+                        Some(b) => b.insert(payload, p),
+                        None => mf.insert(payload, p),
+                    }
                 }
             }
             // Flush pending literals + this copy as a single Command.
@@ -1077,12 +1117,25 @@ fn lz77_to_commands(
                 kind: cmd_kind,
             });
             pos += best_len;
+            misses = 0;
             continue;
         }
 
-        // No copy at this position — accumulate as a literal.
-        pending.push(payload[pos]);
-        pos += 1;
+        // No copy at this position — accumulate as a literal. After a
+        // long run of misses (data that does not repeat itself, at least
+        // not here) skip ahead: the next positions go out as literals
+        // without being searched or inserted, a stride growing with the
+        // run.
+        misses += 1;
+        let step = if skip_misses && misses > SKIP_AFTER_MISSES {
+            (1 + (misses - SKIP_AFTER_MISSES) / 32)
+                .min(8)
+                .min(payload_len - pos)
+        } else {
+            1
+        };
+        pending.extend_from_slice(&payload[pos..pos + step]);
+        pos += step;
     }
 
     // Tail: either a final no-copy command (when literals remain), or
@@ -1624,6 +1677,7 @@ fn encode_meta_block(
             max_chain: level.finder.max_chain,
             nice_match: level.finder.nice_match.max(258),
             cost_match: false,
+            bucket_ways: 0,
         };
         encoder_optimal::optimal_parse(
             payload,

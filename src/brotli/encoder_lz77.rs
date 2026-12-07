@@ -1,4 +1,6 @@
-//! Hash-chain LZ77 match finder used by the brotli encoder.
+//! LZ77 match finders used by the brotli encoder: hash chains
+//! ([`MatchFinder`]) for the low tiers and the optimal parse, and small
+//! fixed-size hash buckets ([`BucketFinder`]) for the middle tiers.
 //!
 //! Same shape as the deflate encoder's match finder
 //! (`crate::deflate::lz77`) but parameterised for brotli: minimum match
@@ -56,6 +58,10 @@ pub(crate) struct FinderParams {
     /// output, so cost-aware selection meaningfully cuts distance extra
     /// bits at higher qualities.
     pub cost_match: bool,
+    /// When non-zero, the greedy parser finds matches with a
+    /// [`BucketFinder`] of this many ways (rounded up to a power of two)
+    /// instead of the hash chains; `max_chain` is then unused.
+    pub bucket_ways: usize,
 }
 
 pub(crate) struct MatchFinder {
@@ -509,6 +515,145 @@ impl MatchFinder {
     }
 }
 
+/// log2 of the number of buckets in a [`BucketFinder`].
+const BUCKET_BITS: u32 = 12;
+const BUCKETS: usize = 1 << BUCKET_BITS;
+
+/// Match finder for the middle qualities: each hash bucket keeps the
+/// positions of its last `ways` insertions in a small ring, so a probe
+/// reads one short contiguous run of candidates (newest first) instead of
+/// chasing a linked chain through memory.
+///
+/// Positions are stored as `u16`: a block holds at most [`BUFFER_SIZE`]
+/// (= 2^16) positions.
+pub(crate) struct BucketFinder {
+    /// `BUCKETS * ways` positions; bucket `b` is `slots[b * ways..][..ways]`.
+    slots: Box<[u16]>,
+    /// Insertions into each bucket since the last reset (wrapping; only
+    /// `min(count, ways)` and `count % ways` matter).
+    count: Box<[u32]>,
+    ways: usize,
+}
+
+impl BucketFinder {
+    /// `ways` is rounded up to a power of two in `1..=128`.
+    pub(crate) fn new(ways: usize) -> Self {
+        let ways = ways.clamp(1, 128).next_power_of_two();
+        Self {
+            slots: alloc::vec![0u16; BUCKETS * ways].into_boxed_slice(),
+            count: alloc::vec![0u32; BUCKETS].into_boxed_slice(),
+            ways,
+        }
+    }
+
+    pub(crate) fn ways(&self) -> usize {
+        self.ways
+    }
+
+    /// Forget every position (stale slots are never read: `count` says how
+    /// many of a bucket's slots are live).
+    pub(crate) fn reset(&mut self) {
+        self.count.fill(0);
+    }
+
+    #[inline(always)]
+    fn bucket(buffer: &[u8], pos: usize) -> usize {
+        let b = &buffer[pos..pos + 4];
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (v.wrapping_mul(0x1E35_A7BD) >> (32 - BUCKET_BITS)) as usize
+    }
+
+    /// Record position `pos` (no-op too close to the end to hash).
+    #[inline]
+    pub(crate) fn insert(&mut self, buffer: &[u8], pos: usize) {
+        if pos + 4 > buffer.len() || pos >= BUFFER_SIZE {
+            return;
+        }
+        let b = Self::bucket(buffer, pos);
+        let n = self.count[b];
+        self.count[b] = n.wrapping_add(1);
+        self.slots[b * self.ways + (n as usize & (self.ways - 1))] = pos as u16;
+    }
+
+    /// Same selection as [`MatchFinder::find_match_cost`] — the match with
+    /// the highest `3 · len − (bit length of the distance)`, earlier (closer)
+    /// candidates winning ties — over this bucket's candidates. `pos` must
+    /// have been inserted already.
+    pub(crate) fn find_match_cost(
+        &self,
+        buffer: &[u8],
+        pos: usize,
+        params: FinderParams,
+    ) -> Option<(usize, usize)> {
+        const VALUE_PER_BYTE: i64 = 3;
+        let buf_len = buffer.len();
+        if pos + MIN_MATCH > buf_len || pos >= BUFFER_SIZE {
+            return None;
+        }
+        let max_len = MAX_MATCH.min(buf_len - pos);
+        let nice = params.nice_match.min(max_len);
+        let target = &buffer[pos..pos + max_len];
+        let b = Self::bucket(buffer, pos);
+        let n = self.count[b] as usize;
+        let ways = self.ways;
+        let bucket = &self.slots[b * ways..(b + 1) * ways];
+        // The newest entry is `pos` itself; walk the older ones newest
+        // first, so distances only grow.
+        let live = n.min(ways);
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        let mut best_gain = i64::MIN;
+        for i in 1..live {
+            let cand = bucket[(n - 1 - i) & (ways - 1)] as usize;
+            if cand >= pos {
+                continue;
+            }
+            let dist = pos - cand;
+            if dist > WINDOW_SIZE {
+                break;
+            }
+            // No closer than the incumbent, so it must be longer to win.
+            if best_len > 0 && buffer[cand + best_len] != target[best_len] {
+                continue;
+            }
+            let len = common_prefix(&buffer[cand..cand + max_len], target);
+            if len >= MIN_MATCH {
+                let gain =
+                    len as i64 * VALUE_PER_BYTE - (32 - (dist as u32).leading_zeros()) as i64;
+                if gain > best_gain {
+                    best_gain = gain;
+                    best_len = len;
+                    best_dist = dist;
+                    if len >= nice {
+                        break;
+                    }
+                }
+            }
+        }
+        (best_len >= MIN_MATCH).then_some((best_len, best_dist))
+    }
+}
+
+/// Length of the common prefix of `a` and `b` (`a.len() == b.len()`).
+#[inline(always)]
+fn common_prefix(a: &[u8], b: &[u8]) -> usize {
+    let n = a.len().min(b.len());
+    let mut len = 0usize;
+    while len + 8 <= n {
+        let x = u64::from_le_bytes(a[len..len + 8].try_into().expect("8 bytes"));
+        let y = u64::from_le_bytes(b[len..len + 8].try_into().expect("8 bytes"));
+        let diff = x ^ y;
+        if diff != 0 {
+            return len + (diff.trailing_zeros() / 8) as usize;
+        }
+        len += 8;
+    }
+    while len < n && a[len] == b[len] {
+        len += 1;
+    }
+    len
+}
+
 impl Default for MatchFinder {
     fn default() -> Self {
         Self::new()
@@ -580,4 +725,58 @@ fn hash4_at(buffer: &[u8], pos: usize) -> u32 {
     let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
     // Knuth multiplicative hash, then take top HASH_BITS.
     v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bucket finder picks what the cost-aware chain finder picks
+    /// when both see every earlier position (few enough of them to fit
+    /// the buckets and the chain budget).
+    #[test]
+    fn bucket_finder_agrees_with_chain_finder() {
+        let mut s: u32 = 0xC0FF_EE11;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            s >> 8
+        };
+        let words: [&[u8]; 6] = [b"alpha ", b"beta ", b"gamma ", b"delta, ", b"(x) ", b"\n"];
+        let mut data = alloc::vec::Vec::new();
+        while data.len() < 4000 {
+            data.extend_from_slice(words[next() as usize % words.len()]);
+            if next() % 5 == 0 {
+                data.push(next() as u8);
+            }
+        }
+        let params = FinderParams {
+            max_chain: 1 << 20,
+            nice_match: 1 << 20,
+            cost_match: true,
+            bucket_ways: 128,
+        };
+        let mut mf = MatchFinder::new();
+        let mut bf = BucketFinder::new(128);
+        let mut found = 0;
+        for pos in 0..data.len() {
+            mf.insert(&data, pos);
+            bf.insert(&data, pos);
+            if pos + MIN_MATCH > data.len() {
+                continue;
+            }
+            let want = mf.find_match_cost(&data, pos, params);
+            let got = bf.find_match_cost(&data, pos, params);
+            // Buckets only hold the last 128 hits; compare while they
+            // still cover everything.
+            if pos < 2000 {
+                assert_eq!(got, want, "pos {pos}");
+            }
+            if let Some((len, dist)) = got {
+                assert!(len >= MIN_MATCH && dist >= 1 && dist <= pos);
+                assert_eq!(data[pos..pos + len], data[pos - dist..pos - dist + len]);
+                found += 1;
+            }
+        }
+        assert!(found > 1000);
+    }
 }
