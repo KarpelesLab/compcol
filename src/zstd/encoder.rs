@@ -1664,7 +1664,7 @@ const REPRICE_LEVEL: u8 = 15;
 
 /// Build a statistics-driven [`PriceModel`] from a completed parse's sequences
 /// and the block's literal bytes. The FSE code prices come from the same
-/// normalized-count tables [`build_sequences_section`] / [`pick_table`] would
+/// normalized-count tables [`write_sequences_section`] / [`pick_table`] would
 /// pick; the literal price is the Huffman entropy of the literal bytes.
 fn build_price_model(buffer: &[u8], start: usize, sequences: &[Seq]) -> PriceModel {
     // Histogram the LL/ML/OF codes exactly as the sequence section will.

@@ -53,7 +53,7 @@ pub const OFFSET_BASE: [u32; 60] = [
 
 /// Extra-bits count for each offset code. The trailing 18-bit entries are
 /// used in cooperation with the LOW_OFFSET tree (which contributes 4 low
-/// bits, leaving offsetbits[i]-4 high bits read raw).
+/// bits, leaving `offsetbits[i] - 4` high bits read raw).
 pub const OFFSET_EXTRA_BITS: [u8; 60] = [
     0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
     13, 14, 14, 15, 15, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 16, 18, 18, 18, 18, 18,

@@ -28,7 +28,7 @@ pub(crate) struct BitReader {
     /// Byte offset into the underlying buffer (set by the caller via
     /// [`Self::rebase`] after consuming bytes between calls).
     byte_pos: usize,
-    /// When set, [`read_bytes`] supplies two zero bytes the first time it
+    /// When set, [`read_bytes`](Self::read_bytes) supplies two zero bytes the first time it
     /// would otherwise return `UnexpectedEnd`, then errors on subsequent
     /// underruns. This mirrors libmspack's `read_input` EOF behaviour:
     /// the renormalisation loop sometimes asks for bits that the encoder

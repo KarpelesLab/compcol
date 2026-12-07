@@ -505,8 +505,8 @@ impl Decoder {
     /// Drive the LZ77 body until output produces `uncomp_len` bytes,
     /// the bit reader needs more input, or the output buffer is full.
     /// Bytes are appended to the sliding window `self.out` here; the
-    /// caller's slice is filled via [`flush_emit`] which advances
-    /// `emit_cursor`, and [`slide_window`] drops the consumed prefix.
+    /// caller's slice is filled via [`flush_emit`](Self::flush_emit) which advances
+    /// `emit_cursor`, and [`slide_window`](Self::slide_window) drops the consumed prefix.
     ///
     /// Two independent bounds keep memory flat regardless of the
     /// attacker-controlled `uncomp_len`:
@@ -515,7 +515,7 @@ impl Decoder {
     ///    more than `4 × max_dist` bytes past the caller's emit cursor and
     ///    the caller's slice is full, so a one-byte output slice against a
     ///    multi-megabyte stream does not race ahead.
-    /// 2. **Sliding window** — [`slide_window`] drops the already-emitted
+    /// 2. **Sliding window** — [`slide_window`](Self::slide_window) drops the already-emitted
     ///    prefix that no future back-reference can reach (distances are
     ///    bounded by `max_dist`), so `self.out` never grows to the full
     ///    decompressed length. Without this the decoder retained the

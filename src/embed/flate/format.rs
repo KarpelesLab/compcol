@@ -12,8 +12,8 @@ mod sealed {
 }
 
 /// A container for compressed data, to decompress from:
-/// [`Gzip`](struct.Gzip.html), [`Zlib`](struct.Zlib.html), [`Raw`], or
-/// [`Detect`](struct.Detect.html) for whichever of the first two comes.
+/// [`Gzip`](./struct.Gzip.html), [`Zlib`](./struct.Zlib.html), [`Raw`], or
+/// [`Detect`](./struct.Detect.html) for whichever of the first two comes.
 pub trait Container: sealed::Sealed + Checksum + Sized {
     /// How many of the `trailer` words there are, at most. Zero means no
     /// header either.
@@ -38,7 +38,7 @@ pub trait Container: sealed::Sealed + Checksum + Sized {
 }
 
 /// A container for compressed data, to compress to:
-/// [`Gzip`](struct.Gzip.html), [`Zlib`](struct.Zlib.html) or [`Raw`].
+/// [`Gzip`](./struct.Gzip.html), [`Zlib`](./struct.Zlib.html) or [`Raw`].
 pub trait Format: Container {
     #[doc(hidden)]
     const HEADER: &'static [u8];

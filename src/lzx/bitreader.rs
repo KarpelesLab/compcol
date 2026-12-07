@@ -5,11 +5,11 @@
 //! sequence `B0 B1 B2 B3 …` is conceptually the bit stream
 //! `(B1<<8)|B0`, then `(B3<<8)|B2`, …, with each word feeding 16 bits MSB-first.
 //!
-//! Bytes are pushed in via [`feed`]; reads pull from the MSB end of the
+//! Bytes are pushed in via [`BitReader::feed`]; reads pull from the MSB end of the
 //! accumulator. The accumulator is 64 bits wide so up to four whole input
 //! bytes (two words) can be buffered, leaving enough headroom to refill
 //! whenever fewer than 17 bits remain. The reader never panics on
-//! over-consumption — callers must check [`bits_available`] first.
+//! over-consumption — callers must check [`BitReader::bits_available`] first.
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct BitReader {

@@ -64,7 +64,7 @@ pub fn build_decode_table(
     Ok(table)
 }
 
-/// [`build_decode_table`] into an existing table (so a decoder can reuse
+/// `build_decode_table` into an existing table (so a decoder can reuse
 /// one allocation for every block). On error `table` holds garbage.
 pub fn build_decode_table_into(
     lengths: &[u8; NUM_SYMBOLS],

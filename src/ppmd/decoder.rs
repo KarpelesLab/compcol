@@ -1,8 +1,8 @@
 //! PPMd streaming decoder (standalone `.ppmd` framing).
 //!
 //! PPMd streams carry no in-band end marker, so like the RAR3 decoder this
-//! one is *buffer-then-drain*: [`raw_decode`] absorbs input, and the actual
-//! model decode runs once [`raw_finish`] is called and the whole payload is
+//! one is *buffer-then-drain*: [`raw_decode`](Decoder::raw_decode) absorbs input, and the actual
+//! model decode runs once [`raw_finish`](Decoder::raw_finish) is called and the whole payload is
 //! available. The decoded bytes are then drained to the caller across as
 //! many `finish` calls as the output buffer size requires.
 //!

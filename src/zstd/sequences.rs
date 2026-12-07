@@ -1336,13 +1336,13 @@ fn apply_offset(offset_value: u32, literal_length: u32, prev: &mut [u32; 3]) -> 
 /// number of bytes the block regenerates.
 ///
 /// This is the contiguous-output counterpart of the checks
-/// [`execute_sequences`] makes while it copies: the same conditions, in the
+/// [`execute_sequences_into`] makes while it copies: the same conditions, in the
 /// same order, are `Error::Corrupt`. It exists so that the block's size is
 /// known — and the block known to be valid — before a single byte is written
 /// to the caller's buffer, which may not have room for it yet.
 ///
 /// `frame_pos` is the number of bytes the current frame has produced before
-/// this block. [`execute_sequences`] bounds an offset by `history.len()` and
+/// this block. [`execute_sequences_into`] bounds an offset by `history.len()` and
 /// by the window; the history holds everything the frame produced, trimmed to
 /// no less than the window, so the two together are exactly
 /// `offset <= min(frame bytes so far, Window_Size)`, which is what is checked

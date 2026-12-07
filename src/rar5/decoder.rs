@@ -32,7 +32,7 @@
 //! ## Calling convention
 //!
 //! Construct with [`Decoder::with_unpack_size`], specifying the expected
-//! uncompressed byte count. Feed compressed input through [`decode`]; the
+//! uncompressed byte count. Feed compressed input through [`raw_decode`](crate::traits::RawDecoder::raw_decode); the
 //! decoder buffers internally and emits the uncompressed bytes through
 //! `output`. When the unpack-size has been emitted the decoder transitions
 //! to a Done state.

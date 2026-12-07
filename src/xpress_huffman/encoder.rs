@@ -502,7 +502,8 @@ struct BlockWriter {
     slots: VecDeque<usize>,
     /// Whether we've reserved the two initial word slots yet.
     primed: bool,
-    /// Cumulative bits passed to [`write_bits`] since [`prime`]. Used to
+    /// Cumulative bits passed to [`write_bits`](Self::write_bits) since
+    /// [`prime`](Self::prime). Used to
     /// compute the decoder's expected word count at any raw-byte
     /// insertion point.
     cum_bits: u32,
@@ -538,7 +539,7 @@ impl BlockWriter {
     }
 
     /// Reserve a new 2-byte word slot at the current end of `out` and
-    /// queue it for later patching by [`write_bits`].
+    /// queue it for later patching by [`write_bits`](Self::write_bits).
     fn reserve_slot(&mut self, out: &mut Vec<u8>) {
         let idx = out.len();
         out.push(0);
@@ -547,7 +548,7 @@ impl BlockWriter {
         self.words_reserved += 1;
     }
 
-    /// Like [`reserve_slot`] but returns the new slot's index for
+    /// Like [`reserve_slot`](Self::reserve_slot) but returns the new slot's index for
     /// immediate use without queueing.
     fn reserve_and_return(&mut self, out: &mut Vec<u8>) -> usize {
         let idx = out.len();

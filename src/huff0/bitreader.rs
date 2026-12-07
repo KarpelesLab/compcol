@@ -6,9 +6,9 @@
 //! immediately before that marker are the first bits read.
 //!
 //! The reader presented here owns a borrow of the bytestream and a cursor.
-//! [`Self::new`] locates the start marker, validates that the last byte is
+//! [`RevBitReader::new`] locates the start marker, validates that the last byte is
 //! non-zero (an all-zero last byte is corrupt), and positions the cursor just
-//! below the marker. Subsequent [`Self::read`] / [`Self::read_signed`] calls
+//! below the marker. Subsequent [`RevBitReader::read`] calls
 //! pull bits from the current cursor toward byte 0.
 //!
 //! All reads return their result right-justified in a `u64`. The reader

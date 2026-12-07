@@ -41,7 +41,7 @@
 //! Classic O(n) algorithm: build the "next-row" permutation from L
 //! using a stable rank-by-value, then walk it starting at `origin` for
 //! `n` steps, emitting L at each step. See the rust comments in
-//! [`bwt_inverse`] for details.
+//! [`bwt_inverse_into`] for details.
 
 extern crate alloc;
 use alloc::vec;
@@ -59,7 +59,7 @@ pub(crate) fn bwt_forward(input: &[u8]) -> (Vec<u8>, u32) {
     bwt_forward_with(input, DEFAULT_WORK_FACTOR)
 }
 
-/// [`bwt_forward`] at an explicit libbzip2 work factor (`1..=250`; 0
+/// `bwt_forward` at an explicit libbzip2 work factor (`1..=250`; 0
 /// means the default, 30). See [`block_sort`].
 pub(crate) fn bwt_forward_with(input: &[u8], work_factor: u8) -> (Vec<u8>, u32) {
     let n = input.len();
@@ -895,7 +895,7 @@ fn at_least(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
     &mut v[..n]
 }
 
-/// [`bwt_inverse`] into `out` (replacing its contents), with `bufs` as
+/// `bwt_inverse` into `out` (replacing its contents), with `bufs` as
 /// working memory.
 pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, out: &mut Vec<u8>) {
     let n = l.len();

@@ -390,7 +390,7 @@ struct Scratch {
     depth: Vec<u32>,
 }
 
-/// [`sais`] with `sc` as working memory.
+/// `sais` with `sc` as working memory.
 fn sais_in<T: Sym>(
     t: &[T],
     sa: &mut [u32],

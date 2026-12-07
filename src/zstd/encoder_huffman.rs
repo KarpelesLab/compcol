@@ -238,7 +238,7 @@ pub fn encode_huff_tree_direct(weights: &[u8]) -> Vec<u8> {
 /// Raw_Literals_Block and get no entropy coding at all.
 ///
 /// The payload layout matches the decoder in
-/// [`crate::zstd::huffman::decode_fse_weights`]: an FSE table header
+/// `crate::huff0::huffman::decode_fse_weights`: an FSE table header
 /// (accuracy_log ≤ 6, weight alphabet 0..=11) followed by two interleaved FSE
 /// streams written backwards. Returns `None` if the weights can't be
 /// FSE-coded smaller than (or the structure doesn't fit) — caller falls back.
@@ -350,7 +350,7 @@ pub fn encode_huff_tree_fse(weights: &[u8]) -> Option<Vec<u8>> {
 /// tested against.
 ///
 /// Symbols are written in REVERSE order so the decoder (which reads from the
-/// end via [`RevBitReader`](crate::zstd::bitreader::RevBitReader)) recovers
+/// end via [`RevBitReader`](crate::huff0::bitreader::RevBitReader)) recovers
 /// them in the original order.
 #[cfg(test)]
 pub fn encode_huff_stream(enc: &HuffEncoder, data: &[u8]) -> Vec<u8> {
@@ -368,7 +368,7 @@ pub fn encode_huff_stream(enc: &HuffEncoder, data: &[u8]) -> Vec<u8> {
 
 /// Append the Huffman stream of `data` to `out` and return its length.
 /// Symbols are written last to first, so the decoder (which reads from the
-/// end via [`RevBitReader`](crate::zstd::bitreader::RevBitReader)) recovers
+/// end via [`RevBitReader`](crate::huff0::bitreader::RevBitReader)) recovers
 /// them in order.
 ///
 /// The bits go straight into `out`, whose tail is first grown to the

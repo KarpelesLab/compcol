@@ -6,7 +6,7 @@
 //! first.
 //!
 //! The reader works over a borrowed `&[u8]` and never panics on truncation —
-//! [`read_bits`] returns [`Error::UnexpectedEnd`] if the requested span runs
+//! [`BitReader::read_bits`] returns [`Error::UnexpectedEnd`] if the requested span runs
 //! past the buffer end. Bits are tracked by a 64-bit accumulator that lazily
 //! pulls fresh bytes only when needed.
 

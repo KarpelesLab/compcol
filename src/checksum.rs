@@ -291,11 +291,11 @@ impl Default for Crc32 {
 /// The table-driven CRC-32 kernels behind [`Crc32`].
 ///
 /// Long inputs are *braided*: the data is read as consecutive 8-byte
-/// words dealt round-robin to [`BRAIDS`] lanes, each with its own CRC
+/// words dealt round-robin to `BRAIDS` lanes, each with its own CRC
 /// register, so the table lookups of one lane overlap those of the others
 /// instead of all waiting on one dependency chain, and the input is still
 /// read front to back. A lane's register is XORed into its next word and
-/// the word's eight bytes are then folded with [`BRAID`], whose tables move
+/// the word's eight bytes are then folded with `BRAID`, whose tables move
 /// each byte's contribution forward to the start of the lane's following
 /// word, `8 · BRAIDS` bytes later. CRC-32 is linear, so after the last
 /// whole round each lane's register is just the remainder owed by the data

@@ -18,12 +18,12 @@
 //!
 //! Pick a format, an input and an output, and go:
 //!
-//! | format                 | decompress     | length only        | compress    |
-//! |------------------------|----------------|--------------------|-------------|
-//! | gzip (RFC 1952)        | [`gunzip`]     | [`gunzip_len`]     | [`gzip`]    |
-//! | zlib (RFC 1950)        | [`unzlib`]     | [`unzlib_len`]     | [`zlib`]    |
-//! | raw deflate (RFC 1951) | [`inflate`]    | [`inflate_len`]    | [`deflate`] |
-//! | gzip or zlib, detected | [`decompress`] | [`decompress_len`] |             |
+//! | format                 | decompress     | length only        | compress      |
+//! |------------------------|----------------|--------------------|---------------|
+//! | gzip (RFC 1952)        | [`gunzip`]     | [`gunzip_len`]     | [`gzip`]      |
+//! | zlib (RFC 1950)        | [`unzlib`]     | [`unzlib_len`]     | [`zlib`]      |
+//! | raw deflate (RFC 1951) | [`inflate()`]  | [`inflate_len`]    | [`deflate()`] |
+//! | gzip or zlib, detected | [`decompress`] | [`decompress_len`] |               |
 //!
 //! [c]: struct.Compressor.html
 //! [bc]: struct.BufferedCompressor.html

@@ -50,7 +50,7 @@ impl BitBuf {
         self.reset_parts(bytes, &[], last_bit);
     }
 
-    /// [`reset`](Self::reset) with the block given as two consecutive
+    /// `reset` with the block given as two consecutive
     /// pieces (`a` then `b`), as a ring buffer hands it out.
     pub fn reset_parts(&mut self, a: &[u8], b: &[u8], last_bit: u8) {
         self.buf.clear();

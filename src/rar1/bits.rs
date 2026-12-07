@@ -7,12 +7,12 @@
 //!
 //! The reader keeps a 32-bit accumulator and a "bits left" count: bytes are
 //! fed in one at a time as input becomes available, and the consumer
-//! [`peek`]s or [`read`]s the top-of-accumulator bits. The accumulator has
+//! [`peek`](BitReader::peek)s or [`read`](BitReader::read)s the top-of-accumulator bits. The accumulator has
 //! room for at least two whole bytes of headroom (always ≤ 16 bits used
-//! before [`can_accept_byte`] returns true), so a consumer that needs ≤ 17
-//! bits in a single [`read`] is safe.
+//! before [`can_accept_byte`](BitReader::can_accept_byte) returns true), so a consumer that needs ≤ 17
+//! bits in a single [`read`](BitReader::read) is safe.
 //!
-//! This shape is the same one used by [`crate::quantum::bits`] (Quantum is
+//! This shape is the same one used by `crate::quantum::bits` (Quantum is
 //! also MSB-first, also feeds bytes into the high end of an accumulator).
 
 // Building-block; consumer is the future RAR1 state machine.
@@ -25,8 +25,9 @@ use crate::error::Error;
 /// the static tables; the LZSS short-offset path reads up to 15 raw bits).
 const BITBUF_WIDTH: u32 = 32;
 
-/// MSB-first bit reader. Bytes are fed via [`feed_byte`]; the consumer
-/// inspects them by [`peek`] / [`drop_bits`] / [`read`] from the
+/// MSB-first bit reader. Bytes are fed via [`feed_byte`](Self::feed_byte); the consumer
+/// inspects them by [`peek`](Self::peek) / [`drop_bits`](Self::drop_bits) /
+/// [`read`](Self::read) from the
 /// most-significant end of the accumulator.
 #[derive(Debug, Clone, Copy)]
 pub struct BitReader {
@@ -55,7 +56,7 @@ impl BitReader {
     }
 
     /// Push one input byte onto the bottom (low-significance side) of the
-    /// accumulator. Caller must check [`can_accept_byte`] first.
+    /// accumulator. Caller must check [`can_accept_byte`](Self::can_accept_byte) first.
     pub fn feed_byte(&mut self, byte: u8) {
         debug_assert!(self.can_accept_byte());
         let shift = BITBUF_WIDTH - 8 - self.nbits;

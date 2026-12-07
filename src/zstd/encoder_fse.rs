@@ -65,7 +65,7 @@ pub struct FseEncoder {
     /// most 53 symbols).
     symbol_tt: [SymbolTT; MAX_SYMBOLS],
     /// For symbol `s`, `cumul[s]` is the first state-table slot belonging to
-    /// `s` — used to bootstrap [`init_state`].
+    /// `s` — used to bootstrap [`init_state`](Self::init_state).
     cumul: [u16; MAX_SYMBOLS + 1],
 }
 

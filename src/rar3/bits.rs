@@ -16,7 +16,7 @@ use crate::error::Error;
 #[derive(Debug, Clone, Default)]
 pub struct BitReader {
     /// Underlying byte buffer; the caller (the decoder) owns the bytes and
-    /// hands them in via [`feed_slice`] or one byte at a time.
+    /// hands them in via [`feed_slice`](Self::feed_slice) or one byte at a time.
     buf: alloc::vec::Vec<u8>,
     /// Position of the next byte we haven't yet pushed into `acc` (in bytes).
     byte_pos: usize,
@@ -185,7 +185,7 @@ impl BitReader {
     }
 
     /// Number of source bytes logically consumed so far. Only meaningful on
-    /// a byte boundary (call [`byte_align`] first). Used by the PPMd path to
+    /// a byte boundary (call [`byte_align`](Self::byte_align) first). Used by the PPMd path to
     /// hand the raw byte stream after the block header to the RAR range
     /// decoder.
     pub fn consumed_bytes(&self) -> usize {

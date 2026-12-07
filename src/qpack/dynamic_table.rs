@@ -10,7 +10,8 @@
 //!
 //! Field-section and encoder-stream instructions reference entries with
 //! *relative* and *post-base* indices, which this module converts to absolute
-//! indices (see [`DynamicTable::relative_to_absolute`] and
+//! indices (see [`DynamicTable::relative_to_absolute_encoder`],
+//! [`DynamicTable::field_relative_to_absolute`] and
 //! [`DynamicTable::post_base_to_absolute`]).
 
 extern crate alloc;
