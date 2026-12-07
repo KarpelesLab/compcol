@@ -547,7 +547,7 @@ impl BinTree {
             // (A match must be 3 bytes long at least; `best` is 0 or that.)
             let best0 = best.max(2);
             self.walks = self.walks.wrapping_add(1);
-            let longest = if self.walks % SAMPLE_EVERY == 0 {
+            let longest = if self.walks.is_multiple_of(SAMPLE_EVERY) {
                 self.walk_fast::<COLLECT, WALK_SAMPLE>(win, cur, &walk, best0, out)
             } else if self.branchy {
                 self.walk_fast::<COLLECT, WALK_BRANCHY>(win, cur, &walk, best0, out)
