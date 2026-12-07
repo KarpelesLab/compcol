@@ -80,9 +80,17 @@ const DEFAULT_WINDOW_SIZE: usize = 0x10_0000; // 1 MiB
 /// Smallest step the window grows by (see `Decoder::window`).
 const WINDOW_MIN_GROWTH: usize = 64 * 1024;
 
-/// Finished output buffered in `ready` before block decoding pauses to let
-/// the caller drain it.
+/// Most output one decode step produces before pausing to let the caller
+/// drain it.
 const READY_HIGH_WATER: usize = 1 << 20;
+
+/// Least output a decode step aims for, however little room the caller has
+/// left, so tiny output buffers don't pay the per-step overhead per byte.
+const MIN_STEP: usize = 32 * 1024;
+
+/// Longest match the length codes can express: base 2 + (7 << 9) + 511
+/// extra, plus the distance bonus of up to 3.
+const MAX_MATCH_LEN: u32 = 4100;
 
 /// Cap on filters scheduled but not yet applied, matching unrar's
 /// `MAX_UNPACK_FILTERS` and the RAR3 decoder's bound. Real archives keep a
@@ -102,7 +110,6 @@ pub struct Decoder {
     /// unknown). `unpack_total` is overwritten with the real size once an
     /// unsized stream's last block is seen; `reset` restores it from here.
     declared_unpack: u64,
-    unpack_so_far: u64,
     window_size: usize,
     /// Cached `window_size - 1`. `window_size` is always a power of two
     /// so wrap-around is a single AND.
@@ -124,19 +131,34 @@ pub struct Decoder {
     /// Cached tables across blocks (RAR5 lets a block opt out of carrying
     /// new tables).
     tables: Option<Box<Tables>>,
-    /// Output bytes that have been emitted to the window but not yet handed
-    /// back to the caller.
-    out_queue: VecDeque<u8>,
+    /// The current block's bytes and bit cursor (meaningful in
+    /// `State::InBlock`).
+    bits: BitBuf,
+    /// Output bytes emitted to the window but not yet passed on: the last
+    /// `win_pending` bytes before `window_pos`. They are copied straight
+    /// from the window to the caller when no filter covers them, or staged
+    /// into `ready` (filtered where a filter covers them). Kept below half
+    /// the window plus one match (see `flush_at`), so they are never
+    /// overwritten before they are passed on.
+    win_pending: usize,
+    /// Absolute offset (in the unpacked stream) of the first of the
+    /// `win_pending` bytes: everything before it is in `ready` or already
+    /// delivered. Used to identify which pending filters fire when.
+    pending_start: u64,
+    /// `win_pending` level at which decoding stops to pass window bytes on
+    /// (see [`Decoder::flush_ready_through_filters`]).
+    flush_at: usize,
     /// Pending filters waiting on their target byte range to be produced.
     /// Kept sorted by `start` (equal starts in arrival order) — see
     /// [`Decoder::schedule_filter`] — and bounded by `MAX_PENDING_FILTERS`.
     pending_filters: VecDeque<Filter>,
     /// Output we've finalised (filters applied if applicable) and that is
-    /// ready to flow to the caller. Always emitted from the front.
-    ready: VecDeque<u8>,
-    /// Absolute offset (in the unpacked stream) of the first byte still in
-    /// `out_queue`. Used to identify which pending filters fire when.
-    out_queue_start: u64,
+    /// ready to flow to the caller: `ready[ready_head..]`, emitted from the
+    /// front. Precedes the `win_pending` bytes in stream order.
+    ready: Vec<u8>,
+    ready_head: usize,
+    /// Working space for a Delta filter whose source wraps the window.
+    scratch: Vec<u8>,
     /// Sorted starting offsets (in the unpacked stream) of the files a
     /// solid group concatenates, registered via
     /// [`Decoder::add_file_boundary`]. Position-dependent filters (x86)
@@ -156,8 +178,9 @@ struct Tables {
 enum State {
     /// Awaiting the next block header.
     BlockHeader,
-    /// Inside a block. The block has been fully buffered into `bits`.
-    InBlock { bits: Box<BitBuf>, last_block: bool },
+    /// Inside a block. The block has been fully buffered into
+    /// `Decoder::bits`.
+    InBlock { last_block: bool },
     /// Stream finished — we've emitted `unpack_total` bytes.
     Done,
 }
@@ -196,7 +219,6 @@ impl Decoder {
             input: VecDeque::new(),
             unpack_total: unpack,
             declared_unpack: unpack,
-            unpack_so_far: 0,
             window_size: ws,
             window_mask: ws - 1,
             window: Vec::new(),
@@ -204,10 +226,14 @@ impl Decoder {
             dist_cache: [0; 4],
             last_len: 0,
             tables: None,
-            out_queue: VecDeque::new(),
+            bits: BitBuf::new(),
+            win_pending: 0,
+            pending_start: 0,
+            flush_at: ws / 2,
             pending_filters: VecDeque::new(),
-            ready: VecDeque::new(),
-            out_queue_start: 0,
+            ready: Vec::new(),
+            ready_head: 0,
+            scratch: Vec::new(),
             file_boundaries: Vec::new(),
         }
     }
@@ -270,10 +296,10 @@ impl RawDecoder for Decoder {
 
         loop {
             // Drain whatever's ready into the caller's output.
-            written += drain_into(&mut self.ready, &mut output[written..]);
-            if self.unpack_so_far == self.unpack_total
-                && self.ready.is_empty()
-                && self.out_queue.is_empty()
+            written += self.deliver(&mut output[written..]);
+            if self.pending_start == self.unpack_total
+                && self.win_pending == 0
+                && self.ready_head == self.ready.len()
             {
                 self.state = State::Done;
             }
@@ -289,7 +315,7 @@ impl RawDecoder for Decoder {
                     done: true,
                 });
             }
-            if written == output.len() && !self.ready.is_empty() {
+            if written == output.len() && self.has_deliverable() {
                 return Ok(RawProgress {
                     consumed,
                     written,
@@ -301,8 +327,9 @@ impl RawDecoder for Decoder {
             self.input.extend(&input[consumed..]);
             consumed = input.len();
 
-            // Try to make progress.
-            let progressed = match self.step() {
+            // Try to make progress, decoding about as much as the caller
+            // still has room for.
+            let progressed = match self.step(output.len() - written) {
                 Ok(p) => p,
                 Err(e) => return Err(self.poison(e)),
             };
@@ -338,7 +365,7 @@ impl RawDecoder for Decoder {
                 })
             }
             _ => {
-                if written == 0 && self.ready.is_empty() {
+                if written == 0 && !self.has_deliverable() {
                     Err(self.poison(Error::UnexpectedEnd))
                 } else {
                     Ok(RawProgress {
@@ -358,7 +385,6 @@ impl RawDecoder for Decoder {
         // An unsized decoder learns its total from the first stream's last
         // block; carrying that over would silently truncate the next stream.
         self.unpack_total = self.declared_unpack;
-        self.unpack_so_far = 0;
         // Back to all zeros: what was written is dropped, and regrowing
         // zero-fills only as far as the next stream writes.
         self.window.clear();
@@ -366,10 +392,12 @@ impl RawDecoder for Decoder {
         self.dist_cache = [0; 4];
         self.last_len = 0;
         self.tables = None;
-        self.out_queue.clear();
+        self.win_pending = 0;
+        self.pending_start = 0;
+        self.flush_at = self.window_size / 2;
         self.pending_filters.clear();
         self.ready.clear();
-        self.out_queue_start = 0;
+        self.ready_head = 0;
         // A reset starts an unrelated stream: stale solid-group boundaries
         // would skew every later x86 filter's position base.
         self.file_boundaries.clear();
@@ -379,7 +407,10 @@ impl RawDecoder for Decoder {
 impl Decoder {
     /// Single attempt to advance the state machine. Returns true if we made
     /// progress (consumed input, produced output, or transitioned state).
-    fn step(&mut self) -> Result<bool, Error> {
+    ///
+    /// `room` is how much the caller can still take; block decoding stops
+    /// after roughly that much output (within `MIN_STEP..=READY_HIGH_WATER`).
+    fn step(&mut self, room: usize) -> Result<bool, Error> {
         match &mut self.state {
             State::Done => Ok(false),
             State::BlockHeader => {
@@ -420,55 +451,51 @@ impl Decoder {
                 }
                 // We have a whole block. Consume the header bytes…
                 self.input.drain(..header_len);
-                // …and copy the block body into a BitBuf.
-                let mut block_bytes = Vec::with_capacity(block_size);
+                // …and copy the block body into the bit reader.
                 let (a, b) = self.input.as_slices();
                 let na = block_size.min(a.len());
-                block_bytes.extend_from_slice(&a[..na]);
-                block_bytes.extend_from_slice(&b[..block_size - na]);
+                self.bits
+                    .reset_parts(&a[..na], &b[..block_size - na], bit_size);
                 self.input.drain(..block_size);
-                let mut bits = Box::new(BitBuf::new());
-                bits.reset(&block_bytes, bit_size);
                 if table_present {
-                    let tables = self.read_tables(&mut bits)?;
-                    self.tables = Some(Box::new(tables));
+                    let mut bits = core::mem::take(&mut self.bits);
+                    let tables = self.read_tables(&mut bits);
+                    self.bits = bits;
+                    self.tables = Some(Box::new(tables?));
                 }
                 if self.tables.is_none() {
                     // First block must carry tables.
                     return Err(Error::Corrupt);
                 }
-                self.state = State::InBlock { bits, last_block };
+                self.state = State::InBlock { last_block };
                 Ok(true)
             }
-            State::InBlock { bits, last_block } => {
+            State::InBlock { last_block } => {
                 let last_block = *last_block;
-                let mut bits_owned = core::mem::replace(bits, Box::new(BitBuf::new()));
-                let res = self.decode_in_block(&mut bits_owned);
-                // Restore the bits buffer for any subsequent re-entry,
-                // unless we transitioned away.
-                if let State::InBlock { bits: slot, .. } = &mut self.state {
-                    *slot = bits_owned;
-                }
+                // Yield once about `room` bytes of new output are waiting
+                // for the caller (they then go straight from the window to
+                // it), and never decode more than READY_HIGH_WATER at once.
+                // A block can expand to gigabytes (one bit per multi-KiB
+                // match), so decoding it whole before returning would buffer
+                // all of it here — beyond the reach of an output cap like
+                // `LimitedDecoder`. The block's bit position is kept in
+                // `self.bits`, so the next call resumes where this stops.
+                let stop_at = self
+                    .cur_out_pos()
+                    .saturating_add(room.clamp(MIN_STEP, READY_HIGH_WATER) as u64);
+                let mut bits = core::mem::take(&mut self.bits);
+                let res = self.decode_in_block(&mut bits, stop_at);
+                self.bits = bits;
                 let made_progress = res?;
-                // End-of-block: pull current BitBuf back out, advance state.
-                let at_end = match &self.state {
-                    State::InBlock { bits, .. } => bits.at_end(),
-                    _ => true,
-                };
-                if at_end {
-                    if last_block {
+                if self.bits.at_end() {
+                    self.state = State::BlockHeader;
+                    if last_block && self.unpack_total == u64::MAX {
                         // Mark the stream as terminated; any extra input is
                         // surplus.
-                        self.state = State::BlockHeader;
-                        if self.unpack_total == u64::MAX {
-                            self.unpack_total = self.unpack_so_far + self.out_queue.len() as u64;
-                        }
-                    } else {
-                        self.state = State::BlockHeader;
+                        self.unpack_total = self.cur_out_pos();
                     }
-                    // Flush the output queue / apply filters that became
-                    // ready as a result of finishing the block.
-                    self.flush_ready_through_filters()?;
+                    // Apply filters completed by finishing the block.
+                    self.flush_ready_through_filters(false)?;
                     return Ok(true);
                 }
                 Ok(made_progress)
@@ -476,32 +503,29 @@ impl Decoder {
         }
     }
 
-    /// Decode commands from the current block until either the block ends
-    /// or the unpack-size cap is reached. Returns true if any forward
-    /// progress was made.
-    fn decode_in_block(&mut self, bits: &mut BitBuf) -> Result<bool, Error> {
+    /// Decode commands from the current block until the block ends, the
+    /// unpack-size cap is reached or the output reaches stream offset
+    /// `stop_at`. Returns true if any forward progress was made.
+    fn decode_in_block(&mut self, bits: &mut BitBuf, stop_at: u64) -> Result<bool, Error> {
         let mut progressed = false;
         loop {
+            if self.win_pending >= self.flush_at {
+                // Pass window bytes on: apply a filter that just became
+                // complete, and once half the window is pending, stage it
+                // all out so the window can't overwrite it.
+                let full = self.win_pending >= self.window_size / 2;
+                self.flush_ready_through_filters(full)?;
+            }
             if bits.at_end() {
                 return Ok(progressed);
             }
-            if self.unpack_so_far + self.out_queue.len() as u64 >= self.unpack_total {
+            let pos = self.cur_out_pos();
+            if pos >= self.unpack_total {
+                self.flush_ready_through_filters(false)?;
                 return Ok(progressed);
             }
-            // Yield once enough finished output is waiting for the caller.
-            // A block can expand to gigabytes (one bit per multi-KiB match),
-            // so decoding it whole before returning would buffer all of it
-            // here — beyond the reach of an output cap like
-            // `LimitedDecoder`. The block's bit position is kept in
-            // `State::InBlock`, so the next call resumes where this stops.
-            if self.ready.len() >= READY_HIGH_WATER {
+            if pos >= stop_at {
                 return Ok(true);
-            }
-            // Cap the in-flight out_queue to avoid unbounded growth. We
-            // flush it through filters at every iteration so this only
-            // matters when filters are pending.
-            if self.out_queue.len() > 1 << 20 {
-                self.flush_ready_through_filters()?;
             }
             let t = self.tables.as_ref().ok_or(Error::Corrupt)?;
             let num = t.nc.decode(bits)?;
@@ -551,10 +575,6 @@ impl Decoder {
                 }
                 _ => return Err(Error::Corrupt),
             }
-            // Periodically push the head of out_queue through filters.
-            if self.out_queue.len() >= 4096 {
-                self.flush_ready_through_filters()?;
-            }
         }
     }
 
@@ -565,7 +585,7 @@ impl Decoder {
         }
         self.window[self.window_pos] = b;
         self.window_pos = (self.window_pos + 1) & self.window_mask;
-        self.out_queue.push_back(b);
+        self.win_pending += 1;
     }
 
     /// Materialise at least `need` bytes of the window (capped at the ring
@@ -587,7 +607,9 @@ impl Decoder {
         if dist == 0 || dist as usize > self.window_size {
             return Err(Error::InvalidDistance);
         }
-        if length < 2 {
+        // The length codes top out at MAX_MATCH_LEN; the bound is what keeps
+        // a match from overwriting window bytes not yet passed on.
+        if !(2..=MAX_MATCH_LEN).contains(&length) {
             return Err(Error::Corrupt);
         }
         let ws = self.window_size;
@@ -595,8 +617,7 @@ impl Decoder {
         let off = dist as usize;
         // Clamp the run to the declared unpack total (the old loop broke per
         // byte once it was reached — produce exactly the same byte count).
-        let produced = self.unpack_so_far + self.out_queue.len() as u64;
-        let remaining = self.unpack_total.saturating_sub(produced);
+        let remaining = self.unpack_total.saturating_sub(self.cur_out_pos());
         let length_n = (length as u64).min(remaining) as usize;
         if self.window.len() < ws {
             // Not wrapped yet: everything written is in front of
@@ -619,7 +640,6 @@ impl Decoder {
             // write (src is behind window_pos). Fill the window in
             // wrap-capped segments.
             let b = self.window[src];
-            self.out_queue.extend(core::iter::repeat_n(b, length_n));
             let mut done = 0usize;
             while done < length_n {
                 let run = (length_n - done).min(ws - self.window_pos);
@@ -637,7 +657,6 @@ impl Decoder {
                 // off >= length_n >= run and the run is capped to avoid a ring
                 // wrap, so source and destination never overlap: bulk-copy the
                 // disjoint window segment, matching the per-byte writes exactly.
-                self.out_queue.extend(&self.window[src..src + run]);
                 self.window.copy_within(src..src + run, sp);
                 src = (src + run) & wmask;
                 self.window_pos = (self.window_pos + run) & wmask;
@@ -655,37 +674,98 @@ impl Decoder {
                 done += k;
             }
             self.window_pos = (start + length_n) & wmask;
-            self.out_queue.extend(&self.window[start..start + length_n]);
         } else {
-            // Overlapping match: each written byte feeds a later read.
-            let start = self.window_pos;
-            let lapped = length_n > ws;
+            // Overlapping match across the ring's end: each written byte
+            // feeds a later read.
             for _ in 0..length_n {
-                let b = self.window[src];
-                self.window[self.window_pos] = b;
+                self.window[self.window_pos] = self.window[src];
                 src = (src + 1) & wmask;
                 self.window_pos = (self.window_pos + 1) & wmask;
-                if lapped {
-                    self.out_queue.push_back(b);
-                }
-            }
-            if !lapped {
-                // The run fits in the window (always: lengths stay far
-                // below the smallest window), so queue it from there, in
-                // at most two wrap-split pieces.
-                let first = length_n.min(ws - start);
-                self.out_queue.extend(&self.window[start..start + first]);
-                self.out_queue.extend(&self.window[..length_n - first]);
             }
         }
+        self.win_pending += length_n;
         self.last_len = length;
         Ok(())
     }
 
-    /// Current absolute offset of the next byte we *would* emit if we
-    /// added one to `out_queue`.
+    /// Current absolute offset of the next byte we *would* emit.
+    #[inline]
     fn cur_out_pos(&self) -> u64 {
-        self.out_queue_start + self.out_queue.len() as u64
+        self.pending_start + self.win_pending as u64
+    }
+
+    /// The oldest `n` (at most `win_pending`) window bytes not yet passed
+    /// on, in stream order, as two pieces (the second is non-empty only
+    /// when they wrap the ring).
+    fn pending_slices(&self, n: usize) -> (&[u8], &[u8]) {
+        ring_tail(&self.window, self.window_pos, self.win_pending, n)
+    }
+
+    /// How many of the pending window bytes may go to the caller as they
+    /// are: those before the next pending filter's start.
+    fn passable_pending(&self) -> usize {
+        match self.pending_filters.front() {
+            None => self.win_pending,
+            Some(f) => {
+                let gap = f.start.saturating_sub(self.pending_start);
+                gap.min(self.win_pending as u64) as usize
+            }
+        }
+    }
+
+    /// Whether any output can be handed to the caller right now.
+    fn has_deliverable(&self) -> bool {
+        self.ready_head < self.ready.len() || self.passable_pending() > 0
+    }
+
+    /// Copy as much finished output as fits into `out`: first what is
+    /// staged in `ready`, then (once that is empty) unfiltered bytes
+    /// straight from the window. Returns the byte count written.
+    fn deliver(&mut self, out: &mut [u8]) -> usize {
+        let live = &self.ready[self.ready_head..];
+        let n = live.len().min(out.len());
+        out[..n].copy_from_slice(&live[..n]);
+        self.ready_head += n;
+        if self.ready_head < self.ready.len() {
+            return n;
+        }
+        self.ready.clear();
+        self.ready_head = 0;
+        let m = self.passable_pending().min(out.len() - n);
+        if m > 0 {
+            let (a, b) = self.pending_slices(m);
+            out[n..n + a.len()].copy_from_slice(a);
+            out[n + a.len()..n + m].copy_from_slice(b);
+            self.pending_start += m as u64;
+            self.win_pending -= m;
+        }
+        n + m
+    }
+
+    /// Make room in `ready` for `n` more bytes, first discarding the
+    /// already-delivered head once it outweighs the live part (so the
+    /// shifting stays amortised O(1) per byte).
+    fn ready_reserve(&mut self, n: usize) {
+        if self.ready_head > 0 && self.ready_head >= self.ready.len() - self.ready_head {
+            self.ready.drain(..self.ready_head);
+            self.ready_head = 0;
+        }
+        self.ready.reserve(n);
+    }
+
+    /// Move the oldest `n` (at most `win_pending`) pending window bytes to
+    /// `ready` unchanged.
+    fn stage_to_ready(&mut self, n: usize) {
+        let n = n.min(self.win_pending);
+        if n == 0 {
+            return;
+        }
+        self.ready_reserve(n);
+        let (a, b) = ring_tail(&self.window, self.window_pos, self.win_pending, n);
+        self.ready.extend_from_slice(a);
+        self.ready.extend_from_slice(b);
+        self.pending_start += n as u64;
+        self.win_pending -= n;
     }
 
     /// Queue a freshly parsed filter, keeping `pending_filters` sorted by
@@ -706,7 +786,7 @@ impl Decoder {
             // Same policy as the RAR3 decoder: drain the windows that are
             // already complete; a stream still over the cap is hostile or
             // malformed.
-            self.flush_ready_through_filters()?;
+            self.flush_ready_through_filters(false)?;
             if self.pending_filters.len() > MAX_PENDING_FILTERS {
                 return Err(Error::Corrupt);
             }
@@ -714,107 +794,77 @@ impl Decoder {
         Ok(())
     }
 
-    /// Pull bytes out of `out_queue` into `ready`, applying any filters
-    /// whose target range is fully produced. Filters that aren't yet fully
-    /// covered stay in `pending_filters`.
-    fn flush_ready_through_filters(&mut self) -> Result<(), Error> {
-        // First, push bytes out of out_queue into ready until we hit a
-        // pending filter's start (in absolute coordinates) — those bytes
-        // can flow without modification.
+    /// Apply every pending filter whose whole range has been produced,
+    /// staging its range (and the unfiltered bytes before it) from the
+    /// window into `ready`. With `full`, also stage every other pending
+    /// window byte that can go (all of them unless a filter is still
+    /// waiting for its range), freeing the window for more output. Filters
+    /// not yet fully covered stay in `pending_filters`.
+    ///
+    /// Afterwards `flush_at` is the `win_pending` level at which this has
+    /// to run again: the waiting head filter's length when its range starts
+    /// right at the pending bytes, else half the window. Either way it is
+    /// at most half the window (filter lengths are capped there), so with
+    /// one match of slack the pending bytes never reach the write position.
+    fn flush_ready_through_filters(&mut self, full: bool) -> Result<(), Error> {
         // `pending_filters` is kept sorted by start (`schedule_filter`), so
         // the front is always the next filter to serve.
-        let mut pos = self.out_queue_start;
-
         loop {
-            // Find the first pending filter whose start lies at or before
-            // the head of out_queue.
-            let next_filter = self.pending_filters.front().copied();
-
-            match next_filter {
-                None => {
-                    // No filters — drain everything in out_queue to ready.
-                    let drained = self.out_queue.len() as u64;
-                    move_front(&mut self.out_queue, &mut self.ready, drained as usize);
-                    self.out_queue_start += drained;
-                    self.unpack_so_far += drained;
-                    return Ok(());
+            let Some(f) = self.pending_filters.front().copied() else {
+                if full {
+                    self.stage_to_ready(self.win_pending);
                 }
-                Some(Filter { start: s, .. }) if s > pos => {
-                    // Drain up to `s` from out_queue into ready.
-                    // The gap stays in u64 until it is bounded by the queue
-                    // length: a filter can start 2^32 bytes ahead, and
-                    // narrowing that gap first truncates it to 0 on a 32-bit
-                    // target, which left this loop spinning without ever
-                    // advancing `pos`.
-                    let take = (s - pos).min(self.out_queue.len() as u64) as usize;
-                    move_front(&mut self.out_queue, &mut self.ready, take);
-                    pos += take as u64;
-                    self.out_queue_start = pos;
-                    self.unpack_so_far += take as u64;
-                    if pos < s {
-                        // out_queue is empty before reaching the filter.
-                        return Ok(());
-                    }
-                }
-                Some(f) => {
-                    // Filter starts at or before `pos`.
-                    if f.start < pos {
-                        // The filter starts inside bytes already emitted
-                        // (it overlaps an earlier filter's region). unrar
-                        // skips such a filter — its start lies behind the
-                        // written border — so drop it too. Leaving it at
-                        // the head of the queue stalled all further output
-                        // while out_queue grew without bound.
-                        self.pending_filters.pop_front();
-                        continue;
-                    }
-                    // Check if its full range is covered by what's in
-                    // out_queue.
-                    let end = f.start + f.length as u64;
-                    let buf_end = pos + self.out_queue.len() as u64;
-                    if end > buf_end {
-                        // Not enough bytes yet — wait.
-                        return Ok(());
-                    }
-                    // We have the whole filter range. Extract it into a
-                    // contiguous Vec, apply the filter, then push back to
-                    // ready.
-                    let leading = (f.start - pos) as usize;
-                    move_front(&mut self.out_queue, &mut self.ready, leading);
-                    pos += leading as u64;
-                    self.unpack_so_far += leading as u64;
-                    self.out_queue_start = pos;
-
-                    // Collect the filter region.
-                    let length = f.length as usize;
-                    let mut region = Vec::with_capacity(length);
-                    let n = length.min(self.out_queue.len());
-                    let (a, b) = self.out_queue.as_slices();
-                    let na = n.min(a.len());
-                    region.extend_from_slice(&a[..na]);
-                    region.extend_from_slice(&b[..n - na]);
-                    self.out_queue.drain(..n);
-                    // Propagate filter failures instead of silently emitting
-                    // the raw, unfiltered bytes. An unsupported or corrupt
-                    // filter would otherwise yield wrong output with no error.
-                    //
-                    // The transform's position base is relative to the
-                    // *containing file*, not the solid stream (see
-                    // `add_file_boundary`); identical to `f.start` in the
-                    // single-file case.
-                    let file_rel = super::filters::Filter {
-                        start: f.start - self.file_start_for(f.start),
-                        ..f
-                    };
-                    super::filters::apply(&file_rel, &mut region)?;
-                    self.ready.extend(&region);
-                    pos += length as u64;
-                    self.unpack_so_far += length as u64;
-                    self.out_queue_start = pos;
-                    self.pending_filters.pop_front();
-                }
+                break;
+            };
+            if f.start < self.pending_start {
+                // The filter starts inside bytes already passed on (it
+                // overlaps an earlier filter's region). unrar skips such a
+                // filter — its start lies behind the written border — so
+                // drop it too. Leaving it at the head of the queue stalled
+                // all further output.
+                self.pending_filters.pop_front();
+                continue;
             }
+            let length = f.length as usize;
+            let lead = f.start - self.pending_start;
+            let covered = lead
+                .checked_add(length as u64)
+                .is_some_and(|end| end <= self.win_pending as u64);
+            if !covered {
+                if full {
+                    // Bytes ahead of the filter can go; its range has to
+                    // wait in the window.
+                    self.stage_to_ready(lead.min(self.win_pending as u64) as usize);
+                }
+                break;
+            }
+            // lead + length <= win_pending, so both fit in usize.
+            self.stage_to_ready(lead as usize);
+            // Propagate filter failures instead of silently emitting the
+            // raw, unfiltered bytes. An unsupported or corrupt filter would
+            // otherwise yield wrong output with no error.
+            //
+            // The transform's position base is relative to the *containing
+            // file*, not the solid stream (see `add_file_boundary`);
+            // identical to `f.start` in the single-file case.
+            let file_rel = Filter {
+                start: f.start - self.file_start_for(f.start),
+                ..f
+            };
+            self.ready_reserve(length);
+            let at = self.ready.len();
+            self.ready.resize(at + length, 0);
+            let src = ring_tail(&self.window, self.window_pos, self.win_pending, length);
+            super::filters::apply_into(&file_rel, src, &mut self.ready[at..], &mut self.scratch)?;
+            self.pending_start += length as u64;
+            self.win_pending -= length;
+            self.pending_filters.pop_front();
         }
+        self.flush_at = match self.pending_filters.front() {
+            Some(f) if f.start == self.pending_start => f.length as usize,
+            _ => self.window_size / 2,
+        };
+        Ok(())
     }
 
     /// Read the five Huffman tables (BC pre-code + NC + DC + LDC + RC) at
@@ -916,27 +966,20 @@ impl Decoder {
     }
 }
 
-/// Move the first `n` bytes of `from` (at most all of them) to the back of
-/// `to`.
-fn move_front(from: &mut VecDeque<u8>, to: &mut VecDeque<u8>, n: usize) {
-    let n = n.min(from.len());
-    let (a, b) = from.as_slices();
-    let na = n.min(a.len());
-    to.extend(&a[..na]);
-    to.extend(&b[..n - na]);
-    from.drain(..n);
-}
-
-/// Pop bytes off the front of `from` into `out` until either runs out;
-/// returns how many were moved.
-fn drain_into(from: &mut VecDeque<u8>, out: &mut [u8]) -> usize {
-    let n = out.len().min(from.len());
-    let (a, b) = from.as_slices();
-    let na = n.min(a.len());
-    out[..na].copy_from_slice(&a[..na]);
-    out[na..n].copy_from_slice(&b[..n - na]);
-    from.drain(..n);
-    n
+/// The oldest `n` (at most `back`) of the `back` bytes written to the ring
+/// `window` just before position `pos`, in order, as two pieces (the second
+/// non-empty only when they wrap). `window` is either the whole ring or,
+/// before it first wraps, a prefix holding everything written (`back <=
+/// pos`), so the ring size is `window.len()` whenever wrapping matters.
+fn ring_tail(window: &[u8], pos: usize, back: usize, n: usize) -> (&[u8], &[u8]) {
+    let n = n.min(back);
+    let start = if back <= pos {
+        pos - back
+    } else {
+        window.len() - (back - pos)
+    };
+    let first = n.min(window.len() - start);
+    (&window[start..start + first], &window[..n - first])
 }
 
 /// Decode an RAR5 length value from the bitstream given a length symbol
@@ -1088,7 +1131,83 @@ mod tests {
     use super::*;
 
     fn queued(d: &Decoder) -> Vec<u8> {
-        d.out_queue.iter().copied().collect()
+        let (a, b) = d.pending_slices(d.win_pending);
+        [a, b].concat()
+    }
+
+    /// Filter ranges that wrap the window ring (and output passed on in
+    /// odd-sized pieces, both straight from the window and staged) come out
+    /// exactly as the transforms applied to a flat copy of the stream.
+    #[test]
+    fn filters_over_the_ring_wrap_match_a_flat_buffer() {
+        let ws = 0x20000;
+        let total = 3 * ws + 12345;
+        let mut s = 0x9E37_79B9u32;
+        let raw: Vec<u8> = (0..total)
+            .map(|i| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                // Plenty of x86 call opcodes.
+                if i % 7 == 0 { 0xE8 } else { (s >> 24) as u8 }
+            })
+            .collect();
+        // (start, length, kind): straddling each ring wrap, back to back,
+        // and one at the very end.
+        let filters = [
+            (ws as u64 - 100, 1000u32, FilterKind::Delta { channels: 3 }),
+            (ws as u64 + 900, 4000, FilterKind::X86CallJmp),
+            (
+                2 * ws as u64 - 7,
+                (ws / 2) as u32,
+                FilterKind::Delta { channels: 1 },
+            ),
+            (3 * ws as u64 - 50, 60, FilterKind::X86Call),
+            (total as u64 - 40, 40, FilterKind::Delta { channels: 12 }),
+        ];
+        let mut want = raw.clone();
+        for &(start, length, kind) in &filters {
+            let f = Filter {
+                start,
+                length,
+                kind,
+            };
+            let lo = start as usize;
+            super::super::filters::apply(&f, &mut want[lo..lo + length as usize]).unwrap();
+        }
+
+        for chunk in [1usize, 777, 4096, 1 << 20] {
+            let mut d = Decoder::with_unpack_size_and_window(total as u64, ws);
+            for &(start, length, kind) in &filters {
+                d.schedule_filter(Filter {
+                    start,
+                    length,
+                    kind,
+                })
+                .unwrap();
+            }
+            let mut got = Vec::new();
+            let mut buf = vec![0u8; chunk];
+            for &b in &raw {
+                if d.win_pending >= d.flush_at {
+                    let full = d.win_pending >= ws / 2;
+                    d.flush_ready_through_filters(full).unwrap();
+                }
+                d.emit_literal(b);
+                if d.win_pending.is_multiple_of(1000) {
+                    let n = d.deliver(&mut buf);
+                    got.extend_from_slice(&buf[..n]);
+                }
+            }
+            d.flush_ready_through_filters(false).unwrap();
+            loop {
+                let n = d.deliver(&mut buf);
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert_eq!(got.len(), want.len(), "chunk {chunk}");
+            assert!(got == want, "chunk {chunk}: output differs");
+        }
     }
 
     /// The window is materialised lazily, but reads as an all-zero ring:

@@ -45,9 +45,18 @@ impl BitBuf {
 
     /// Replace the buffer with `bytes`. `last_bit` is the bit position (1..=8)
     /// after the final valid bit in the final byte, per RAR5's block header.
+    #[cfg(test)]
     pub fn reset(&mut self, bytes: &[u8], last_bit: u8) {
+        self.reset_parts(bytes, &[], last_bit);
+    }
+
+    /// [`reset`](Self::reset) with the block given as two consecutive
+    /// pieces (`a` then `b`), as a ring buffer hands it out.
+    pub fn reset_parts(&mut self, a: &[u8], b: &[u8], last_bit: u8) {
         self.buf.clear();
-        self.buf.extend_from_slice(bytes);
+        self.buf.reserve(a.len() + b.len());
+        self.buf.extend_from_slice(a);
+        self.buf.extend_from_slice(b);
         self.byte_pos = 0;
         self.bit_pos = 0;
         self.last_byte = self.buf.len().saturating_sub(1);

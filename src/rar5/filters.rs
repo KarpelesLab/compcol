@@ -30,7 +30,9 @@
 //! block_length)`.
 
 use crate::error::Error;
-use crate::rar_filters::{delta_decode, x86_e8_decode};
+use alloc::vec::Vec;
+
+use crate::rar_filters::{delta_decode, delta_decode_into, x86_e8_decode};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilterKind {
@@ -52,6 +54,45 @@ pub struct Filter {
     /// Length in bytes of the region the filter operates on.
     pub length: u32,
     pub kind: FilterKind,
+}
+
+/// Apply a filter, reading its region from `src` — the region's bytes in
+/// order, split in two pieces (`src.1` may be empty) as a ring buffer hands
+/// them out — and writing the result to `dst`, which must be exactly
+/// `filter.length` bytes, as must the two pieces together. `scratch` is
+/// reusable working space (only touched when Delta's source wraps).
+pub fn apply_into(
+    filter: &Filter,
+    src: (&[u8], &[u8]),
+    dst: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> Result<(), Error> {
+    let (a, b) = src;
+    if dst.len() != filter.length as usize || a.len() + b.len() != dst.len() {
+        return Err(Error::Corrupt);
+    }
+    match filter.kind {
+        FilterKind::Delta { channels } => {
+            if channels == 0 {
+                return Err(Error::Corrupt);
+            }
+            if b.is_empty() {
+                delta_decode_into(channels as usize, a, dst);
+            } else {
+                scratch.clear();
+                scratch.extend_from_slice(a);
+                scratch.extend_from_slice(b);
+                delta_decode_into(channels as usize, scratch, dst);
+            }
+            Ok(())
+        }
+        FilterKind::Arm => Err(Error::Unsupported),
+        FilterKind::X86Call | FilterKind::X86CallJmp => {
+            dst[..a.len()].copy_from_slice(a);
+            dst[a.len()..].copy_from_slice(b);
+            apply(filter, dst)
+        }
+    }
 }
 
 /// Apply a filter to `buf[..length]`. `start` is the absolute offset of the
