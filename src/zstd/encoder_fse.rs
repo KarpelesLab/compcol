@@ -66,7 +66,7 @@ pub struct FseEncoder {
     symbol_tt: [SymbolTT; MAX_SYMBOLS],
     /// For symbol `s`, `cumul[s]` is the first state-table slot belonging to
     /// `s` — used to bootstrap [`init_state`].
-    cumul: Vec<u32>,
+    cumul: [u16; MAX_SYMBOLS + 1],
 }
 
 impl FseEncoder {
@@ -81,53 +81,48 @@ impl FseEncoder {
         let table_mask = table_size - 1;
         let mut high_threshold = table_size as i32 - 1;
 
-        // Stage 1: spread symbols (same algorithm as decoder).
-        let mut spread: Vec<i16> = vec![-1; table_size];
+        // Stage 1: spread symbols (same algorithm as decoder). The
+        // positions past `high_threshold` hold the "less than 1" symbols;
+        // the step visits every position once per lap, skipping those.
+        let mut spread = [0u8; MAX_TABLE];
         for (sym, &cnt) in counts.iter().enumerate() {
             if cnt == -1 {
-                spread[high_threshold as usize] = sym as i16;
+                spread[high_threshold as usize] = sym as u8;
                 high_threshold -= 1;
             }
         }
         let step = (table_size >> 1) + (table_size >> 3) + 3;
         let mut pos: usize = 0;
         for (sym, &cnt) in counts.iter().enumerate() {
-            if cnt <= 0 {
-                continue;
-            }
-            for _ in 0..cnt {
-                while spread[pos] != -1 {
+            for _ in 0..cnt.max(0) {
+                spread[pos % MAX_TABLE] = sym as u8;
+                pos = (pos + step) & table_mask;
+                while pos as i32 > high_threshold {
                     pos = (pos + step) & table_mask;
                 }
-                spread[pos] = sym as i16;
-                pos = (pos + step) & table_mask;
             }
         }
 
         // Stage 2: cumulative slot counts per symbol.
         let n_symbols = counts.len();
-        let mut cumul: Vec<u32> = vec![0; n_symbols + 1];
+        let mut cumul = [0u16; MAX_SYMBOLS + 1];
         for s in 0..n_symbols {
-            let c = counts[s];
-            let used = if c == -1 {
-                1
-            } else if c > 0 {
-                c as i32
-            } else {
-                0
+            let used = match counts[s] {
+                -1 => 1,
+                c => c.max(0) as u16,
             };
-            cumul[s + 1] = cumul[s] + used as u32;
+            cumul[s + 1] = cumul[s] + used;
         }
 
         // Stage 3: state_table — for each spread position, append to that
         // symbol's contiguous region.
-        let mut next_per_sym: Vec<u32> = cumul[..n_symbols].to_vec();
+        let mut next_per_sym = cumul;
         let mut state_table = [0u16; MAX_TABLE];
-        for (state, &sym_signed) in spread.iter().enumerate() {
-            let sym = sym_signed as usize;
+        for (state, &sym) in spread[..table_size].iter().enumerate() {
+            let sym = sym as usize % MAX_SYMBOLS;
             let slot = next_per_sym[sym] as usize;
             next_per_sym[sym] += 1;
-            state_table[slot] = (table_size + state) as u16;
+            state_table[slot % MAX_TABLE] = (table_size + state) as u16;
         }
 
         // Stage 4: symbol_tt deltas.
