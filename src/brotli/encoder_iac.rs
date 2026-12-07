@@ -27,8 +27,39 @@ pub(crate) const COPY_EXTRA: [u32; 24] = [
     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 7, 8, 9, 10, 24,
 ];
 
+/// Number of lengths [`INS_CODE`] and [`COPY_CODE`] cover; longer ones
+/// take the scan over the base table.
+const CODE_LUT_LEN: usize = 4100;
+
+/// `INS_CODE[len]` is the insert-length code of `len`.
+static INS_CODE: [u8; CODE_LUT_LEN] = code_lut(&INS_BASE, 0);
+
+/// `COPY_CODE[len]` is the copy-length code of `len` (entries 0 and 1,
+/// not valid copy lengths, hold code 0).
+static COPY_CODE: [u8; CODE_LUT_LEN] = code_lut(&COPY_BASE, 2);
+
+/// The largest code `c` with `base[c] <= len`, for every `len` from
+/// `first` up (entries below `first` are 0).
+const fn code_lut(base: &[u32; 24], first: usize) -> [u8; CODE_LUT_LEN] {
+    let mut t = [0u8; CODE_LUT_LEN];
+    let mut len = first;
+    let mut c = 0;
+    while len < CODE_LUT_LEN {
+        while c + 1 < 24 && base[c + 1] as usize <= len {
+            c += 1;
+        }
+        t[len] = c as u8;
+        len += 1;
+    }
+    t
+}
+
 /// Find the insert-length code for `len`. Returns (code, extra_bits, extra_value).
 pub(crate) fn insert_to_code(len: u32) -> (u32, u32, u32) {
+    if let Some(&c) = INS_CODE.get(len as usize) {
+        let c = c as usize;
+        return (c as u32, INS_EXTRA[c], len - INS_BASE[c]);
+    }
     // Scan from the top — high lengths fall into the high codes.
     for c in (0..24).rev() {
         let base = INS_BASE[c];
@@ -45,6 +76,10 @@ pub(crate) fn insert_to_code(len: u32) -> (u32, u32, u32) {
 /// Find the copy-length code for `len` (≥ 2). Returns (code, extra_bits, extra_value).
 pub(crate) fn copy_to_code(len: u32) -> (u32, u32, u32) {
     debug_assert!(len >= 2, "copy length must be at least 2");
+    if let Some(&c) = COPY_CODE.get(len as usize) {
+        let c = c as usize;
+        return (c as u32, COPY_EXTRA[c], len - COPY_BASE[c]);
+    }
     for c in (0..24).rev() {
         let base = COPY_BASE[c];
         if len >= base {
@@ -127,26 +162,20 @@ pub(crate) fn ic_command_sym(ins_code: u32, copy_code: u32, use_last_dist: bool)
 /// Returns None if the distance is unrepresentable (≤ 0 or absurdly
 /// large).
 pub(crate) fn distance_to_normal_code(dist: u32) -> Option<(u32, u32, u32)> {
+    // Code `16 + v` covers `dist + 3` in `[(2 + (v & 1)) << nb, ...)` with
+    // `nb = 1 + v / 2` extra bits: `nb` is one less than the position of
+    // the top bit of `dist + 3`, `v & 1` the bit below it.
     if dist == 0 {
         return None;
     }
-    // The decoder formula for NPOSTFIX=0, NDIRECT=0:
-    //   v = dcode - 16
-    //   ndistbits = 1 + (v >> 1)
-    //   offset = ((2 + (v & 1)) << ndistbits) - 4
-    //   dist = (offset + dextra) + 1
-    // So for each v we have a range [offset+1, offset+(1<<ndistbits)].
-    for v in 0u32..48 {
-        let ndistbits = 1 + (v >> 1);
-        let offset = ((2u32 + (v & 1)) << ndistbits) - 4;
-        let lo = offset + 1;
-        let hi = offset + (1u32 << ndistbits);
-        if dist >= lo && dist <= hi {
-            let dextra = dist - lo;
-            return Some((16 + v, ndistbits, dextra));
-        }
+    let y = dist as u64 + 3;
+    let nb = 63 - y.leading_zeros() - 1;
+    let v = 2 * (nb - 1) + ((y >> nb) & 1) as u32;
+    if v >= 48 {
+        return None;
     }
-    None
+    let dextra = (y - ((2 + (v as u64 & 1)) << nb)) as u32;
+    Some((16 + v, nb, dextra))
 }
 
 #[cfg(test)]
@@ -209,5 +238,43 @@ mod tests {
         // ins=23, copy=0, use_last=false → cell 7.
         // cell_local = (23-16)<<3 | 0 = 56. cmd = 7*64+56 = 504.
         assert_eq!(ic_command_sym(23, 0, false), 504);
+    }
+
+    /// The table and closed-form lookups agree with a scan of the base
+    /// tables.
+    #[test]
+    fn code_lookups_match_scans() {
+        let scan = |base: &[u32; 24], len: u32| (0..24).rev().find(|&c| len >= base[c]).unwrap();
+        for len in (0..10_000u32).chain([22_594, 22_595, 100_000, u32::MAX]) {
+            let (c, eb, ex) = insert_to_code(len);
+            let want = scan(&INS_BASE, len);
+            assert_eq!(
+                (c, eb, ex),
+                (want as u32, INS_EXTRA[want], len - INS_BASE[want])
+            );
+            if len >= 2 {
+                let (c, eb, ex) = copy_to_code(len);
+                let want = scan(&COPY_BASE, len);
+                assert_eq!(
+                    (c, eb, ex),
+                    (want as u32, COPY_EXTRA[want], len - COPY_BASE[want])
+                );
+            }
+        }
+        let dist_scan = |dist: u32| {
+            (0u32..48).find_map(|v| {
+                let nb = 1 + (v >> 1);
+                let offset = ((2u32 + (v & 1)) << nb) - 4;
+                (dist > offset && dist - offset <= 1 << nb).then(|| (16 + v, nb, dist - offset - 1))
+            })
+        };
+        let mut d = 0u32;
+        while d < 70_000_000 {
+            assert_eq!(distance_to_normal_code(d), dist_scan(d), "dist {d}");
+            d += 1 + d / 64;
+        }
+        for d in [67_108_860u32, 67_108_861, u32::MAX - 3, u32::MAX] {
+            assert_eq!(distance_to_normal_code(d), dist_scan(d), "dist {d}");
+        }
     }
 }
