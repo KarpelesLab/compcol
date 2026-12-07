@@ -69,6 +69,13 @@ fn match_len_from(win: &[u8], ci: usize, pi: usize, from: usize, max_len: usize)
     i as u32
 }
 
+/// [`push_match`] out of the tree walk's loop.
+#[cold]
+#[inline(never)]
+fn push_match_cold(out: &mut Vec<(u32, u32)>, len: u32, dist: u32) {
+    push_match(out, len, dist);
+}
+
 /// Push `(len, dist)` onto a match list kept in strictly increasing length
 /// order, where each entry's distance serves every length since the previous
 /// entry. An entry whose distance is no shorter than the new one's is
@@ -214,19 +221,22 @@ const HASH3_BITS: u32 = 16;
 
 /// Binary-tree match finder (see the module docs).
 ///
-/// `son` holds two links per position in a ring of `cyc_size` slots, the
-/// position's left (smaller strings) and right (larger strings) subtrees;
-/// `cyc_size` exceeds the dictionary so every reachable node is intact.
-/// Positions must be fed in order: [`find`](Self::find) and
+/// `son` holds two links per position in a ring of `cyc_mask + 1` slots (a
+/// power of two; a position's slot is the low bits of its stored form, see
+/// [`stored`]): the position's left (smaller strings) and right (larger
+/// strings) subtrees. Matches reach at most `max_back` bytes back, less than
+/// the ring size, so every reachable node is intact. Positions must be fed
+/// in order: [`find`](Self::find) and
 /// [`skip_to`](Self::skip_to) insert every position up to the one asked for.
 pub(crate) struct BinTree {
     hash3: Vec<u32>,
     hash4: Vec<u32>,
     hash4_shift: u32,
+    /// `2 * (cyc_mask + 1)` links.
     son: Vec<u32>,
-    cyc_size: usize,
-    /// Ring slot of `next`.
-    cyc_pos: usize,
+    cyc_mask: usize,
+    /// Longest distance looked at: below the ring size and the dictionary.
+    max_back: usize,
     /// Absolute position the next insertion is for.
     next: u64,
     /// Tree nodes visited per search.
@@ -238,21 +248,42 @@ pub(crate) struct BinTree {
     skip_keep: Option<u64>,
 }
 
+/// Offsets the tree walk compares at are below `MAX_MATCH_LEN`, so masking
+/// them with this (a power of two above it, less one) changes none of them.
+const OFFSET_MASK: usize = 511;
+
+/// Bytes of a string the tree walk reads (from its start): an eight-byte
+/// word at any masked offset.
+const RUN: usize = OFFSET_MASK + 1 + 8;
+
+/// The eight bytes of `s` from `i` (masked, so in bounds without a check),
+/// as a big-endian word.
+#[inline(always)]
+fn word(s: &[u8; RUN], i: usize) -> u64 {
+    let i = i & OFFSET_MASK;
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&s[i..i + 8]);
+    u64::from_be_bytes(b)
+}
+
 impl BinTree {
     /// A finder for distances up to `dict_size` (capped by `cap_hint` when
     /// the total input is known to be smaller), visiting at most `depth`
     /// tree nodes per position and comparing up to `nice` bytes.
     pub(crate) fn new(dict_size: u32, cap_hint: usize, depth: u32, nice: u32) -> Self {
         let span = (dict_size as usize).min(cap_hint.max(1));
-        let cyc_size = span + 1;
+        // The ring: the span rounded up to a power of two (the dictionary
+        // sizes of the presets are powers of two already). A slot is only
+        // touched when a position lands on it.
+        let cyc = span.next_power_of_two();
         let bits4 = (span.next_power_of_two().trailing_zeros().saturating_sub(1)).clamp(16, 24);
         Self {
             hash3: vec![0; 1 << HASH3_BITS],
             hash4: vec![0; 1 << bits4],
             hash4_shift: 32 - bits4,
-            son: vec![0; 2 * cyc_size],
-            cyc_size,
-            cyc_pos: 0,
+            son: vec![0; 2 * cyc],
+            cyc_mask: cyc - 1,
+            max_back: (cyc - 1).min(dict_size as usize),
             next: 0,
             depth: depth.max(1),
             nice: nice.clamp(MATCH_LEN_MIN + 2, MAX_MATCH_LEN),
@@ -276,7 +307,6 @@ impl BinTree {
     pub(crate) fn skip_to(&mut self, win: &[u8], base: u64, pos: u64) {
         if self.next < base {
             self.next = base;
-            self.cyc_pos = (base % self.cyc_size as u64) as usize;
         }
         if let Some(keep) = self.skip_keep
             && pos.saturating_sub(self.next) > 4 * keep
@@ -284,15 +314,13 @@ impl BinTree {
             let head_end = self.next + keep;
             while self.next < head_end {
                 let p = self.next;
-                self.step(win, base, p, false, &mut Vec::new());
+                self.step::<false>(win, base, p, &mut Vec::new());
             }
-            let tail = pos - keep;
-            self.next = tail;
-            self.cyc_pos = (tail % self.cyc_size as u64) as usize;
+            self.next = pos - keep;
         }
         while self.next < pos {
             let p = self.next;
-            self.step(win, base, p, false, &mut Vec::new());
+            self.step::<false>(win, base, p, &mut Vec::new());
         }
     }
 
@@ -313,39 +341,30 @@ impl BinTree {
         if self.next != pos {
             return 0;
         }
-        self.step(win, base, pos, true, out)
+        self.step::<true>(win, base, pos, out)
     }
 
-    /// Insert `pos == self.next`, collecting matches when `collect`.
-    fn step(
+    /// Insert `pos == self.next`, collecting matches when `COLLECT`.
+    #[inline(always)]
+    fn step<const COLLECT: bool>(
         &mut self,
         win: &[u8],
         base: u64,
         pos: u64,
-        collect: bool,
         out: &mut Vec<(u32, u32)>,
     ) -> u32 {
         let pi = (pos - base) as usize;
-        let cyc_pos = self.cyc_pos;
         self.next += 1;
-        self.cyc_pos += 1;
-        if self.cyc_pos == self.cyc_size {
-            self.cyc_pos = 0;
-        }
         let avail = win.len().saturating_sub(pi);
-        if avail < 4 {
-            return 0;
-        }
-        let Some(head) = win.get(pi..pi + 4) else {
+        let Some(head) = win.get(pi..).and_then(|w| w.first_chunk::<4>()) else {
             return 0;
         };
-        let v = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
+        let v = u32::from_le_bytes(*head);
         let h3 = ((v & 0xFF_FFFF).wrapping_mul(HASH_MUL) >> (32 - HASH3_BITS)) as usize;
         let h4 = (v.wrapping_mul(HASH_MUL) >> self.hash4_shift) as usize;
 
         let cur_s = stored(pos);
-        // The ring holds `cyc_size - 1` positions behind this one.
-        let max_dist = pi.min(self.cyc_size - 1);
+        let max_dist = pi.min(self.max_back);
         let max_len = (MAX_MATCH_LEN as usize).min(avail);
         let len_limit = (self.nice as usize).min(max_len);
 
@@ -356,7 +375,7 @@ impl BinTree {
         // The nearest position sharing the first three bytes: the tree only
         // holds four-byte matches. (Two-byte matches are not looked for; at
         // any real distance they cost about as much as the two literals.)
-        if collect && let Some(d) = delta(cur_s, s3, max_dist) {
+        if COLLECT && let Some(d) = delta(cur_s, s3, max_dist) {
             let l = match_len_at(win, pi - d, pi, len_limit) as usize;
             if l >= 3 {
                 best = l;
@@ -364,56 +383,25 @@ impl BinTree {
             }
         }
 
-        // The tree walk: inserts `pos` as the new root of bucket `h4`,
-        // splitting the old tree into the strings below and above it.
-        let mut ptr1 = 2 * cyc_pos; // where the next smaller node hangs
-        let mut ptr0 = 2 * cyc_pos + 1; // where the next larger node hangs
-        let mut len0 = 0usize; // common prefix with the larger bound
-        let mut len1 = 0usize; // common prefix with the smaller bound
-        let mut s = root;
-        let mut depth = self.depth;
-        loop {
-            let Some(d) = delta(cur_s, s, max_dist).filter(|_| depth > 0) else {
-                self.son[ptr0] = 0;
-                self.son[ptr1] = 0;
-                break;
-            };
-            depth -= 1;
-            let pair = 2 * if d <= cyc_pos {
-                cyc_pos - d
-            } else {
-                cyc_pos + self.cyc_size - d
-            };
-            let ci = pi - d;
-            let mut len = len0.min(len1);
-            if win[ci + len] == win[pi + len] {
-                len = match_len_from(win, ci, pi, len + 1, len_limit) as usize;
-                if collect && len > best && len >= 3 {
-                    best = len;
-                    push_match(out, len as u32, (d - 1) as u32);
-                }
-                if len >= len_limit {
-                    // Same string as far as we look: `pos` takes over the
-                    // node's place (and subtrees) in the tree.
-                    self.son[ptr1] = self.son[pair];
-                    self.son[ptr0] = self.son[pair + 1];
-                    break;
-                }
+        let walk = Walk {
+            pi,
+            cur_s,
+            max_dist,
+            len_limit,
+            root,
+            depth: self.depth,
+        };
+        if let Some(cur) = win.get(pi..).and_then(|w| w.first_chunk::<RUN>()) {
+            // (A match must be 3 bytes long at least; `best` is 0 or that.)
+            let longest = self.walk_fast::<COLLECT>(win, cur, &walk, best.max(2), out);
+            if longest > 2 {
+                best = longest;
             }
-            if win[ci + len] < win[pi + len] {
-                self.son[ptr1] = s;
-                ptr1 = pair + 1;
-                s = self.son[ptr1];
-                len1 = len;
-            } else {
-                self.son[ptr0] = s;
-                ptr0 = pair;
-                s = self.son[ptr0];
-                len0 = len;
-            }
+        } else {
+            best = self.walk_tail::<COLLECT>(win, &walk, best, out);
         }
 
-        if !collect {
+        if !COLLECT {
             return 0;
         }
         // Compared no further than `nice`: carry the longest match on to the
@@ -429,6 +417,166 @@ impl BinTree {
         }
         best as u32
     }
+
+    /// The tree walk: inserts the position as the new root of its bucket,
+    /// splitting the old tree into the strings below and above it, and
+    /// reports the matches met on the way (longer than `best`).
+    ///
+    /// `cur` is the position's string, [`RUN`] bytes of it; every string
+    /// compared to it starts earlier in `win`, so has as many. The common
+    /// prefix is measured eight bytes at a time, as big-endian words, so
+    /// the first differing word also orders the strings. The side a node
+    /// goes to is a select rather than a branch: on most data it is a coin
+    /// toss.
+    #[inline(never)]
+    fn walk_fast<const COLLECT: bool>(
+        &mut self,
+        win: &[u8],
+        cur: &[u8; RUN],
+        w: &Walk,
+        mut best: usize,
+        out: &mut Vec<(u32, u32)>,
+    ) -> usize {
+        let son = &mut self.son[..];
+        let cyc_mask = self.cyc_mask;
+        let (pi, cur_s, len_limit, max_dist) = (w.pi, w.cur_s, w.len_limit, w.max_dist);
+        // Where the next smaller / larger node hangs.
+        let mut ptr1 = 2 * (cur_s as usize & cyc_mask);
+        let mut ptr0 = ptr1 + 1;
+        // Common prefix with the larger / smaller bound so far.
+        let mut len0 = 0usize;
+        let mut len1 = 0usize;
+        let mut s = w.root;
+        let mut depth = w.depth;
+        loop {
+            let d = cur_s.wrapping_sub(s) as usize;
+            // `s` empty, or not within `1..=max_dist`, or out of steps.
+            if (s == 0) | (d.wrapping_sub(1) >= max_dist) | (depth == 0) {
+                son[ptr0] = 0;
+                son[ptr1] = 0;
+                return best;
+            }
+            depth -= 1;
+            let pair = 2 * (s as usize & cyc_mask);
+            // The node's links, read before the compare that picks one.
+            let (lo, hi) = (son[pair], son[pair + 1]);
+            let Some(theirs) = win.get(pi - d..).and_then(|w| w.first_chunk::<RUN>()) else {
+                // (Unreachable: the node's string starts before `cur`.)
+                son[ptr0] = 0;
+                son[ptr1] = 0;
+                return best;
+            };
+            // Both bounds share the first `min` bytes with the node (which
+            // lies between them), and both are below `len_limit`: compare
+            // from there, eight bytes at a time.
+            let mut len = len0.min(len1);
+            let (mut a, mut b);
+            loop {
+                (a, b) = (word(theirs, len), word(cur, len));
+                if a != b {
+                    break;
+                }
+                len += 8;
+                if len >= len_limit {
+                    break;
+                }
+            }
+            let k = (a ^ b).leading_zeros() as usize;
+            // (With `a == b`, `len` is past `len_limit` already.)
+            len = (len + (k >> 3)).min(len_limit);
+            if COLLECT && len > best {
+                best = len;
+                push_match_cold(out, len as u32, (d - 1) as u32);
+            }
+            if len == len_limit {
+                // Same string as far as we look: the position takes over the
+                // node's place (and subtrees) in the tree.
+                son[ptr1] = lo;
+                son[ptr0] = hi;
+                return best;
+            }
+            // Hang the node on the side its string is on, and go on into
+            // its subtree towards the position's string.
+            let lt = a < b;
+            son[if lt { ptr1 } else { ptr0 }] = s;
+            let next = pair + lt as usize;
+            ptr1 = if lt { next } else { ptr1 };
+            ptr0 = if lt { ptr0 } else { next };
+            len1 = if lt { len } else { len1 };
+            len0 = if lt { len0 } else { len };
+            s = if lt { hi } else { lo };
+        }
+    }
+
+    /// [`Self::walk_fast`] near the end of `win`, comparing byte by byte.
+    #[inline(never)]
+    fn walk_tail<const COLLECT: bool>(
+        &mut self,
+        win: &[u8],
+        w: &Walk,
+        mut best: usize,
+        out: &mut Vec<(u32, u32)>,
+    ) -> usize {
+        let son = &mut self.son[..];
+        let cyc_mask = self.cyc_mask;
+        let (pi, len_limit) = (w.pi, w.len_limit);
+        let mut ptr1 = 2 * (w.cur_s as usize & cyc_mask);
+        let mut ptr0 = ptr1 + 1;
+        let mut len0 = 0usize;
+        let mut len1 = 0usize;
+        let mut s = w.root;
+        let mut depth = w.depth;
+        loop {
+            let Some(d) = delta(w.cur_s, s, w.max_dist).filter(|_| depth > 0) else {
+                son[ptr0] = 0;
+                son[ptr1] = 0;
+                return best;
+            };
+            depth -= 1;
+            let pair = 2 * (s as usize & cyc_mask);
+            let ci = pi - d;
+            let mut len = len0.min(len1);
+            if win[ci + len] == win[pi + len] {
+                len = match_len_from(win, ci, pi, len + 1, len_limit) as usize;
+                if COLLECT && len > best && len >= 3 {
+                    best = len;
+                    push_match(out, len as u32, (d - 1) as u32);
+                }
+                if len >= len_limit {
+                    son[ptr1] = son[pair];
+                    son[ptr0] = son[pair + 1];
+                    return best;
+                }
+            }
+            if win[ci + len] < win[pi + len] {
+                son[ptr1] = s;
+                ptr1 = pair + 1;
+                s = son[ptr1];
+                len1 = len;
+            } else {
+                son[ptr0] = s;
+                ptr0 = pair;
+                s = son[ptr0];
+                len0 = len;
+            }
+        }
+    }
+}
+
+/// What a tree walk needs to know about the position it inserts.
+struct Walk {
+    /// Its index in the window.
+    pi: usize,
+    /// Its stored form.
+    cur_s: u32,
+    /// Longest distance to look at.
+    max_dist: usize,
+    /// Compare no further.
+    len_limit: usize,
+    /// The bucket's previous root.
+    root: u32,
+    /// Nodes to visit at most.
+    depth: u32,
 }
 
 #[cfg(test)]
