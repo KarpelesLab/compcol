@@ -1100,23 +1100,22 @@ impl RawEncoder for Encoder {
 /// Low-entropy payloads are exactly the ones read to the end, so chunks
 /// that only repeat the byte before them are skipped with one
 /// vectorisable comparison instead of a table probe per byte.
-/// Whether at least an eighth of `payload` is ASCII letters and spaces:
-/// the static dictionary's words are English text and markup, and a block
-/// with fewer letters (machine code, binary data) gets next to nothing out
-/// of them, so the encoder does not look them up there.
+/// Whether at least an eighth of `payload` is ASCII letters and spaces
+/// (judging from every fourth byte): the static dictionary's words are
+/// English text and markup, and a block with fewer letters (machine code,
+/// binary data) gets next to nothing out of them.
 fn mostly_text(payload: &[u8]) -> bool {
-    let need = payload.len() / 8;
+    let need = payload.len().div_ceil(4) / 8;
     let mut letters = 0;
-    for chunk in payload.chunks(4096) {
-        letters += chunk
-            .iter()
-            .map(|&b| u32::from((b | 0x20).wrapping_sub(b'a') < 26 || b == b' '))
-            .sum::<u32>() as usize;
-        if letters >= need {
-            return true;
+    for &b in payload.iter().step_by(4) {
+        if b.is_ascii_alphabetic() || b == b' ' {
+            letters += 1;
+            if letters >= need {
+                return true;
+            }
         }
     }
-    false
+    letters >= need
 }
 
 fn has_distinct_bytes(payload: &[u8], k: usize) -> bool {
@@ -1199,7 +1198,16 @@ fn lz77_to_commands(
     //
     // We also disable it when the caller passed no dictionary index
     // (low quality tier).
-    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5) && mostly_text(payload);
+    let text = mostly_text(payload);
+    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5) && text;
+    // In blocks that are not text the buckets fill up with positions of
+    // a few common byte patterns, which seldom extend: only the newer half
+    // of each is tried (the ELF sample comes out the same size, 4% faster).
+    let bucket_cands = if text {
+        usize::MAX
+    } else {
+        finder_params.bucket_ways / 2
+    };
 
     // Pre-reserve enough capacity for a worst-case command-count
     // estimate (one per ~8 input bytes is generous for compressible
@@ -1303,7 +1311,7 @@ fn lz77_to_commands(
                     let cands = if lookahead {
                         LAZY_CANDIDATES
                     } else {
-                        usize::MAX
+                        bucket_cands
                     };
                     b.find_match_cost(data, pos, finder_params, floor, cands)
                 }
