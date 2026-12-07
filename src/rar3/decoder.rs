@@ -1057,6 +1057,20 @@ impl RunCtx {
                 self.window_pos = (self.window_pos + run) & wmask;
                 done += run;
             }
+        } else if src < self.window_pos && self.window_pos + length <= wlen {
+            // Overlapping match clear of the ring's end: the bytes from
+            // `src` repeat with period `off`, so copy forward a doubling
+            // span at a time, each from bytes already final.
+            let start = self.window_pos;
+            let mut done = 0usize;
+            while done < length {
+                let k = (off + done).min(length - done);
+                self.window.copy_within(src..src + k, start + done);
+                done += k;
+            }
+            self.out
+                .extend_from_slice(&self.window[start..start + length]);
+            self.window_pos = (start + length) & wmask;
         } else {
             // Overlapping match: each written byte feeds a later read.
             for _ in 0..length {
