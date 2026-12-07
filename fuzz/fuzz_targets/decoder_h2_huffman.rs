@@ -1,5 +1,5 @@
 #![no_main]
-use compcol::hpack::{huffman, HpackDecoder};
+use compcol::hpack::{HpackDecoder, huffman};
 use libfuzzer_sys::fuzz_target;
 
 // Smoke property: neither the HPACK header decoder nor the standalone
