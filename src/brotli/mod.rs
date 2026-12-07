@@ -367,11 +367,11 @@ enum EncStage {
 /// | 9–11    | binary tree over the window                    | `8·W` + 256–512 KiB             |
 ///
 /// Qualities 9–11 also hold the optimal parse's tables for one meta-block:
-/// about 64 bytes per byte of the block plus 16 per match candidate (at
-/// most 16 a byte), i.e. 16 MiB and up, some 30 MiB on text. Measured at
-/// the default window (`W` = 4 MiB), on text: about 7 MiB in all at
-/// quality 1, 14 MiB at quality 6 and 70 MiB at quality 11 (plus the
-/// encoded output not yet handed out). The
+/// 36 bytes per byte of the block plus 8 per match candidate (at most 16
+/// a byte) and 16 per dictionary-word candidate, i.e. 9 MiB and up, some
+/// 12 MiB on text. Measured at the default window (`W` = 4 MiB), on
+/// text: about 7 MiB in all at quality 1, 16 MiB at quality 6 and 57 MiB
+/// at quality 11 (plus the encoded output not yet handed out). The
 /// encoder never needs more of the input than that: it compresses a block
 /// at a time as input comes.
 #[derive(Debug, Clone)]
