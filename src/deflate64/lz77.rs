@@ -6,7 +6,7 @@
 //! bytes grow long with candidates good for three bytes only, most of them
 //! too far away to be worth taking. Three-byte matches come from a
 //! separate table holding the latest position of each three-byte hash,
-//! taken only within [`MAX_DIST3`] bytes (farther, a three-byte match costs
+//! taken only within 4096 bytes (farther, a three-byte match costs
 //! more bits than its three literals). The `prev` ring is sized to the
 //! window so any in-window absolute position maps uniquely.
 
@@ -223,7 +223,7 @@ impl MatchFinder {
     /// Find the longest match for `window[rel..]` (absolute position
     /// `abs_pos`, `rel + MIN_MATCH <= window.len()`) longer than `floor`:
     /// the three-byte candidate `cand3` while nothing is pending (`floor`
-    /// below [`MIN_MATCH`]) and it lies within [`MAX_DIST3`], then at most
+    /// below [`MIN_MATCH`]) and it lies within `MAX_DIST3`, then at most
     /// `max_chain` links of the chain from `cand` (both as returned by
     /// [`insert_at`](Self::insert_at)). The search stops at a match of
     /// `nice_match` bytes. Returns `(length, distance)`, `(0, 0)` when
