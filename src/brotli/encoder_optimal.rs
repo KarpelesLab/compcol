@@ -42,6 +42,10 @@ const LEN_ROW: usize = LONG_COPY + 24;
 /// records (see `ParseTables::find_candidates`).
 const LONG_COPY_TAIL: usize = 16;
 
+/// Of the other positions inside a copy taken whole, the tree records
+/// one in this many (see `ParseTables::find_candidates`).
+const LONG_COPY_STRIDE: usize = 16;
+
 /// Shortest copy the parse takes at a distance of the ring: the shortest
 /// brotli has. (Copies at other distances are at least `MIN_MATCH`
 /// long: short ones rarely pay for their distance.)
@@ -444,17 +448,19 @@ impl ParseTables {
         let mut buf = [(0u32, 0u32); 16];
         // Positions before this lie inside a copy of at least `LONG_COPY`
         // bytes, which the parse takes whole (see `forward_dp`): it looks
-        // for no copy there, so neither do we. When that copy is from
-        // less than `LONG_COPY` back (`periodic`: a run, or data repeating
-        // with a short period), the tree records only the last few of
-        // those positions: the others repeat positions just recorded, at
-        // about the same distance.
+        // for no copy there, so neither do we. The tree records the last
+        // few of those positions, and of the others only every
+        // `LONG_COPY_STRIDE`th, or none when that copy is from less than
+        // `LONG_COPY` back (`periodic`: a run, or data repeating with a
+        // short period): they repeat earlier positions, which later data
+        // finds just as well (a little farther back), and a tree insertion
+        // costs as much as a search.
         let mut skip_until = 0;
         let mut periodic = false;
         for p in 0..n {
             self.cand_off.push(self.cand.len() as u32);
             if p < skip_until {
-                if p + LONG_COPY_TAIL >= skip_until || !periodic {
+                if p + LONG_COPY_TAIL >= skip_until || (!periodic && p % LONG_COPY_STRIDE == 0) {
                     tree.insert_and_find(data, start + p, finder.max_chain, &mut []);
                 }
                 continue;
