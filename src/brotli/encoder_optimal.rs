@@ -23,8 +23,7 @@ use alloc::vec::Vec;
 
 use super::encoder_dict::{self, DictIndex};
 use super::encoder_iac::{
-    COPY_BASE, COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym,
-    insert_to_code,
+    COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym, insert_to_code,
 };
 use super::encoder_lz77::{FinderParams, MAX_MATCH, MIN_MATCH, TreeFinder, match_len_at};
 use super::{Command, CopyKind, DistRing, dictionary};
@@ -35,6 +34,9 @@ use super::{Command, CopyKind, DistRing, dictionary};
 /// periodic data, where every position would otherwise relax thousands
 /// of lengths; splitting such a copy almost never pays.
 const LONG_COPY: usize = 256;
+
+/// Entries per insert-length code in [`CostModel::len_cost`].
+const LEN_ROW: usize = LONG_COPY + 24;
 
 /// Positions at the end of a periodic copy taken whole that the tree
 /// records (see `ParseTables::find_candidates`).
@@ -109,6 +111,10 @@ struct CostModel {
     /// `ic[ins_code][copy_code]`: the IC symbol (explicit distance) plus
     /// both lengths' extra bits.
     ic: [[f32; 24]; 24],
+    /// For each insert-length code, the IC symbol and the extra bits of a
+    /// copy of every length below [`LONG_COPY`], then of each copy-length
+    /// code (`LONG_COPY + code`).
+    len: Vec<f32>,
 }
 
 impl CostModel {
@@ -152,7 +158,22 @@ impl CostModel {
                     + COPY_EXTRA[copy_code] as f32;
             }
         }
-        Self { lit, dist, ic }
+        let mut len = Vec::with_capacity(24 * LEN_ROW);
+        for row in &ic {
+            len.extend((0..LONG_COPY).map(|l| match l {
+                0..MIN_MATCH => f32::INFINITY,
+                _ => row[copy_to_code(l as u32).0 as usize],
+            }));
+            len.extend_from_slice(row);
+        }
+        Self { lit, dist, ic, len }
+    }
+
+    /// The length part of the cost of a copy after `ins_code`'s inserts,
+    /// by length (see [`Self::len`]).
+    #[inline]
+    fn len_cost(&self, ins_code: u32) -> &[f32] {
+        &self.len[ins_code as usize * LEN_ROW..][..LEN_ROW]
     }
 }
 
@@ -211,29 +232,6 @@ fn command_cost(
     model.ic[ins_code as usize][copy_code as usize]
         + model.dist.get(dcode as usize)
         + dextra_bits as f32
-}
-
-/// Command bit cost for a copy reusing a recent distance (short code, no
-/// extra bits). `short_code` is the 0..=15 ring code.
-#[inline]
-fn repeat_command_cost(model: &CostModel, ins_code: u32, copy_code: u32, short_code: u32) -> f32 {
-    model.ic[ins_code as usize][copy_code as usize] + model.dist.get(short_code as usize)
-}
-
-/// Split the copy lengths `lo..=hi` into runs sharing a copy-length code:
-/// calls `f(code, first, last)` for each run, in increasing order.
-#[inline]
-fn for_each_copy_code(lo: usize, hi: usize, mut f: impl FnMut(u32, usize, usize)) {
-    let mut len = lo;
-    while len <= hi {
-        let (code, _, _) = copy_to_code(len as u32);
-        let end = match COPY_BASE.get(code as usize + 1) {
-            Some(&next) => (next as usize - 1).min(hi),
-            None => hi,
-        };
-        f(code, len, end);
-        len = end + 1;
-    }
 }
 
 /// The optimal parse's tables for one meta-block, kept from one block to
@@ -572,18 +570,17 @@ fn forward_dp(
                 if d <= 0 || d as usize > start + p || d as usize > max_dist {
                     continue;
                 }
-                *rl = match_len_at(data, start + p, d as usize)
+                let len = match_len_at(data, start + p, d as usize)
                     .min(MAX_MATCH)
                     .min(n - p);
+                if len >= MIN_MATCH {
+                    *rl = len;
+                }
             }
+            let rep_max = rep_len.iter().copied().max().unwrap_or(0);
             let cands = &cand[cand_off[p] as usize..cand_off[p + 1] as usize];
             let explicit_max = cands.last().map_or(0, |c| c.len());
-            let longest = rep_len
-                .iter()
-                .copied()
-                .max()
-                .unwrap_or(0)
-                .max(explicit_max.min(MAX_MATCH).min(n - p));
+            let longest = rep_max.max(explicit_max.min(MAX_MATCH).min(n - p));
             // A long copy is taken whole: each candidate is relaxed at its
             // full length only, and no copy starts inside the longest one.
             // Enumerating every length of every long candidate at every
@@ -609,26 +606,35 @@ fn forward_dp(
             // Longest length covered by repeat candidates whose distance
             // part costs at most `c`.
             let rep_cover = |c: f32| -> usize {
+                if rep_max == 0 {
+                    return 0;
+                }
                 (0..4)
                     .filter(|&k| rep_dist_cost[k] <= c)
                     .map(|k| rep_len[k])
                     .max()
                     .unwrap_or(0)
             };
+            let len_cost = model.len_cost(ins_code);
             let mut covered = MIN_MATCH - 1;
             for &k in &order {
                 let maxl = rep_len[k];
-                if maxl < MIN_MATCH || maxl <= covered {
+                if maxl <= covered {
                     continue;
                 }
-                let d = slots[k] as u32;
                 let first = if long { maxl } else { covered + 1 };
                 covered = maxl;
-                for_each_copy_code(first, maxl, |code, lo, hi| {
-                    let cost =
-                        copy_start_cost + repeat_command_cost(model, ins_code, code, k as u32);
-                    relax_band(nodes, p, lo, hi, cost, insert_len, d);
-                });
+                let base = copy_start_cost + rep_dist_cost[k];
+                relax_lens(
+                    nodes,
+                    p,
+                    first,
+                    maxl,
+                    base,
+                    len_cost,
+                    insert_len,
+                    slots[k] as u32,
+                );
             }
 
             // Explicit matches (precomputed). Candidates have strictly
@@ -670,11 +676,7 @@ fn forward_dp(
                     dist_cost = dist_cost.min(model.dist.get(sc as usize));
                 }
                 let base = copy_start_cost + dist_cost;
-                let ic = &model.ic[ins_code as usize];
-                for_each_copy_code(first, maxl, |code, lo, hi| {
-                    let cost = base + ic[code as usize];
-                    relax_band(nodes, p, lo, hi, cost, insert_len, c.dist);
-                });
+                relax_lens(nodes, p, first, maxl, base, len_cost, insert_len, c.dist);
             }
         }
 
@@ -730,19 +732,35 @@ fn ring_short_code(slots: &[i32; 4], dist: u32) -> Option<u32> {
     None
 }
 
-/// Relax the copies from `p` of every length in `lo..=hi`, all at
-/// distance `dist` and costing `cost`.
+/// Relax the copies from `p` of every length in `first..=last`, all at
+/// distance `dist`, costing `base` plus the length's part: `len_cost[len]`
+/// ([`CostModel::len_cost`]) below [`LONG_COPY`].
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn relax_band(
+fn relax_lens(
     nodes: &mut [Node],
     p: usize,
-    lo: usize,
-    hi: usize,
-    cost: f32,
+    first: usize,
+    last: usize,
+    base: f32,
+    len_cost: &[f32],
     insert_len: u32,
     dist: u32,
 ) {
-    for (len, nd) in (lo..).zip(&mut nodes[p + lo..=p + hi]) {
+    if last >= LONG_COPY {
+        // Only a long copy, taken whole.
+        debug_assert_eq!(first, last);
+        let (code, _, _) = copy_to_code(last as u32);
+        let cost = base + len_cost[LONG_COPY + code as usize];
+        relax_one(nodes, p, last, cost, insert_len, dist);
+        return;
+    }
+    for (len, (nd, &lc)) in (first..).zip(
+        nodes[p + first..=p + last]
+            .iter_mut()
+            .zip(&len_cost[first..=last]),
+    ) {
+        let cost = base + lc;
         if cost < nd.cost {
             *nd = Node {
                 cost,
@@ -751,6 +769,20 @@ fn relax_band(
                 dist,
             };
         }
+    }
+}
+
+/// Relax the copy of `len` bytes from `p`.
+#[inline]
+fn relax_one(nodes: &mut [Node], p: usize, len: usize, cost: f32, insert_len: u32, dist: u32) {
+    let nd = &mut nodes[p + len];
+    if cost < nd.cost {
+        *nd = Node {
+            cost,
+            insert_len,
+            copy: len as u32,
+            dist,
+        };
     }
 }
 
