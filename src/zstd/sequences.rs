@@ -675,122 +675,130 @@ fn run_batch<const MIXED_REPEATS: bool>(
     let mut pos = (x.pos - lo) as u32;
     let mut lit_pos = x.lit_pos as u32;
     let mut res = Ok(());
-    for _ in 0..batch {
-        // After a slide at most 7 bits of the window are used. The three
-        // state updates take at most 9 + 9 + 8 bits, so extra bits up to
-        // 64 - 7 - 26 = 31 in all fit the window with them; more (at most
-        // 31 + 16 + 16) take a second slide after the offset (31) and match
-        // length (16), which end by bit 54. A slide moves the window by at
-        // most 8 bytes, then 6.
-        slide(data, &mut bpos, &mut used, &mut window);
-        let of = &t[of_s & (TABLES_LEN - 1)];
-        let mle = &t[ml_s & (TABLES_LEN - 1)];
-        let lle = &t[ll_s & (TABLES_LEN - 1)];
-        // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
-        // match length, then literal length.
-        let offset_value = of
-            .base
-            .wrapping_add(rot_bits(window, &mut used, of.extra, t));
-        let ml = mle.base + rot_bits(window, &mut used, mle.extra, t);
-        if u32::from(of.extra) + u32::from(mle.extra) + u32::from(lle.extra) > 31 {
+    let mut left = batch;
+    // The common sequences — short literals, a short match at least 16
+    // bytes back, room for chunked copies — are done in an inner loop that
+    // calls nothing: everything else leaves it for the outer one. With no
+    // call in it, which would clobber the caller-saved registers, the
+    // inner loop keeps its state in registers.
+    'outer: while left > 0 {
+        let mut slow = None;
+        while left > 0 {
+            left -= 1;
+            // After a slide at most 7 bits of the window are used. The three
+            // state updates take at most 9 + 9 + 8 bits, so extra bits up to
+            // 64 - 7 - 26 = 31 in all fit the window with them; more (at most
+            // 31 + 16 + 16) take a second slide after the offset (31) and match
+            // length (16), which end by bit 54. A slide moves the window by at
+            // most 8 bytes, then 6.
             slide(data, &mut bpos, &mut used, &mut window);
-        }
-        let ll = lle.base + rot_bits(window, &mut used, lle.extra, t);
-        // Advance states: LL, ML, OF (RFC ordering). The bit counts are
-        // summed apart from the reads, which keeps the next slide's wait
-        // for them short.
-        let (nl, nm, no) = (u32::from(lle.nb), u32::from(mle.nb), u32::from(of.nb));
-        let rot = |r: u32, n: u8| window.rotate_left(r) as u32 & mask(t, n);
-        ll_s = usize::from(lle.next) + rot(used + nl, lle.nb) as usize;
-        ml_s = usize::from(mle.next) + rot(used + (nl + nm), mle.nb) as usize;
-        of_s = usize::from(of.next) + rot(used + (nl + nm + no), of.nb) as usize;
-        used += nl + nm + no;
-
-        // Repeat offsets (see `apply_offset`). Repeat codes select from
-        // `[r0, r1, r2, r0 - 1]`, one slot further along with no literals
-        // (a literal length is 0 just when its baseline is); the chosen
-        // offset moves to the front. (An offset value is at least 1: its
-        // baseline is `1 << code`.)
-        let offset = if MIXED_REPEATS {
-            // Where repeats and new offsets mix, which one comes next is
-            // as good as random: selects rather than branches. (A literal
-            // length is 0 just when its baseline is.)
-            (r0, r12) = select_offset(offset_value, lle.base == 0, r0, r12);
-            r0
-        } else if offset_value > 3 {
-            r12 = r12 << 32 | u64::from(r0);
-            r0 = offset_value - 3;
-            r0
-        } else {
-            let idx = offset_value
-                .wrapping_sub(1)
-                .wrapping_add(u32::from(ll == 0));
-            if idx != 0 {
-                let o = match idx {
-                    1 => r12 as u32,
-                    2 => (r12 >> 32) as u32,
-                    _ => r0.wrapping_sub(1),
-                };
-                r12 = if idx == 1 {
-                    r12 & !0xFFFF_FFFF | u64::from(r0)
-                } else {
-                    r12 << 32 | u64::from(r0)
-                };
-                r0 = o;
+            let of = &t[of_s & (TABLES_LEN - 1)];
+            let mle = &t[ml_s & (TABLES_LEN - 1)];
+            let lle = &t[ll_s & (TABLES_LEN - 1)];
+            // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
+            // match length, then literal length.
+            let offset_value = of
+                .base
+                .wrapping_add(rot_bits(window, &mut used, of.extra, t));
+            let ml = mle.base + rot_bits(window, &mut used, mle.extra, t);
+            if u32::from(of.extra) + u32::from(mle.extra) + u32::from(lle.extra) > 31 {
+                slide(data, &mut bpos, &mut used, &mut window);
             }
-            r0
-        };
+            let ll = lle.base + rot_bits(window, &mut used, lle.extra, t);
+            // Advance states: LL, ML, OF (RFC ordering). The bit counts are
+            // summed apart from the reads, which keeps the next slide's wait
+            // for them short.
+            let (nl, nm, no) = (u32::from(lle.nb), u32::from(mle.nb), u32::from(of.nb));
+            let rot = |r: u32, n: u8| window.rotate_left(r) as u32 & mask(t, n);
+            ll_s = usize::from(lle.next) + rot(used + nl, lle.nb) as usize;
+            ml_s = usize::from(mle.next) + rot(used + (nl + nm), mle.nb) as usize;
+            of_s = usize::from(of.next) + rot(used + (nl + nm + no), of.nb) as usize;
+            used += nl + nm + no;
 
-        // Checks, as in `Exec::sequence`; positions are relative to the
-        // view, which starts at or before the lowest byte a valid offset
-        // reaches, so `offset <= mstart` is the frame-start check.
-        let (ll, ml, offset) = (ll as usize, ml as usize, offset as usize);
-        let p = pos as usize;
-        let lp = lit_pos as usize;
-        let lit_next = lp + ll;
-        let mstart = p + ll;
-        let end = mstart + ml;
-        // `offset - 1 < min(max_offset, mstart)`: in the window, after the
-        // view's start, and not 0.
-        if lit_next > lit_end || offset.wrapping_sub(1) >= max_offset.min(mstart) {
-            res = Err(Error::Corrupt);
-            break;
-        }
-        if end <= wide {
-            // Literals: 16 bytes, or 32, through fixed-size views. With
-            // `wide + 32 <= view.len()`, `p <= end <= wide` and
-            // `lp <= lit_next <= lit_end`, the compiler drops most of their
-            // bounds checks.
-            // Short literals and matches are copied 32 bytes at a time
-            // whatever their length, rather than 16 or 32 on a branch that
-            // a mix of lengths keeps mispredicting.
-            let d = &mut view[p..p + 32];
-            let l = &literals[lp..lp + 32];
-            d.copy_from_slice(l);
-            if ll > 32 {
-                copy_literals_long(view, p, literals, lp, ll);
-            }
-            let src = mstart - offset;
-            if offset >= 16 && ml <= 32 {
-                // One view from the match's source to 32 bytes past its
-                // start. The first chunk never overlaps the bytes it reads;
-                // the second may read what the first wrote, which is what
-                // a match closer than 32 bytes repeats.
-                let w = &mut view[src..src + offset + 32];
-                chunk::<16>(w, 0, offset);
-                chunk::<16>(w, 16, offset + 16);
+            // Repeat offsets (see `apply_offset`). Repeat codes select from
+            // `[r0, r1, r2, r0 - 1]`, one slot further along with no literals
+            // (a literal length is 0 just when its baseline is); the chosen
+            // offset moves to the front. (An offset value is at least 1: its
+            // baseline is `1 << code`.)
+            let offset = if MIXED_REPEATS {
+                // Where repeats and new offsets mix, which one comes next is
+                // as good as random: selects rather than branches. (A literal
+                // length is 0 just when its baseline is.)
+                (r0, r12) = select_offset(offset_value, lle.base == 0, r0, r12);
+                r0
+            } else if offset_value > 3 {
+                r12 = r12 << 32 | u64::from(r0);
+                r0 = offset_value - 3;
+                r0
             } else {
-                copy_match_other(view, src, mstart, offset, ml);
+                let idx = offset_value
+                    .wrapping_sub(1)
+                    .wrapping_add(u32::from(ll == 0));
+                if idx != 0 {
+                    let o = match idx {
+                        1 => r12 as u32,
+                        2 => (r12 >> 32) as u32,
+                        _ => r0.wrapping_sub(1),
+                    };
+                    r12 = if idx == 1 {
+                        r12 & !0xFFFF_FFFF | u64::from(r0)
+                    } else {
+                        r12 << 32 | u64::from(r0)
+                    };
+                    r0 = o;
+                }
+                r0
+            };
+
+            // Checks, as in `Exec::sequence`; positions are relative to the
+            // view, which starts at or before the lowest byte a valid offset
+            // reaches, so `offset <= mstart` is the frame-start check.
+            let (ll, ml, offset) = (ll as usize, ml as usize, offset as usize);
+            let p = pos as usize;
+            let lp = lit_pos as usize;
+            let lit_next = lp + ll;
+            let mstart = p + ll;
+            let end = mstart + ml;
+            // `offset - 1 < min(max_offset, mstart)`: in the window, after the
+            // view's start, and not 0.
+            if lit_next > lit_end || offset.wrapping_sub(1) >= max_offset.min(mstart) {
+                res = Err(Error::Corrupt);
+                break 'outer;
             }
+            lit_pos = lit_next as u32;
+            pos = end as u32;
+            if end > wide || ll > 32 || offset < 16 || ml > 32 {
+                slow = Some((p, lp, ll, ml, offset));
+                break;
+            }
+            // Literals and match, 32 bytes each whatever their length, rather
+            // than 16 or 32 on a branch that a mix of lengths keeps
+            // mispredicting. With `wide + 32 <= view.len()`, `p <= end <= wide`
+            // and `lp <= lit_next <= lit_end`, the compiler drops most of the
+            // views' bounds checks.
+            view[p..p + 32].copy_from_slice(&literals[lp..lp + 32]);
+            // One view from the match's source to 32 bytes past its start. The
+            // first chunk never overlaps the bytes it reads; the second may read
+            // what the first wrote, which is what a match closer than 32 bytes
+            // repeats.
+            let src = mstart - offset;
+            let w = &mut view[src..src + offset + 32];
+            chunk::<16>(w, 0, offset);
+            chunk::<16>(w, 16, offset + 16);
+        }
+        let Some((p, lp, ll, ml, offset)) = slow else {
+            break;
+        };
+        let end = p + ll + ml;
+        if end <= wide {
+            copy_wide(view, p, literals, lp, ll, offset, ml);
         } else {
             if end > lim {
                 res = Err(Error::Corrupt);
                 break;
             }
-            copy_exact(view, p, &literals[lp..lit_next], offset, ml);
+            copy_exact(view, p, &literals[lp..lp + ll], offset, ml);
         }
-        lit_pos = lit_next as u32;
-        pos = end as u32;
     }
     *es = [ll_s, of_s, ml_s];
     *reps = [r0, r12 as u32, (r12 >> 32) as u32];
@@ -862,16 +870,21 @@ fn mask(t: &[SeqEntry; TABLES_LEN + MASKS], n: u8) -> u32 {
     t[TABLES_LEN + usize::from(n)].base
 }
 
-/// [`run_batch`]'s literal copies past the first 32 bytes, out of line.
+/// A sequence of [`run_batch`]'s other than the common ones, ending where
+/// it may be copied in chunks: its `ll` literals from `lits[lp..]` to
+/// `out[p..]`, then its match.
 #[inline(never)]
-fn copy_literals_long(out: &mut [u8], dst: usize, lits: &[u8], src: usize, n: usize) {
-    out[dst + 16..dst + n].copy_from_slice(&lits[src + 16..src + n]);
-}
-
-/// [`run_batch`]'s matches other than the common short ones, out of line.
-#[inline(never)]
-fn copy_match_other(out: &mut [u8], src: usize, dst: usize, offset: usize, n: usize) {
-    copy_match_wide_from(out, src, dst, offset, n);
+fn copy_wide(
+    out: &mut [u8],
+    p: usize,
+    lits: &[u8],
+    lp: usize,
+    ll: usize,
+    offset: usize,
+    ml: usize,
+) {
+    copy_literals_wide(out, p, lits, lp, ll);
+    copy_match_wide(out, p + ll, offset, ml);
 }
 
 /// The 8 bytes of `data` at `pos` as a little-endian word.
