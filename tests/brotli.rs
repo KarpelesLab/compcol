@@ -1000,21 +1000,27 @@ fn flush_full_makes_everything_fed_so_far_decodable() {
 }
 
 /// A flush as the very first call writes the stream header and an empty
-/// metadata meta-block (RFC 7932 §9.2), padded to a byte: WBITS `0`, ISLAST
-/// `0`, MNIBBLES `11`, reserved `0`, MSKIPBYTES `00`, LSB first.
+/// metadata meta-block (RFC 7932 §9.2), padded to a byte: WBITS (`1101`
+/// for the default 22: the input to come is unknown, so the configured
+/// window it is; `0` for 16), ISLAST `0`, MNIBBLES `11`, reserved `0`,
+/// MSKIPBYTES `00`, LSB first.
 #[test]
 fn flush_as_first_call() {
-    let mut enc = Encoder::new();
+    let mut enc = Encoder::new().with_window_bits(16);
     let mut wire = Vec::new();
     flush_now(&mut enc, Flush::Sync, 4096, &mut wire);
     assert_eq!(wire, [0x0c]);
+    let mut enc = Encoder::new();
+    let mut wire = Vec::new();
+    flush_now(&mut enc, Flush::Sync, 4096, &mut wire);
+    assert_eq!(wire, [0x6b, 0x00]);
     assert_eq!(decode_so_far(&wire, 4096), (Vec::new(), false));
 
     // Finished right away: a valid empty stream.
     let mut empty = enc.clone();
     let mut w = wire.clone();
     flush_finish(&mut empty, 4096, &mut w);
-    assert_eq!(w, [0x0c, 0x03]);
+    assert_eq!(w, [0x6b, 0x00, 0x03]);
     assert_eq!(decode_chunked(&w, 4096, 4096).unwrap(), b"");
 
     // Or carried on with.
@@ -1229,5 +1235,153 @@ fn stored_and_compressed_blocks_interleave() {
         assert!(decoded == input, "q{q}");
         let decoded = decode_chunked(&encoded, 997, 4096).unwrap();
         assert!(decoded == input, "q{q} chunked");
+    }
+}
+
+// ─── window ─────────────────────────────────────────────────────────────
+
+/// `WBITS` of a stream's header (RFC 7932 §9.1).
+fn stream_wbits(stream: &[u8]) -> u32 {
+    let bits = u16::from_le_bytes([stream[0], *stream.get(1).unwrap_or(&0)]) as u32;
+    if bits & 1 == 0 {
+        return 16;
+    }
+    match (bits >> 1) & 7 {
+        0 => match (bits >> 4) & 7 {
+            0 => 17,
+            m => 8 + m,
+        },
+        n => 17 + n,
+    }
+}
+
+/// Text-like input with repeats at every distance up to `reach`: lines
+/// drawn from a vocabulary, plus whole earlier stretches copied again.
+fn window_corpus(len: usize, reach: usize, seed: u32) -> Vec<u8> {
+    let mut s = seed;
+    let mut next = move || {
+        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        s >> 8
+    };
+    let words: Vec<&str> = "window meta-block distance copy literal tree bucket chain fn let mut"
+        .split(' ')
+        .chain(["self", "{", "}", "(", ");", "\n", "    "])
+        .collect();
+    let mut out = Vec::with_capacity(len);
+    while out.len() < len {
+        if out.len() > 4096 && next() % 8 == 0 {
+            let back = 1 + next() as usize % reach.min(out.len() - 1);
+            let n = (64 + next() as usize % 512).min(back);
+            let from = out.len() - back;
+            out.extend_from_within(from..from + n);
+        } else {
+            out.extend_from_slice(words[next() as usize % words.len()].as_bytes());
+            out.push(b' ');
+            if next() % 3 == 0 {
+                out.extend_from_slice(format!("{}", next() % 1000).as_bytes());
+            }
+        }
+    }
+    out.truncate(len);
+    out
+}
+
+/// Every window size round-trips at every quality across many meta-blocks
+/// fed in pieces, with copies reaching up to (and past) the window, and
+/// declares the window in its header.
+#[test]
+fn every_window_round_trips() {
+    let input = window_corpus(300_000, 200_000, 0x0123_4567);
+    for wbits in [10u8, 12, 15, 16, 17, 18, 22, 24] {
+        for quality in [0u8, 1, 3, 4, 6, 8, 9, 11] {
+            if quality >= 9 && !matches!(wbits, 10 | 17 | 22) {
+                continue;
+            }
+            let mut enc = Encoder::with_config(EncoderConfig { quality }).with_window_bits(wbits);
+            assert_eq!(enc.window_bits(), wbits);
+            let encoded = encode_chunked(&mut enc, &input, 10_007, 4096);
+            assert_eq!(stream_wbits(&encoded), wbits as u32, "q{quality} w{wbits}");
+            let decoded = decode_chunked(&encoded, 65_536, 65_536).unwrap();
+            assert!(decoded == input, "q{quality} w{wbits}");
+        }
+    }
+}
+
+/// Window bits outside RFC 7932's `10..=24` are clamped; the default is
+/// the reference encoder's 22.
+#[test]
+fn window_bits_are_clamped() {
+    assert_eq!(Encoder::new().window_bits(), 22);
+    assert_eq!(compcol::brotli::DEFAULT_WINDOW_BITS, 22);
+    assert_eq!(Encoder::new().with_window_bits(0).window_bits(), 10);
+    assert_eq!(Encoder::new().with_window_bits(25).window_bits(), 24);
+    assert_eq!(Encoder::new().with_window_bits(255).window_bits(), 24);
+}
+
+/// A stream whose whole input is known when its header is written (no
+/// flush before `finish`, at most 64 KiB) declares the smallest window
+/// that covers it, the one-bit `WBITS = 16` for anything up to 64 KiB −
+/// 16; a smaller configured window stays.
+#[test]
+fn whole_small_input_declares_a_small_window() {
+    let text = window_corpus(70_000, 10_000, 7);
+    for (n, wbits, want) in [
+        (0usize, 22u8, 16u32),
+        (1_000, 22, 16),
+        (65_520, 22, 16),
+        (65_521, 22, 17),
+        (65_536, 24, 17),
+        (65_537, 22, 22),
+        (1_000, 12, 12),
+        (60_000, 16, 16),
+        (65_536, 16, 16),
+    ] {
+        let input = &text[..n];
+        let mut enc = Encoder::new().with_window_bits(wbits);
+        let encoded = encode_chunked(&mut enc, input, 1 << 20, 4096);
+        assert_eq!(stream_wbits(&encoded), want, "n {n} w{wbits}");
+        assert!(decode_chunked(&encoded, 4096, 4096).unwrap() == input);
+    }
+}
+
+/// Copies reach across meta-blocks as far as the window: noise repeated
+/// 150 KiB later compresses to about half with the default window, and
+/// not at all with a 64 KiB one — at every quality (noise goes out in
+/// stored meta-blocks, which the finders still see).
+#[test]
+fn copies_reach_back_as_far_as_the_window() {
+    let noise = lcg_noise(150_000, 0xD15_7A2C);
+    let input = [&noise[..], &noise[..]].concat();
+    for quality in [0u8, 1, 4, 6, 9, 11] {
+        let far = encode_at_quality(&input, quality);
+        assert!(far.len() < 165_000, "q{quality}: {}", far.len());
+        assert!(decode_chunked(&far, 4096, 4096).unwrap() == input);
+        let mut enc = Encoder::with_config(EncoderConfig { quality }).with_window_bits(16);
+        let near = encode_chunked(&mut enc, &input, 4096, 4096);
+        assert!(near.len() > 295_000, "q{quality}: {}", near.len());
+        assert!(decode_chunked(&near, 4096, 4096).unwrap() == input);
+    }
+}
+
+/// After [`Flush::Full`] nothing copies from before it, after
+/// [`Flush::Sync`] it does.
+#[test]
+fn flush_full_cuts_the_window() {
+    let text = window_corpus(20_000, 5_000, 99);
+    for quality in [1u8, 6, 11] {
+        let mut sizes = Vec::new();
+        for mode in [Flush::Sync, Flush::Full] {
+            let mut enc = Encoder::with_config(EncoderConfig { quality });
+            let mut wire = Vec::new();
+            flush_feed(&mut enc, &text, 4096, &mut wire);
+            flush_now(&mut enc, mode, 4096, &mut wire);
+            let first = wire.len();
+            flush_feed(&mut enc, &text, 4096, &mut wire);
+            flush_finish(&mut enc, 4096, &mut wire);
+            let all = [&text[..], &text[..]].concat();
+            assert!(decode_chunked(&wire, 4096, 4096).unwrap() == all);
+            sizes.push(wire.len() - first);
+        }
+        assert!(sizes[0] * 10 < sizes[1], "q{quality}: {sizes:?}");
     }
 }

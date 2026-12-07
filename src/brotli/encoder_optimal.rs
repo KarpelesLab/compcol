@@ -260,16 +260,19 @@ fn dist_ring_at(nodes: &[Node], mut pos: usize, out: &mut [u32; 4]) {
 /// can fall back to the greedy parse.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimal_parse(
-    payload: &[u8],
+    data: &[u8],
+    start: usize,
     tree: &mut TreeFinder,
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
+    max_dist: usize,
     ring_start: DistRing,
     iterations: u32,
     finder: FinderParams,
     cmds: &mut Vec<Command>,
     insert_pool: &mut Vec<Vec<u8>>,
 ) {
+    let payload = &data[start..];
     let n = payload.len();
     if n == 0 {
         return;
@@ -281,15 +284,25 @@ pub(crate) fn optimal_parse(
     // hash chains as we go. The candidates don't change between passes (only
     // the cost model does), so caching them makes the extra iterations
     // nearly free — the per-pass work is just the DP relaxation.
-    tree.reset();
-    let cache = MatchCache::build(payload, tree, dict_index, prev_total_out, use_dict, finder);
+    let cache = MatchCache::build(
+        data,
+        start,
+        tree,
+        dict_index,
+        prev_total_out,
+        max_dist,
+        use_dict,
+        finder,
+    );
 
     let mut model = CostModel::estimate(payload);
     let mut nodes: Vec<Node> = vec![Node::INF; n + 1];
 
     let passes = iterations.max(1);
     for iter in 0..passes {
-        forward_dp(payload, &cache, ring_start, &model, &mut nodes);
+        forward_dp(
+            data, start, max_dist, &cache, ring_start, &model, &mut nodes,
+        );
         if !nodes[n].cost.is_finite() {
             cmds.clear();
             return;
@@ -330,14 +343,18 @@ struct MatchCache {
 }
 
 impl MatchCache {
+    #[allow(clippy::too_many_arguments)]
     fn build(
-        payload: &[u8],
+        data: &[u8],
+        start: usize,
         tree: &mut TreeFinder,
         dict_index: Option<&DictIndex>,
         prev_total_out: u64,
+        max_dist: usize,
         use_dict: bool,
         finder: FinderParams,
     ) -> Self {
+        let payload = &data[start..];
         let n = payload.len();
         let mut cand: Vec<(u32, u32)> = Vec::with_capacity(n);
         let mut cand_dcode: Vec<(u32, u32)> = Vec::with_capacity(n);
@@ -347,8 +364,7 @@ impl MatchCache {
         let mut buf = [(0u32, 0u32); 16];
         for p in 0..n {
             cand_off.push(cand.len() as u32);
-            let cnt =
-                tree.insert_and_find(payload, p, finder.nice_match, finder.max_chain, &mut buf);
+            let cnt = tree.insert_and_find(data, start + p, finder.max_chain, &mut buf);
             for &(clen, cdist) in &buf[..cnt] {
                 if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
                     cand.push((clen, cdist));
@@ -359,6 +375,7 @@ impl MatchCache {
                 payload,
                 dict_index,
                 prev_total_out,
+                max_dist,
                 use_dict,
                 p,
             ));
@@ -389,6 +406,7 @@ fn dict_candidate(
     payload: &[u8],
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
+    max_dist: usize,
     use_dict: bool,
     p: usize,
 ) -> Option<DictCand> {
@@ -398,7 +416,7 @@ fn dict_candidate(
     }
     let dm = encoder_dict::find_dict_match(dict_index?, payload, p, 4)?;
     let total_out_at_pos: u64 = prev_total_out + p as u64;
-    let max_dist: u64 = core::cmp::min((1u64 << 16) - 16, total_out_at_pos);
+    let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
     let wl = dm.word_len as usize;
     let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[wl] as u32;
     let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
@@ -425,12 +443,15 @@ fn dict_candidate(
 /// One forward DP pass: fill `nodes[1..=n]` with least-cost arrivals,
 /// using the precomputed match cache.
 fn forward_dp(
-    payload: &[u8],
+    data: &[u8],
+    start: usize,
+    max_dist: usize,
     cache: &MatchCache,
     ring_start: DistRing,
     model: &CostModel,
     nodes: &mut [Node],
 ) {
+    let payload = &data[start..];
     let n = payload.len();
     for node in nodes.iter_mut() {
         *node = Node::INF;
@@ -505,10 +526,10 @@ fn forward_dp(
             let mut rep_len = [0usize; 4];
             for (k, rl) in rep_len.iter_mut().enumerate() {
                 let d = ring_get(k);
-                if d == 0 || d as usize > p {
+                if d == 0 || d as usize > start + p || d as usize > max_dist {
                     continue;
                 }
-                *rl = match_len_at(payload, p, d as usize)
+                *rl = match_len_at(data, start + p, d as usize)
                     .min(MAX_MATCH)
                     .min(n - p);
             }

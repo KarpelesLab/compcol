@@ -1,23 +1,30 @@
 //! LZ77 match finders used by the brotli encoder: hash chains
-//! ([`MatchFinder`]) for the low tiers and the optimal parse, and small
-//! fixed-size hash buckets ([`BucketFinder`]) for the middle tiers.
+//! ([`MatchFinder`]) for the low tiers, small fixed-size hash buckets
+//! ([`BucketFinder`]) for the middle tiers, and a binary tree
+//! ([`TreeFinder`]) for the optimal parse of the top tiers.
 //!
-//! Same shape as the deflate encoder's match finder
-//! (`crate::deflate::lz77`) but parameterised for brotli: minimum match
-//! length 4 (deflate uses 3 to stay competitive at small windows;
-//! brotli's minimum copy code is `2`, but back-references below 4 bytes
-//! rarely beat encoding them as literals so we set our floor at 4),
-//! and the maximum match length is capped by the largest representable
-//! copy length 2118 + 2^24 — well above anything we'd find in a 16 KiB
-//! search window.
+//! The minimum match length is 4: brotli's shortest copy is 2 bytes, but
+//! back-references below 4 bytes rarely beat coding them as literals.
 //!
-//! The window size is fixed at 64 KiB (WBITS=16, max-back-distance =
-//! 65520) to match the encoder's choice of stream header.
+//! # Positions and the window
 //!
-//! The match-finder's `MAX_CHAIN` (chain depth) and `NICE_MATCH` (early
-//! exit threshold) are not compile-time constants — they're supplied by
-//! the caller as a `FinderParams` and ultimately driven by the encoder's
-//! quality knob.
+//! The encoder keeps the bytes it has already compressed — as much of
+//! them as the window (`WBITS`, RFC 7932 §9.1) lets a copy reach — in
+//! front of the block it is compressing, in one buffer, and hands every
+//! finder that buffer and a position in it. The finders persist across
+//! meta-blocks, so a match can reach into earlier ones.
+//!
+//! Every so often the encoder drops the front of the buffer. So that this
+//! costs nothing, the finders record *stream positions* — the buffer
+//! position plus `base`, the number of bytes dropped so far — as `u32`,
+//! and turn a recorded position into a distance by subtracting it from
+//! the current stream position. A recorded position that has left the
+//! buffer, an empty slot ([`NIL`]) and one farther back than the window
+//! allows all come out farther than the current buffer position or the
+//! window, and are ignored, so nothing has to be rewritten when the buffer
+//! moves. `base` stays below 2^31 (the finder forgets everything when it
+//! would pass that, once per 2 GiB of input), so the subtraction never
+//! wraps around onto a live position.
 
 use alloc::boxed::Box;
 
@@ -27,21 +34,30 @@ pub(crate) const MIN_MATCH: usize = 4;
 
 /// Maximum match length we'll search for. Capped well below the
 /// largest representable copy length (`COPY_BASE[23] + 2^24 ≈ 16M`)
-/// to keep the inner loop fast on long matches; in practice 4096 is
-/// plenty for our window size.
+/// to keep the inner loop fast on long matches.
 pub(crate) const MAX_MATCH: usize = 4096;
 
-/// Maximum back-distance the encoder will consider (matches WBITS=16
-/// less the 16-byte safety margin from §9.1).
-pub(crate) const WINDOW_SIZE: usize = 65_520;
-
-const HASH_BITS: u32 = 15;
-const HASH_SIZE: usize = 1 << HASH_BITS;
+/// Empty slot of a hash head, chain link or tree child.
 const NIL: u32 = u32::MAX;
 
-/// Per-block buffer size — at most this many positions are tracked at
-/// once. The encoder feeds a fresh `MatchFinder` per meta-block.
-pub(crate) const BUFFER_SIZE: usize = 65_536;
+/// `base` is not allowed to reach this: see the module docs.
+const BASE_LIMIT: usize = 1 << 31;
+
+/// Longest distance a copy may have in a stream whose header says
+/// `wbits` (RFC 7932 §9.1: the window size less 16).
+pub(crate) const fn max_distance(wbits: u32) -> usize {
+    (1usize << wbits) - 16
+}
+
+/// Distance from the stream position `sp` back to the recorded stream
+/// position `rec`, if that is a valid copy source for buffer position
+/// `pos`: at least 1 and at most `limit` (the window) and `pos` (the
+/// buffer start) back.
+#[inline(always)]
+fn distance(sp: u32, rec: u32, pos: usize, limit: usize) -> Option<usize> {
+    let dist = sp.wrapping_sub(rec) as usize;
+    (dist.wrapping_sub(1) < limit.min(pos)).then_some(dist)
+}
 
 /// Tuning knobs for the hash-chain probe. Lower numbers go faster and
 /// produce larger output; higher numbers walk deeper and find longer
@@ -64,71 +80,107 @@ pub(crate) struct FinderParams {
     pub bucket_ways: usize,
 }
 
+/// Hash chains: a head per hash of four bytes, and a link per position to
+/// the previous position with the same hash. The links live in a ring of
+/// `2^chain_bits` entries indexed by stream position, so a chain can only
+/// be followed back that far; that bounds the reach of this finder to
+/// `min(window, ring)`, with memory proportional to the ring.
 pub(crate) struct MatchFinder {
-    head: Box<[u32; HASH_SIZE]>,
-    prev: Box<[u32; BUFFER_SIZE]>,
+    head: Box<[u32]>,
+    prev: Box<[u32]>,
+    hash_shift: u32,
+    /// `prev.len() - 1`.
+    mask: usize,
+    /// Farthest distance reported: the window, or less than the ring.
+    max_dist: usize,
+    base: u32,
 }
 
 impl MatchFinder {
-    pub(crate) fn new() -> Self {
+    /// A finder reaching at most `max_dist` back, with `2^hash_bits`
+    /// hash heads and `2^chain_bits` chain links.
+    pub(crate) fn new(max_dist: usize, hash_bits: u32, chain_bits: u32) -> Self {
+        let ring = 1usize << chain_bits;
         Self {
-            head: Box::new([NIL; HASH_SIZE]),
-            prev: Box::new([NIL; BUFFER_SIZE]),
+            head: alloc::vec![NIL; 1 << hash_bits].into_boxed_slice(),
+            prev: alloc::vec![NIL; ring].into_boxed_slice(),
+            hash_shift: 32 - hash_bits,
+            mask: ring - 1,
+            max_dist: max_dist.min(ring - 1),
+            base: 0,
         }
     }
 
-    /// Reset the hash chains in place — cheaper than re-allocating a
-    /// fresh `MatchFinder` between meta-blocks. (Only `head` needs to
-    /// be cleared; `prev[pos]` is written before it is read.)
+    /// Forget every position. (Only the heads need clearing: a link is
+    /// written before it can be reached.)
     pub(crate) fn reset(&mut self) {
-        // Zeroing 32K * 4 = 128 KiB through `fill` lowers to a tight
-        // memset; cheaper than re-allocating the boxes.
         self.head.fill(NIL);
     }
 
-    /// Quick greedy LZ77 pass over `buffer` with a single candidate per
-    /// hash bucket: returns whether the matches it finds cover more than
-    /// `limit` bytes. Used to rule out incompressible blocks cheaply; it
-    /// leaves the finder reset.
-    pub(crate) fn match_bytes_exceed(&mut self, buffer: &[u8], limit: usize) -> bool {
-        self.reset();
-        let n = buffer.len();
-        let mut covered = 0usize;
-        let mut pos = 0usize;
-        let mut exceeded = false;
-        while pos + 8 <= n.min(BUFFER_SIZE) {
-            let idx = hash4_at(buffer, pos) as usize & (HASH_SIZE - 1);
-            let cand = self.head[idx];
-            self.head[idx] = pos as u32;
-            if cand != NIL && pos - cand as usize <= WINDOW_SIZE {
-                let len = match_len_at(buffer, pos, pos - cand as usize);
-                if len >= MIN_MATCH {
-                    covered += len;
-                    if covered > limit {
-                        exceeded = true;
-                        break;
-                    }
-                    pos += len;
-                    continue;
-                }
+    /// The caller dropped the first `n` bytes of the buffer.
+    pub(crate) fn advance(&mut self, n: usize) {
+        match advance_base(self.base, n) {
+            Some(b) => self.base = b,
+            None => {
+                self.reset();
+                self.base = 0;
             }
-            pos += 1;
         }
-        self.reset();
-        exceeded
+    }
+
+    #[inline(always)]
+    fn hash(&self, buffer: &[u8], pos: usize) -> usize {
+        let b = &buffer[pos..pos + 4];
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        (v.wrapping_mul(0x9E37_79B1) >> self.hash_shift) as usize
     }
 
     /// Splice position `pos` into the hash chain for the 4 bytes at
     /// `buffer[pos..pos+4]`.
     #[inline]
     pub(crate) fn insert(&mut self, buffer: &[u8], pos: usize) {
-        if pos + 4 > buffer.len() || pos >= BUFFER_SIZE {
+        if pos + 4 > buffer.len() {
             return;
         }
-        let h = hash4_at(buffer, pos);
-        let idx = (h as usize) & (HASH_SIZE - 1);
-        self.prev[pos] = self.head[idx];
-        self.head[idx] = pos as u32;
+        let idx = self.hash(buffer, pos);
+        let sp = pos as u32 + self.base;
+        self.prev[sp as usize & self.mask] = self.head[idx];
+        self.head[idx] = sp;
+    }
+
+    /// The first candidate of `pos`'s chain, past `pos` itself.
+    #[inline(always)]
+    fn chain_start(&self, buffer: &[u8], pos: usize, sp: u32) -> u32 {
+        let cur = self.head[self.hash(buffer, pos)];
+        if cur == sp {
+            self.prev[sp as usize & self.mask]
+        } else {
+            cur
+        }
+    }
+
+    /// Length of the longest match at `pos` among the first `steps`
+    /// candidates of its chain, without recording `pos`.
+    pub(crate) fn probe(&self, buffer: &[u8], pos: usize, steps: usize) -> usize {
+        if pos + MIN_MATCH > buffer.len() {
+            return 0;
+        }
+        let max_len = MAX_MATCH.min(buffer.len() - pos);
+        let sp = pos as u32 + self.base;
+        let mut cur = self.chain_start(buffer, pos, sp);
+        let mut best = 0;
+        for _ in 0..steps {
+            let Some(dist) = distance(sp, cur, pos, self.max_dist) else {
+                break;
+            };
+            let c = pos - dist;
+            best = best.max(common_prefix(
+                &buffer[c..c + max_len],
+                &buffer[pos..pos + max_len],
+            ));
+            cur = self.prev[cur as usize & self.mask];
+        }
+        best
     }
 
     /// Find the longest prior occurrence of the bytes starting at `pos`.
@@ -143,124 +195,35 @@ impl MatchFinder {
         if pos + MIN_MATCH > buf_len {
             return None;
         }
-        let h = hash4_at(buffer, pos);
-        let idx = (h as usize) & (HASH_SIZE - 1);
-
-        let max_dist = WINDOW_SIZE.min(pos);
         let max_len = MAX_MATCH.min(buf_len - pos);
-        if max_len < MIN_MATCH {
-            return None;
-        }
-        // Cap nice_match so the inner compare loop bails at the slice
-        // end without needing a per-iteration bounds check on the tail.
         let nice = params.nice_match.min(max_len);
-        let chain_cap = params.max_chain;
-        // Slice view starting at `pos` — lets LLVM hoist a single
-        // bounds check covering the whole comparison loop.
         let target = &buffer[pos..pos + max_len];
+        let sp = pos as u32 + self.base;
 
         let mut best_len: usize = 0;
         let mut best_dist: usize = 0;
-
-        // Track the byte at `target[best_len]` separately so the
-        // "tail byte mismatch" fast path is a single byte compare with
-        // no slice indexing.
-        let mut best_tail: u8 = 0;
-
-        let prev = &self.prev[..];
-        let head = &self.head[..];
-        let mut cur = head[idx];
+        let mut cur = self.chain_start(buffer, pos, sp);
         let mut steps = 0usize;
-        while cur != NIL && steps < chain_cap {
-            let cur_pos = cur as usize;
-            if cur_pos >= pos {
-                // Stale chain entry (overran us); just keep walking.
-                cur = prev[cur_pos];
-                steps += 1;
-                continue;
-            }
-            let dist = pos - cur_pos;
-            if dist > max_dist {
+        while steps < params.max_chain {
+            let Some(dist) = distance(sp, cur, pos, self.max_dist) else {
                 break;
-            }
-
-            // Fast reject: if we already have a match of length `best_len`,
-            // the new candidate must match at least `target[best_len]` to
-            // be a longer match.
-            if best_len > 0 && buffer[cur_pos + best_len] != best_tail {
-                cur = prev[cur_pos];
-                steps += 1;
-                continue;
-            }
-
-            // Compare candidate (`buffer[cur_pos..]`) against `target`.
-            // `target` has length `max_len`, and the worst-case read is
-            // `cur_pos + max_len - 1` < `pos + max_len` ≤ `buf_len`
-            // so the candidate slice is also in-bounds.
-            let cand = &buffer[cur_pos..cur_pos + max_len];
-            let mut len = 0usize;
-            // Unrolled 4-byte compare: hot text strides 4 bytes per
-            // iteration on average. Each `<8>` LLVM lowers to a single
-            // 64-bit load + xor + tzcnt on x86-64; well beyond a
-            // bytewise compare's reach.
-            while len + 8 <= max_len {
-                // Read 8 bytes from each side; xor; first mismatch byte
-                // is `tz/8`. We rely on slice access here so LLVM can
-                // emit unaligned loads without an unsafe cast.
-                let a = u64::from_le_bytes([
-                    cand[len],
-                    cand[len + 1],
-                    cand[len + 2],
-                    cand[len + 3],
-                    cand[len + 4],
-                    cand[len + 5],
-                    cand[len + 6],
-                    cand[len + 7],
-                ]);
-                let b = u64::from_le_bytes([
-                    target[len],
-                    target[len + 1],
-                    target[len + 2],
-                    target[len + 3],
-                    target[len + 4],
-                    target[len + 5],
-                    target[len + 6],
-                    target[len + 7],
-                ]);
-                let diff = a ^ b;
-                if diff != 0 {
-                    len += (diff.trailing_zeros() / 8) as usize;
-                    break;
-                }
-                len += 8;
-            }
-            // Tail (< 8 bytes remaining).
-            while len < max_len && cand[len] == target[len] {
-                len += 1;
-            }
-
-            if len >= MIN_MATCH && len > best_len {
-                best_len = len;
-                best_dist = dist;
-                if best_len >= nice {
-                    break;
-                }
-                // Refresh the tail byte for the next iteration's fast
-                // reject. `best_len < max_len` here because nice ≤ max_len
-                // and we would have broken otherwise.
-                if best_len < max_len {
-                    best_tail = target[best_len];
+            };
+            let cand_pos = pos - dist;
+            // A longer match must match the byte at `best_len` too.
+            if best_len == 0 || buffer[cand_pos + best_len] == target[best_len] {
+                let len = common_prefix(&buffer[cand_pos..cand_pos + max_len], target);
+                if len >= MIN_MATCH && len > best_len {
+                    best_len = len;
+                    best_dist = dist;
+                    if best_len >= nice {
+                        break;
+                    }
                 }
             }
-            cur = prev[cur_pos];
+            cur = self.prev[cur as usize & self.mask];
             steps += 1;
         }
-
-        if best_len >= MIN_MATCH {
-            Some((best_len, best_dist))
-        } else {
-            None
-        }
+        (best_len >= MIN_MATCH).then_some((best_len, best_dist))
     }
 
     /// Cost-aware variant of [`find_match`]. Instead of returning the
@@ -273,12 +236,7 @@ impl MatchFinder {
     ///
     /// where `distance_cost ≈ floor(log2(dist))` charges far distances for
     /// their extra bits. This makes the finder prefer a slightly shorter
-    /// but much closer match when the closer distance is cheaper to code —
-    /// the dominant cost in our output is distance extra bits, so trading a
-    /// byte of length for a far smaller distance is frequently a net win.
-    ///
-    /// `VALUE_PER_BYTE` is tuned so a one-byte length sacrifice is accepted
-    /// only when it saves at least that many distance bits.
+    /// but much closer match when the closer distance is cheaper to code.
     pub(crate) fn find_match_cost(
         &self,
         buffer: &[u8],
@@ -290,146 +248,132 @@ impl MatchFinder {
         if pos + MIN_MATCH > buf_len {
             return None;
         }
-        let h = hash4_at(buffer, pos);
-        let idx = (h as usize) & (HASH_SIZE - 1);
-
-        let max_dist = WINDOW_SIZE.min(pos);
         let max_len = MAX_MATCH.min(buf_len - pos);
-        if max_len < MIN_MATCH {
-            return None;
-        }
         let nice = params.nice_match.min(max_len);
-        let chain_cap = params.max_chain;
         let target = &buffer[pos..pos + max_len];
+        let sp = pos as u32 + self.base;
 
         let mut best_len: usize = 0;
         let mut best_dist: usize = 0;
         let mut best_gain: i64 = i64::MIN;
-
-        let prev = &self.prev[..];
-        let head = &self.head[..];
-        let mut cur = head[idx];
+        let mut cur = self.chain_start(buffer, pos, sp);
         let mut steps = 0usize;
-        while cur != NIL && steps < chain_cap {
-            let cur_pos = cur as usize;
-            if cur_pos >= pos {
-                cur = prev[cur_pos];
-                steps += 1;
-                continue;
-            }
-            let dist = pos - cur_pos;
-            if dist > max_dist {
+        while steps < params.max_chain {
+            let Some(dist) = distance(sp, cur, pos, self.max_dist) else {
+                break;
+            };
+            let cand_pos = pos - dist;
+            // The chain runs newest first, so this candidate is no closer
+            // than the incumbent: it can only win by being longer.
+            if best_len >= max_len {
                 break;
             }
-            // Cheap reject: the chain runs newest first, so this candidate
-            // is no closer than the incumbent and costs at least as many
-            // distance bits; it can only have a higher gain by being
-            // longer, i.e. by matching the byte at `best_len`.
-            if best_len > 0 {
-                if best_len >= max_len {
-                    break;
-                }
-                if buffer[cur_pos + best_len] != target[best_len] {
-                    cur = prev[cur_pos];
-                    steps += 1;
-                    continue;
-                }
-            }
-            let cand = &buffer[cur_pos..cur_pos + max_len];
-            let mut len = 0usize;
-            while len + 8 <= max_len {
-                let a = u64::from_le_bytes([
-                    cand[len],
-                    cand[len + 1],
-                    cand[len + 2],
-                    cand[len + 3],
-                    cand[len + 4],
-                    cand[len + 5],
-                    cand[len + 6],
-                    cand[len + 7],
-                ]);
-                let b = u64::from_le_bytes([
-                    target[len],
-                    target[len + 1],
-                    target[len + 2],
-                    target[len + 3],
-                    target[len + 4],
-                    target[len + 5],
-                    target[len + 6],
-                    target[len + 7],
-                ]);
-                let diff = a ^ b;
-                if diff != 0 {
-                    len += (diff.trailing_zeros() / 8) as usize;
-                    break;
-                }
-                len += 8;
-            }
-            while len < max_len && cand[len] == target[len] {
-                len += 1;
-            }
-
-            if len >= MIN_MATCH {
-                let dist_cost = 32 - (dist as u32).leading_zeros(); // ≈ log2(dist)+1
-                let gain = len as i64 * VALUE_PER_BYTE - dist_cost as i64;
-                if gain > best_gain {
-                    best_gain = gain;
-                    best_len = len;
-                    best_dist = dist;
-                    // Stop once we have a long-enough match at this (closest
-                    // so far) distance; deeper chain entries are strictly
-                    // farther, so they can only win with extra length, which
-                    // is rare past `nice`.
-                    if len >= nice {
-                        break;
+            if best_len == 0 || buffer[cand_pos + best_len] == target[best_len] {
+                let len = common_prefix(&buffer[cand_pos..cand_pos + max_len], target);
+                if len >= MIN_MATCH {
+                    let gain = len as i64 * VALUE_PER_BYTE - dist_bits(dist);
+                    if gain > best_gain {
+                        best_gain = gain;
+                        best_len = len;
+                        best_dist = dist;
+                        if len >= nice {
+                            break;
+                        }
                     }
                 }
             }
-            cur = prev[cur_pos];
+            cur = self.prev[cur as usize & self.mask];
             steps += 1;
         }
-
-        if best_len >= MIN_MATCH {
-            Some((best_len, best_dist))
-        } else {
-            None
-        }
+        (best_len >= MIN_MATCH).then_some((best_len, best_dist))
     }
 }
 
-/// log2 of the number of buckets in a [`BucketFinder`].
-const BUCKET_BITS: u32 = 12;
-const BUCKETS: usize = 1 << BUCKET_BITS;
+/// `base + n`, or `None` when that reaches [`BASE_LIMIT`] and the finder
+/// has to start over.
+#[inline]
+fn advance_base(base: u32, n: usize) -> Option<u32> {
+    let b = base as usize + n;
+    (b < BASE_LIMIT).then_some(b as u32)
+}
+
+/// Bit length of `dist`, ≈ the extra bits of its distance code.
+#[inline(always)]
+fn dist_bits(dist: usize) -> i64 {
+    (usize::BITS - dist.leading_zeros()) as i64
+}
+
+/// Quick greedy LZ77 pass over `block` alone with a single candidate per
+/// hash bucket (`table`, `2^15` entries, overwritten): whether the matches
+/// it finds cover more than `limit` bytes. Used to rule out incompressible
+/// blocks cheaply.
+pub(crate) fn block_match_bytes_exceed(block: &[u8], limit: usize, table: &mut [u32]) -> bool {
+    const BITS: u32 = 15;
+    debug_assert_eq!(table.len(), 1 << BITS);
+    table.fill(NIL);
+    let n = block.len();
+    let mut covered = 0usize;
+    let mut pos = 0usize;
+    while pos + 8 <= n {
+        let b = &block[pos..pos + 4];
+        let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let idx = (v.wrapping_mul(0x9E37_79B1) >> (32 - BITS)) as usize;
+        let cand = table[idx];
+        table[idx] = pos as u32;
+        if cand != NIL {
+            let len = match_len_at(block, pos, pos - cand as usize);
+            if len >= MIN_MATCH {
+                covered += len;
+                if covered > limit {
+                    return true;
+                }
+                pos += len;
+                continue;
+            }
+        }
+        pos += 1;
+    }
+    false
+}
 
 /// Match finder for the middle qualities: each hash bucket keeps the
 /// positions of its last `ways` insertions in a small ring, so a probe
 /// reads one short contiguous run of candidates (newest first) instead of
 /// chasing a linked chain through memory.
-///
-/// Positions are stored as `u16`: a block holds at most [`BUFFER_SIZE`]
-/// (= 2^16) positions.
 pub(crate) struct BucketFinder {
-    /// `BUCKETS * ways` positions; bucket `b` is `slots[b * ways..][..ways]`.
-    slots: Box<[u16]>,
+    /// `2^bits * ways` stream positions; bucket `b` is
+    /// `slots[b * ways..][..ways]`.
+    slots: Box<[u32]>,
     /// Insertions into each bucket since the last reset (wrapping; only
     /// `min(count, ways)` and `count % ways` matter).
     count: Box<[u32]>,
     ways: usize,
+    shift: u32,
+    max_dist: usize,
+    base: u32,
 }
 
 impl BucketFinder {
-    /// `ways` is rounded up to a power of two in `1..=128`.
-    pub(crate) fn new(ways: usize) -> Self {
+    /// `ways` is rounded up to a power of two in `1..=128`; there are
+    /// `2^bits` buckets; matches reach at most `max_dist` back.
+    pub(crate) fn new(ways: usize, bits: u32, max_dist: usize) -> Self {
         let ways = ways.clamp(1, 128).next_power_of_two();
         Self {
-            slots: alloc::vec![0u16; BUCKETS * ways].into_boxed_slice(),
-            count: alloc::vec![0u32; BUCKETS].into_boxed_slice(),
+            slots: alloc::vec![NIL; ways << bits].into_boxed_slice(),
+            count: alloc::vec![0u32; 1 << bits].into_boxed_slice(),
             ways,
+            shift: 32 - bits,
+            max_dist,
+            base: 0,
         }
     }
 
-    pub(crate) fn ways(&self) -> usize {
-        self.ways
+    /// Whether this finder has the given shape (else the caller builds a
+    /// new one).
+    pub(crate) fn fits(&self, ways: usize, bits: u32, max_dist: usize) -> bool {
+        self.ways == ways.clamp(1, 128).next_power_of_two()
+            && self.shift == 32 - bits
+            && self.max_dist == max_dist
     }
 
     /// Forget every position (stale slots are never read: `count` says how
@@ -438,23 +382,60 @@ impl BucketFinder {
         self.count.fill(0);
     }
 
+    /// The caller dropped the first `n` bytes of the buffer.
+    pub(crate) fn advance(&mut self, n: usize) {
+        match advance_base(self.base, n) {
+            Some(b) => self.base = b,
+            None => {
+                self.reset();
+                self.base = 0;
+            }
+        }
+    }
+
     #[inline(always)]
-    fn bucket(buffer: &[u8], pos: usize) -> usize {
+    fn bucket(&self, buffer: &[u8], pos: usize) -> usize {
         let b = &buffer[pos..pos + 4];
         let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        (v.wrapping_mul(0x1E35_A7BD) >> (32 - BUCKET_BITS)) as usize
+        (v.wrapping_mul(0x1E35_A7BD) >> self.shift) as usize
     }
 
     /// Record position `pos` (no-op too close to the end to hash).
     #[inline]
     pub(crate) fn insert(&mut self, buffer: &[u8], pos: usize) {
-        if pos + 4 > buffer.len() || pos >= BUFFER_SIZE {
+        if pos + 4 > buffer.len() {
             return;
         }
-        let b = Self::bucket(buffer, pos);
+        let b = self.bucket(buffer, pos);
         let n = self.count[b];
         self.count[b] = n.wrapping_add(1);
-        self.slots[b * self.ways + (n as usize & (self.ways - 1))] = pos as u16;
+        self.slots[b * self.ways + (n as usize & (self.ways - 1))] = pos as u32 + self.base;
+    }
+
+    /// Length of the longest match at `pos` among its bucket's
+    /// candidates, without recording `pos`.
+    pub(crate) fn probe(&self, buffer: &[u8], pos: usize) -> usize {
+        if pos + MIN_MATCH > buffer.len() {
+            return 0;
+        }
+        let max_len = MAX_MATCH.min(buffer.len() - pos);
+        let b = self.bucket(buffer, pos);
+        let n = self.count[b] as usize;
+        let ways = self.ways;
+        let sp = pos as u32 + self.base;
+        let mut best = 0;
+        for i in 0..n.min(ways) {
+            let rec = self.slots[b * ways + ((n - 1 - i) & (ways - 1))];
+            let Some(dist) = distance(sp, rec, pos, self.max_dist) else {
+                break;
+            };
+            let c = pos - dist;
+            best = best.max(common_prefix(
+                &buffer[c..c + max_len],
+                &buffer[pos..pos + max_len],
+            ));
+        }
+        best
     }
 
     /// Same selection as [`MatchFinder::find_match_cost`] — the match with
@@ -469,16 +450,17 @@ impl BucketFinder {
     ) -> Option<(usize, usize)> {
         const VALUE_PER_BYTE: i64 = 3;
         let buf_len = buffer.len();
-        if pos + MIN_MATCH > buf_len || pos >= BUFFER_SIZE {
+        if pos + MIN_MATCH > buf_len {
             return None;
         }
         let max_len = MAX_MATCH.min(buf_len - pos);
         let nice = params.nice_match.min(max_len);
         let target = &buffer[pos..pos + max_len];
-        let b = Self::bucket(buffer, pos);
+        let b = self.bucket(buffer, pos);
         let n = self.count[b] as usize;
         let ways = self.ways;
         let bucket = &self.slots[b * ways..(b + 1) * ways];
+        let sp = pos as u32 + self.base;
         // The newest entry is `pos` itself; walk the older ones newest
         // first, so distances only grow.
         let live = n.min(ways);
@@ -486,22 +468,18 @@ impl BucketFinder {
         let mut best_dist = 0usize;
         let mut best_gain = i64::MIN;
         for i in 1..live {
-            let cand = bucket[(n - 1 - i) & (ways - 1)] as usize;
-            if cand >= pos {
-                continue;
-            }
-            let dist = pos - cand;
-            if dist > WINDOW_SIZE {
+            let rec = bucket[(n - 1 - i) & (ways - 1)];
+            let Some(dist) = distance(sp, rec, pos, self.max_dist) else {
                 break;
-            }
+            };
+            let cand = pos - dist;
             // No closer than the incumbent, so it must be longer to win.
             if best_len > 0 && buffer[cand + best_len] != target[best_len] {
                 continue;
             }
             let len = common_prefix(&buffer[cand..cand + max_len], target);
             if len >= MIN_MATCH {
-                let gain =
-                    len as i64 * VALUE_PER_BYTE - (32 - (dist as u32).leading_zeros()) as i64;
+                let gain = len as i64 * VALUE_PER_BYTE - dist_bits(dist);
                 if gain > best_gain {
                     best_gain = gain;
                     best_len = len;
@@ -516,9 +494,6 @@ impl BucketFinder {
     }
 }
 
-/// log2 of the number of hash heads of a [`TreeFinder`].
-const TREE_HASH_BITS: u32 = 16;
-
 /// Binary-tree match finder for the optimal parse.
 ///
 /// All positions whose first four bytes hash alike form a binary search
@@ -530,24 +505,61 @@ const TREE_HASH_BITS: u32 = 16;
 /// length, each close to the closest position of that length — what a
 /// hash chain finds only by walking every older position. The walk is
 /// bounded in depth and stops at the window edge.
+///
+/// The tree is ordered on the first `nice` bytes of each position (the
+/// insertion of a position equal to an older one that far takes its place
+/// and drops it), so every insertion has to look that far: a skipped
+/// comparison of bytes the tree vouches for would be wrong otherwise. The
+/// positions closer than that to the end of the data so far (the end of
+/// the block) are only searched, and inserted once the next block is in.
+///
+/// The children of a position live in a ring of `2^wbits` pairs indexed
+/// by stream position: a slot is reused only once its position is out of
+/// the window, where no walk goes. Memory: `8 · 2^wbits` bytes plus the
+/// heads.
 pub(crate) struct TreeFinder {
     head: Box<[u32]>,
-    /// `child[2 * pos]`: subtree of positions sorting below `pos`;
-    /// `child[2 * pos + 1]`: those sorting above.
+    /// `child[2 * (p & mask)]`: subtree of positions sorting below `p`;
+    /// `child[2 * (p & mask) + 1]`: those sorting above.
     child: Box<[u32]>,
+    mask: usize,
+    head_shift: u32,
+    max_dist: usize,
+    base: u32,
     /// `(end, distance)` of the last match extended past `nice` (see
-    /// [`Self::extend`]): the bytes before `end` match those `distance`
-    /// back, from where that match started.
+    /// [`Self::extend`]), in buffer positions: the bytes before `end`
+    /// match those `distance` back, from where that match started.
     prev_long: (usize, usize),
+    /// Bytes the tree is ordered on.
+    nice: usize,
+    /// Stream position of the first position not inserted for want of
+    /// `nice` bytes after it, if any: it and every later one wait for the
+    /// next insertion that has them.
+    deferred: Option<u32>,
 }
 
 impl TreeFinder {
-    pub(crate) fn new() -> Self {
+    /// A tree over a window of `2^wbits` bytes, with `2^head_bits` hash
+    /// heads, ordered on `nice` bytes (at most [`MAX_MATCH`]).
+    pub(crate) fn new(wbits: u32, head_bits: u32, nice: usize) -> Self {
         Self {
-            head: alloc::vec![NIL; 1 << TREE_HASH_BITS].into_boxed_slice(),
-            child: alloc::vec![NIL; 2 * BUFFER_SIZE].into_boxed_slice(),
+            head: alloc::vec![NIL; 1 << head_bits].into_boxed_slice(),
+            child: alloc::vec![NIL; 2 << wbits].into_boxed_slice(),
+            mask: (1 << wbits) - 1,
+            head_shift: 32 - head_bits,
+            max_dist: max_distance(wbits),
+            base: 0,
             prev_long: (0, 0),
+            nice: nice.clamp(MIN_MATCH, MAX_MATCH),
+            deferred: None,
         }
+    }
+
+    /// Whether this finder has the given shape.
+    pub(crate) fn fits(&self, wbits: u32, head_bits: u32, nice: usize) -> bool {
+        self.mask == (1 << wbits) - 1
+            && self.head_shift == 32 - head_bits
+            && self.nice == nice.clamp(MIN_MATCH, MAX_MATCH)
     }
 
     /// Forget every position. (`child` entries are written when their
@@ -555,13 +567,26 @@ impl TreeFinder {
     pub(crate) fn reset(&mut self) {
         self.head.fill(NIL);
         self.prev_long = (0, 0);
+        self.deferred = None;
+    }
+
+    /// The caller dropped the first `n` bytes of the buffer.
+    pub(crate) fn advance(&mut self, n: usize) {
+        self.prev_long = (0, 0);
+        match advance_base(self.base, n) {
+            Some(b) => self.base = b,
+            None => {
+                self.reset();
+                self.base = 0;
+            }
+        }
     }
 
     #[inline(always)]
-    fn hash(buffer: &[u8], pos: usize) -> usize {
+    fn hash(&self, buffer: &[u8], pos: usize) -> usize {
         let b = &buffer[pos..pos + 4];
         let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        (v.wrapping_mul(0x9E37_79B1) >> (32 - TREE_HASH_BITS)) as usize
+        (v.wrapping_mul(0x9E37_79B1) >> self.head_shift) as usize
     }
 
     /// Full length (up to [`MAX_MATCH`]) of a match at `pos`, distance
@@ -585,53 +610,150 @@ impl TreeFinder {
         full
     }
 
-    /// Insert `pos` (positions must be inserted in increasing order, every
-    /// one of them) and write its match candidates to `out` as
-    /// `(length, distance)` pairs of strictly increasing length, at least
-    /// [`MIN_MATCH`] long; if there are more than `out` holds, the
-    /// longest replaces the last. The tree is ordered on at most `nice`
-    /// bytes: a candidate that long ends the search, and is reported at
-    /// its full length (up to [`MAX_MATCH`]). Walks at most `depth` tree
-    /// nodes. Returns the number of candidates written.
+    /// Match candidates at `pos` as [`Self::insert_and_find`] reports them,
+    /// found by walking the tree without inserting `pos` (or trusting it
+    /// past the bytes compared at each node).
+    fn search(&self, buffer: &[u8], pos: usize, depth: usize, out: &mut [(u32, u32)]) -> usize {
+        let limit = MAX_MATCH.min(buffer.len() - pos);
+        let target = &buffer[pos..pos + limit];
+        let sp = pos as u32 + self.base;
+        let mut cur = self.head[self.hash(buffer, pos)];
+        let mut best = MIN_MATCH - 1;
+        let mut count = 0;
+        for _ in 0..depth {
+            let Some(dist) = distance(sp, cur, pos, self.max_dist) else {
+                break;
+            };
+            let c = pos - dist;
+            let len = common_prefix(&buffer[c..c + limit], target);
+            if len > best && !out.is_empty() {
+                best = len;
+                if count == out.len() {
+                    count -= 1;
+                }
+                out[count] = (len as u32, dist as u32);
+                count += 1;
+            }
+            if len == limit {
+                break;
+            }
+            let cslot = 2 * (cur as usize & self.mask);
+            cur = if buffer[c + len] < target[len] {
+                self.child[cslot + 1]
+            } else {
+                self.child[cslot]
+            };
+        }
+        count
+    }
+
+    /// Length of the longest match at `pos` the tree leads to within
+    /// `depth` nodes, without inserting `pos`.
+    pub(crate) fn probe(&self, buffer: &[u8], pos: usize, depth: usize) -> usize {
+        if pos + MIN_MATCH > buffer.len() {
+            return 0;
+        }
+        let limit = MAX_MATCH.min(buffer.len() - pos);
+        let target = &buffer[pos..pos + limit];
+        let sp = pos as u32 + self.base;
+        let mut cur = self.head[self.hash(buffer, pos)];
+        let mut best = 0;
+        for _ in 0..depth {
+            let Some(dist) = distance(sp, cur, pos, self.max_dist) else {
+                break;
+            };
+            let c = pos - dist;
+            let len = common_prefix(&buffer[c..c + limit], target);
+            best = best.max(len);
+            if len == limit {
+                break;
+            }
+            let cslot = 2 * (cur as usize & self.mask);
+            cur = if buffer[c + len] < target[len] {
+                self.child[cslot + 1]
+            } else {
+                self.child[cslot]
+            };
+        }
+        best
+    }
+
+    /// Insert `pos` (positions must come in increasing order; skipping
+    /// some is fine) and write its match candidates to `out` as `(length,
+    /// distance)` pairs of strictly increasing length, at least
+    /// [`MIN_MATCH`] long; if there are more than `out` holds, the longest
+    /// replaces the last. A candidate `nice` long ends the search, and is
+    /// reported at its full length (up to [`MAX_MATCH`]). Walks at most
+    /// `depth` tree nodes. Returns the number of candidates written.
+    ///
+    /// A position with fewer than `nice` bytes after it in `buffer` is
+    /// searched but not inserted yet (see the type docs).
     pub(crate) fn insert_and_find(
         &mut self,
         buffer: &[u8],
         pos: usize,
-        nice: usize,
         depth: usize,
         out: &mut [(u32, u32)],
     ) -> usize {
-        if pos + MIN_MATCH > buffer.len() || pos >= BUFFER_SIZE {
+        if pos + MIN_MATCH > buffer.len() {
             return 0;
         }
-        let limit = nice.min(MAX_MATCH).min(buffer.len() - pos);
+        if buffer.len() - pos < self.nice {
+            self.deferred.get_or_insert(pos as u32 + self.base);
+            return self.search(buffer, pos, depth, out);
+        }
+        if let Some(d) = self.deferred.take() {
+            // Positions dropped from the buffer meanwhile are gone.
+            let from = d.checked_sub(self.base).map_or(0, |p| p as usize);
+            for p in from..pos {
+                self.insert_full(buffer, p, depth, &mut []);
+            }
+        }
+        self.insert_full(buffer, pos, depth, out)
+    }
+
+    /// [`Self::insert_and_find`] for a position followed by `nice` bytes.
+    fn insert_full(
+        &mut self,
+        buffer: &[u8],
+        pos: usize,
+        depth: usize,
+        out: &mut [(u32, u32)],
+    ) -> usize {
+        let limit = self.nice;
         let target = &buffer[pos..pos + limit];
-        let h = Self::hash(buffer, pos);
+        let h = self.hash(buffer, pos);
+        let sp = pos as u32 + self.base;
         let mut cur = self.head[h];
-        self.head[h] = pos as u32;
+        self.head[h] = sp;
 
         // Where the next node sorting below / above `pos` gets linked,
         // and how many leading bytes every node on that side is known to
         // share with `target`.
-        let mut below_slot = 2 * pos;
-        let mut above_slot = 2 * pos + 1;
+        let slot = 2 * (sp as usize & self.mask);
+        let mut below_slot = slot;
+        let mut above_slot = slot + 1;
         let (mut below_len, mut above_len) = (0usize, 0usize);
         let mut best = MIN_MATCH - 1;
         let mut count = 0usize;
         let mut steps = 0usize;
         loop {
-            if cur == NIL || steps >= depth || pos - cur as usize > WINDOW_SIZE {
-                self.child[below_slot] = NIL;
-                self.child[above_slot] = NIL;
-                return count;
-            }
+            let dist = match distance(sp, cur, pos, self.max_dist) {
+                Some(d) if steps < depth => d,
+                _ => {
+                    self.child[below_slot] = NIL;
+                    self.child[above_slot] = NIL;
+                    return count;
+                }
+            };
             steps += 1;
-            let c = cur as usize;
+            let c = pos - dist;
+            let cslot = 2 * (cur as usize & self.mask);
             let known = below_len.min(above_len);
             let mut len = known + common_prefix(&buffer[c + known..c + limit], &target[known..]);
             let reached = len >= limit;
             if reached {
-                len = self.extend(buffer, pos, pos - c, len);
+                len = self.extend(buffer, pos, dist, len);
             }
             if len > best && !out.is_empty() {
                 best = len;
@@ -640,26 +762,26 @@ impl TreeFinder {
                 if count == out.len() {
                     count -= 1;
                 }
-                out[count] = (len as u32, (pos - c) as u32);
+                out[count] = (len as u32, dist as u32);
                 count += 1;
             }
             if reached {
                 // As far as the tree looks, `c` equals `pos`: `pos` takes
                 // its place and its two subtrees.
-                self.child[below_slot] = self.child[2 * c];
-                self.child[above_slot] = self.child[2 * c + 1];
+                self.child[below_slot] = self.child[cslot];
+                self.child[above_slot] = self.child[cslot + 1];
                 return count;
             }
             if buffer[c + len] < target[len] {
                 // `c` sorts below `pos`: it hangs on the below side, and
                 // the search continues among its larger descendants.
                 self.child[below_slot] = cur;
-                below_slot = 2 * c + 1;
+                below_slot = cslot + 1;
                 below_len = len;
                 cur = self.child[below_slot];
             } else {
                 self.child[above_slot] = cur;
-                above_slot = 2 * c;
+                above_slot = cslot;
                 above_len = len;
                 cur = self.child[above_slot];
             }
@@ -685,12 +807,6 @@ fn common_prefix(a: &[u8], b: &[u8]) -> usize {
         len += 1;
     }
     len
-}
-
-impl Default for MatchFinder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 /// Compute the match length at a *specific* back-distance `dist` starting
@@ -719,21 +835,19 @@ pub(crate) fn match_len_at(buffer: &[u8], pos: usize, dist: usize) -> usize {
     common_prefix(&buffer[src..src + max_len], &buffer[pos..pos + max_len])
 }
 
-/// Hash four bytes into a 15-bit bucket.
-#[inline]
-fn hash4_at(buffer: &[u8], pos: usize) -> u32 {
-    debug_assert!(pos + 4 <= buffer.len());
-    // Read 4 bytes via slice access so LLVM can emit a single
-    // unaligned 32-bit load; per-byte hash dispatch is dead.
-    let b = &buffer[pos..pos + 4];
-    let v = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    // Knuth multiplicative hash, then take top HASH_BITS.
-    v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
+
+    fn params() -> FinderParams {
+        FinderParams {
+            max_chain: 1 << 20,
+            nice_match: 1 << 20,
+            cost_match: true,
+            bucket_ways: 128,
+        }
+    }
 
     /// The bucket finder picks what the cost-aware chain finder picks
     /// when both see every earlier position (few enough of them to fit
@@ -746,21 +860,16 @@ mod tests {
             s >> 8
         };
         let words: [&[u8]; 6] = [b"alpha ", b"beta ", b"gamma ", b"delta, ", b"(x) ", b"\n"];
-        let mut data = alloc::vec::Vec::new();
+        let mut data = Vec::new();
         while data.len() < 4000 {
             data.extend_from_slice(words[next() as usize % words.len()]);
             if next() % 5 == 0 {
                 data.push(next() as u8);
             }
         }
-        let params = FinderParams {
-            max_chain: 1 << 20,
-            nice_match: 1 << 20,
-            cost_match: true,
-            bucket_ways: 128,
-        };
-        let mut mf = MatchFinder::new();
-        let mut bf = BucketFinder::new(128);
+        let params = params();
+        let mut mf = MatchFinder::new(max_distance(16), 15, 16);
+        let mut bf = BucketFinder::new(128, 12, max_distance(16));
         let mut found = 0;
         for pos in 0..data.len() {
             mf.insert(&data, pos);
@@ -796,7 +905,7 @@ mod tests {
             s >> 8
         };
         let words: [&[u8]; 5] = [b"abcab ", b"abcabc ", b"bca ", b"aaaaaaaa", b"cab "];
-        let mut data = alloc::vec::Vec::new();
+        let mut data = Vec::new();
         while data.len() < 3000 {
             data.extend_from_slice(words[next() as usize % words.len()]);
             if next() % 7 == 0 {
@@ -804,10 +913,10 @@ mod tests {
             }
         }
         let nice = 12;
-        let mut tree = TreeFinder::new();
+        let mut tree = TreeFinder::new(16, 16, nice);
         let mut out = [(0u32, 0u32); 64];
         for pos in 0..data.len() {
-            let cnt = tree.insert_and_find(&data, pos, nice, usize::MAX, &mut out);
+            let cnt = tree.insert_and_find(&data, pos, usize::MAX, &mut out);
             if pos + MIN_MATCH > data.len() {
                 continue;
             }
@@ -833,6 +942,82 @@ mod tests {
                 assert!(found <= longest);
             } else {
                 assert_eq!(cnt, 0, "pos {pos}");
+            }
+        }
+    }
+
+    /// Fed through a buffer whose front is dropped every so often (as the
+    /// encoder does), with a window much smaller than the input, every
+    /// finder only reports matches inside both the window and the buffer,
+    /// and keeps finding the repeats a window apart, including across
+    /// the point where `base` would pass its limit.
+    #[test]
+    fn finders_respect_the_window_across_buffer_drops() {
+        let mut s: u32 = 0xABCD_0123;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 24) as u8
+        };
+        // Random blocks of 700 bytes, each repeated once 900 bytes later:
+        // in reach of a 1 KiB window (max distance 1008), while anything
+        // older is not.
+        let mut data = Vec::new();
+        while data.len() < 40_000 {
+            let blk: Vec<u8> = (0..700).map(|_| next()).collect();
+            data.extend_from_slice(&blk);
+            data.extend((0..200).map(|_| next()));
+            data.extend_from_slice(&blk);
+        }
+        let wbits = 10;
+        let max_dist = max_distance(wbits);
+        let p = params();
+        let mut mf = MatchFinder::new(max_dist, 12, 11);
+        let mut bf = BucketFinder::new(16, 10, max_dist);
+        let mut tree = TreeFinder::new(wbits, 12, 32);
+        for start_base in [0usize, BASE_LIMIT - 7_000] {
+            mf.reset();
+            bf.reset();
+            tree.reset();
+            mf.base = start_base as u32;
+            bf.base = start_base as u32;
+            tree.base = start_base as u32;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut dropped = 0usize;
+            let mut found = [0usize; 3];
+            let mut out = [(0u32, 0u32); 16];
+            for (i, &b) in data.iter().enumerate() {
+                buf.push(b);
+                // Positions are processed 40 bytes behind the input (the
+                // tree inserts positions with 32 bytes after them).
+                let Some(g) = i.checked_sub(40) else { continue };
+                let pos = g - dropped;
+                mf.insert(&buf, pos);
+                bf.insert(&buf, pos);
+                let check = |m: Option<(usize, usize)>, k: &mut usize| {
+                    if let Some((len, dist)) = m {
+                        assert!(dist <= max_dist && dist <= pos, "dist {dist} at {g}");
+                        assert_eq!(buf[pos..pos + len], buf[pos - dist..pos - dist + len]);
+                        *k += 1;
+                    }
+                };
+                check(mf.find_match(&buf, pos, p), &mut found[0]);
+                check(bf.find_match_cost(&buf, pos, p), &mut found[1]);
+                let n = tree.insert_and_find(&buf, pos, 64, &mut out);
+                for &(len, dist) in &out[..n] {
+                    check(Some((len as usize, dist as usize)), &mut found[2]);
+                }
+                // Keep at most twice the window, dropping odd amounts.
+                if pos > 2 * max_dist + 37 {
+                    let n = pos - max_dist - 13;
+                    buf.drain(..n);
+                    dropped += n;
+                    mf.advance(n);
+                    bf.advance(n);
+                    tree.advance(n);
+                }
+            }
+            for k in found {
+                assert!(k > 15_000, "{found:?}");
             }
         }
     }

@@ -4,30 +4,29 @@
 //!
 //! # Scope of this build
 //!
-//! - **Encoder**: emits compressed Brotli meta-blocks with a single
-//!   block-type per category (NBLTYPESL/I/D = 1), one context (CMODE
-//!   = LSB6, NTREESL = 1), and the simplest distance parameter set
-//!   (NPOSTFIX = 0, NDIRECT = 0). Real LZ77 matches are found via a
-//!   hash-chain match finder; insert-and-copy commands use the full
-//!   704-symbol IC alphabet; Huffman trees are built from frequencies
-//!   via the length-limited package-merge algorithm. **Static-dictionary
-//!   references** are emitted via the private `encoder_dict::DictIndex` when a
-//!   dictionary word (with one of the Identity or UppercaseFirst-ASCII
-//!   transforms) sits at the current input position and would beat the
-//!   in-window LZ77 match. The encoder still does not exploit multiple
-//!   block types or context modelling on the literal/distance side —
-//!   those would push us into the "roof" tier of the spec.
+//! - **Encoder**: emits compressed Brotli meta-blocks of up to 64 KiB
+//!   with a single block-type per category (NBLTYPESL/I/D = 1), literal
+//!   context modelling (a context map over up to a few literal trees),
+//!   and the simplest distance parameter set (NPOSTFIX = 0, NDIRECT = 0).
+//!   LZ77 matches reach back across meta-blocks up to the window — 4 MiB
+//!   by default (`WBITS` 22, as the reference encoder), anything from
+//!   1 KiB to 16 MiB with [`Encoder::with_window_bits`] — found by hash
+//!   chains, hash buckets or a binary tree depending on the quality, which
+//!   also picks a greedy or an iterative optimal parse; insert-and-copy
+//!   commands use the full 704-symbol IC alphabet. **Static-dictionary
+//!   references** are emitted via the private `encoder_dict::DictIndex`
+//!   when a dictionary word (with one of the Identity or
+//!   UppercaseFirst-ASCII transforms) sits at the current input position
+//!   and would beat the in-window LZ77 match. See [`Encoder`] for memory
+//!   use.
 //!
 //!   [`flush`](crate::Encoder::flush) is supported at every quality: the
 //!   input taken so far goes out as complete meta-blocks, followed by an
 //!   empty metadata meta-block that pads the stream to a byte boundary
 //!   (what the reference encoder's `BROTLI_OPERATION_FLUSH` writes), so a
 //!   decoder that has the output so far can produce every byte fed so
-//!   far. Each meta-block of this encoder is compressed on its own — no
-//!   match reaches back into an earlier one — so [`Flush::Full`] has
-//!   nothing more to cut than [`Flush::Sync`] and the two write the same
-//!   bytes; by the same token, frequent flushes of small pieces cost
-//!   ratio, each piece being matched against itself only.
+//!   far. Matches after a [`Flush::Sync`] still reach back before it;
+//!   after a [`Flush::Full`] they do not.
 //!
 //! - **Decoder**: parses the stream header, walks the meta-block chain,
 //!   and decodes:
@@ -57,7 +56,7 @@
 //!
 //! - The large-window flag (WBITS first bit = 1, next 3 bits = 0,
 //!   next 3 bits = 1) is rejected as `Unsupported`.
-//! - Encoder-side multiple block types or non-trivial context maps.
+//! - Encoder-side multiple block types or distance context maps.
 //! - Encoder-side static-dictionary transforms beyond `Identity` /
 //!   `UppercaseFirst` (ASCII). The decoder handles all 121 transforms.
 
@@ -133,6 +132,11 @@ struct LevelParams {
 }
 
 impl LevelParams {
+    /// Bytes the optimal parse's tree finder is ordered on.
+    fn tree_nice(&self) -> usize {
+        self.finder.nice_match.max(258)
+    }
+
     /// Clamp `quality` to `0..=11` and expand to the matching tuning
     /// knobs. Mirrors the spirit of the reference brotli quality table:
     /// low quality → shallow chain, no dictionary; high quality → deep
@@ -263,7 +267,9 @@ impl BitWriter {
 //
 // Wire format produced (per RFC 7932 §9.2):
 //
-//   WBITS = 16            (1 bit  = 0)
+//   WBITS                 (1, 4 or 7 bits, §9.1: the window, 22 by
+//                          default; 16, a single 0 bit, for a whole
+//                          stream of at most 64 KiB - 16)
 //   [meta-block]*         (one compressed meta-block per ≤ MAX_BLOCK bytes
 //                          of input, plus an empty ISLAST=1/ISLASTEMPTY=1
 //                          terminator when input is empty)
@@ -302,6 +308,14 @@ impl BitWriter {
 
 const MAX_BLOCK: usize = 1 << 16; // 65_536
 
+/// Window size (`log2`) the encoder uses unless told otherwise
+/// ([`Encoder::with_window_bits`]); the reference encoder's default.
+pub const DEFAULT_WINDOW_BITS: u8 = 22;
+
+/// Smallest and largest window sizes (`log2`) of RFC 7932 §9.1.
+const MIN_WINDOW_BITS: u8 = 10;
+const MAX_WINDOW_BITS: u8 = 24;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EncStage {
     NeedHeader,
@@ -310,9 +324,37 @@ enum EncStage {
     Done,
 }
 
+/// Streaming brotli encoder.
+///
+/// # Window and memory
+///
+/// Copies reach back up to the window: `2^window_bits − 16` bytes
+/// ([`DEFAULT_WINDOW_BITS`] = 22, i.e. 4 MiB, unless set with
+/// [`Encoder::with_window_bits`]), across meta-blocks. A stream whose whole
+/// input is known to be shorter when its header is written (input under
+/// 64 KiB passed to [`finish`](crate::Encoder::finish) without an earlier
+/// flush) declares a smaller window, which costs nothing.
+///
+/// The encoder holds the window's worth of input it has already compressed
+/// plus up to a quarter window (at least 64 KiB) more before shifting it,
+/// and up to two 64 KiB blocks of new input; on top of that, the match
+/// finder of the quality, with `W = 2^window_bits`:
+///
+/// | quality | match finder                                  | memory            |
+/// |---------|-----------------------------------------------|-------------------|
+/// | 0–3     | hash chains over the last `min(W, 2^18)` bytes | `4·min(W, 2^18)` + 128–256 KiB |
+/// | 4–8     | hash buckets, `2^12`–`2^14` × 32–128 ways     | 0.5–8 MiB         |
+/// | 9–11    | binary tree over the window                   | `8·W` + 256 KiB   |
+///
+/// e.g. at the default window (`W` = 4 MiB), about 6.5 MiB at quality 1,
+/// 7.5 MiB at quality 6 and 38 MiB at quality 11 (plus per-block scratch
+/// of a few hundred KiB, and the encoded output not yet handed out).
 #[derive(Debug, Clone)]
 pub struct Encoder {
-    pending: Vec<u8>,
+    /// Input already compressed (`buf[..hist]`, the window the next block
+    /// may copy from) followed by input not yet compressed.
+    buf: Vec<u8>,
+    hist: usize,
     out: Vec<u8>,
     out_pos: usize,
     bw: BitWriter,
@@ -340,6 +382,11 @@ pub struct Encoder {
     /// [`EncoderConfig::quality`]. Persisted across `reset` since
     /// configuration is meant to survive resets.
     params: LevelParams,
+    /// Configured window bits (survives `reset`).
+    window_bits: u8,
+    /// Window bits of the current stream, fixed when its header is
+    /// written.
+    wbits: u8,
     /// Reusable per-meta-block scratch — keeps match-finder boxes,
     /// frequency tables, and command vectors out of the per-block hot
     /// path allocator. Lazily initialised so empty-input streams pay no
@@ -349,16 +396,19 @@ pub struct Encoder {
 
 /// Per-meta-block scratch buffers carried on the Encoder. Each field is
 /// `clear()`ed (not freed) between meta-blocks so we keep the capacity
-/// across the whole stream.
+/// across the whole stream. The match finders persist across meta-blocks
+/// (they cover the window), and are built on first use.
 struct EncScratch {
-    /// Hash-chain match finder, reused via `MatchFinder::reset` between
-    /// meta-blocks rather than re-allocating its 128 KiB worth of
-    /// Box<[u32; …]> tables.
-    mf: MatchFinder,
-    /// Bucketed match finder of the middle qualities, built on first use.
+    /// Window bits the match finders are built for.
+    wbits: u32,
+    /// Hash-chain match finder of the low qualities.
+    mf: Option<MatchFinder>,
+    /// Bucketed match finder of the middle qualities.
     bf: Option<BucketFinder>,
-    /// Binary-tree match finder of the optimal parse, built on first use.
+    /// Binary-tree match finder of the optimal parse.
     tree: Option<TreeFinder>,
+    /// Hash table of the incompressible-block check.
+    probe: Box<[u32]>,
     /// Commands produced by the LZ77 pass — each carries an
     /// `insert: Vec<u8>`.
     cmds: Vec<Command>,
@@ -389,17 +439,20 @@ impl core::fmt::Debug for EncScratch {
 
 impl Clone for EncScratch {
     fn clone(&self) -> Self {
-        // Cloning an encoder is rare — produce a fresh scratch.
-        Self::new()
+        // Cloning an encoder is rare — produce a fresh scratch. (The clone
+        // gets no match-finder history: its matches are only worse.)
+        Self::new(self.wbits)
     }
 }
 
 impl EncScratch {
-    fn new() -> Self {
+    fn new(wbits: u32) -> Self {
         Self {
-            mf: MatchFinder::new(),
+            wbits,
+            mf: None,
             bf: None,
             tree: None,
+            probe: alloc::vec![0u32; 1 << 15].into_boxed_slice(),
             cmds: Vec::new(),
             insert_pool: Vec::new(),
             ic_sym: Vec::new(),
@@ -412,12 +465,9 @@ impl EncScratch {
         }
     }
 
-    /// Reset everything for a new meta-block. Capacity is retained.
+    /// Reset everything for a new meta-block. Capacity is retained; the
+    /// match finders keep their positions.
     fn prepare(&mut self) {
-        self.mf.reset();
-        if let Some(bf) = &mut self.bf {
-            bf.reset();
-        }
         // Move existing Command::insert buffers into the pool before
         // clearing `cmds`, so we keep their capacity across blocks.
         while let Some(c) = self.cmds.pop() {
@@ -433,6 +483,140 @@ impl EncScratch {
         self.ic_freq.fill(0);
         self.dist_freq.fill(0);
     }
+
+    /// Make the match finders forget every position (new stream). A
+    /// stream with another window drops them, to be rebuilt to size.
+    fn reset_finders(&mut self, wbits: u32) {
+        if wbits != self.wbits {
+            self.wbits = wbits;
+            self.mf = None;
+            self.bf = None;
+            self.tree = None;
+        }
+        if let Some(f) = &mut self.mf {
+            f.reset();
+        }
+        if let Some(f) = &mut self.bf {
+            f.reset();
+        }
+        if let Some(f) = &mut self.tree {
+            f.reset();
+        }
+    }
+
+    /// The encoder dropped the first `n` bytes of its buffer.
+    fn advance(&mut self, n: usize) {
+        if let Some(f) = &mut self.mf {
+            f.advance(n);
+        }
+        if let Some(f) = &mut self.bf {
+            f.advance(n);
+        }
+        if let Some(f) = &mut self.tree {
+            f.advance(n);
+        }
+    }
+
+    /// Build the match finder `level` uses, sized for the window, unless
+    /// it is there already.
+    fn ensure_finder(&mut self, level: &LevelParams) {
+        let w = self.wbits;
+        if level.opt_passes > 0 {
+            let (bits, nice) = (finder_shape::tree_head_bits(w), level.tree_nice());
+            if self.tree.as_ref().is_none_or(|t| !t.fits(w, bits, nice)) {
+                self.tree = Some(TreeFinder::new(w, bits, nice));
+            }
+        } else if level.finder.bucket_ways > 0 {
+            let (ways, bits) = (level.finder.bucket_ways, finder_shape::bucket_bits(w));
+            let max_dist = encoder_lz77::max_distance(w);
+            if self
+                .bf
+                .as_ref()
+                .is_none_or(|b| !b.fits(ways, bits, max_dist))
+            {
+                self.bf = Some(BucketFinder::new(ways, bits, max_dist));
+            }
+        } else {
+            self.ensure_chains();
+        }
+    }
+
+    /// Build the hash chains (the low qualities' finder, and the greedy
+    /// parse's fallback at the top ones) unless they are there already.
+    fn ensure_chains(&mut self) -> &mut MatchFinder {
+        let w = self.wbits;
+        self.mf.get_or_insert_with(|| {
+            let (hash_bits, chain_bits) = finder_shape::chain_bits(w);
+            MatchFinder::new(encoder_lz77::max_distance(w), hash_bits, chain_bits)
+        })
+    }
+
+    /// Whether the block `data[start..]`, which looks incompressible on
+    /// its own, repeats some of the window: the match finder in use finds
+    /// a long match at one of eight consecutive positions (so that one of
+    /// them is a position recorded by [`Self::note_stored`]) of 32 spots
+    /// spread over the block.
+    fn window_repeats(&self, data: &[u8], start: usize) -> bool {
+        if start == 0 {
+            return false;
+        }
+        let step = (data.len() - start) / 32;
+        (0..32).any(|k| {
+            let p0 = start + k * step;
+            (p0..(p0 + 8).min(data.len())).any(|p| {
+                let len = if let Some(t) = &self.tree {
+                    t.probe(data, p, 16)
+                } else if let Some(b) = &self.bf {
+                    b.probe(data, p)
+                } else if let Some(m) = &self.mf {
+                    m.probe(data, p, 8)
+                } else {
+                    0
+                };
+                len >= 32
+            })
+        })
+    }
+
+    /// Record every seventh position of the block `data[start..]`, about
+    /// to be stored, in the match finder of `level`: enough for a later
+    /// copy of the block to be found, for little time. (Seventh, not
+    /// eighth: the greedy parse skips through data that does not repeat
+    /// in strides of up to 8, which would keep missing every eighth.)
+    fn note_stored(&mut self, data: &[u8], start: usize, level: &LevelParams) {
+        self.ensure_finder(level);
+        let positions = (start..data.len()).step_by(7);
+        if level.opt_passes > 0 {
+            let tree = self.tree.as_mut().expect("built above");
+            for p in positions {
+                tree.insert_and_find(data, p, 16, &mut []);
+            }
+        } else if level.finder.bucket_ways > 0 {
+            let bf = self.bf.as_mut().expect("built above");
+            positions.for_each(|p| bf.insert(data, p));
+        } else {
+            let mf = self.ensure_chains();
+            positions.for_each(|p| mf.insert(data, p));
+        }
+    }
+}
+
+/// Table sizes of the match finders, by window (`log2`).
+mod finder_shape {
+    /// `(hash bits, chain bits)` of the hash chains.
+    pub(super) fn chain_bits(wbits: u32) -> (u32, u32) {
+        (if wbits <= 16 { 15 } else { 16 }, wbits.min(18))
+    }
+
+    /// log2 of the number of buckets of the bucket finder.
+    pub(super) fn bucket_bits(wbits: u32) -> u32 {
+        if wbits <= 16 { 12 } else { 14 }
+    }
+
+    /// log2 of the number of hash heads of the tree.
+    pub(super) fn tree_head_bits(wbits: u32) -> u32 {
+        if wbits <= 16 { 16 } else { 17 }
+    }
 }
 
 impl Encoder {
@@ -446,7 +630,8 @@ impl Encoder {
     /// snapped to the nearest valid quality rather than rejected.
     pub fn with_config(config: EncoderConfig) -> Self {
         Self {
-            pending: Vec::new(),
+            buf: Vec::new(),
+            hist: 0,
             out: Vec::new(),
             out_pos: 0,
             bw: BitWriter::new(),
@@ -458,8 +643,29 @@ impl Encoder {
             prev_out2: 0,
             dict_index: None,
             params: LevelParams::from_quality(config.quality),
+            window_bits: DEFAULT_WINDOW_BITS,
+            wbits: DEFAULT_WINDOW_BITS,
             scratch: None,
         }
+    }
+
+    /// Set the window size to `2^window_bits` bytes (the stream header's
+    /// `WBITS`, RFC 7932 §9.1), clamped to `10..=24`; the default is
+    /// [`DEFAULT_WINDOW_BITS`]. Copies reach back up to `2^window_bits −
+    /// 16` bytes: a larger window finds more repeats in large inputs, at
+    /// the cost of encoder memory (see [`Encoder`]) and of the memory a
+    /// decoder needs. Takes effect at the start of the next stream (call
+    /// it before the first input, or before [`reset`](crate::Encoder::reset)).
+    #[must_use]
+    pub fn with_window_bits(mut self, window_bits: u8) -> Self {
+        self.window_bits = window_bits.clamp(MIN_WINDOW_BITS, MAX_WINDOW_BITS);
+        self
+    }
+
+    /// The configured window size, as `log2` of its bytes (see
+    /// [`Encoder::with_window_bits`]).
+    pub fn window_bits(&self) -> u8 {
+        self.window_bits
     }
 
     /// Build (or reuse) the dictionary index (words and transforms). It
@@ -498,34 +704,65 @@ impl Encoder {
         n
     }
 
-    fn ensure_header(&mut self) {
-        if self.stage == EncStage::NeedHeader {
-            self.bw.write(0, 1, &mut self.out);
-            self.stage = EncStage::Buffering;
-        }
+    /// Bytes of input taken but not yet compressed.
+    fn pending_len(&self) -> usize {
+        self.buf.len() - self.hist
     }
 
-    /// Emit one compressed meta-block from `pending[start..start + mlen]`.
+    /// Write the stream header (`WBITS`) if it has not been yet.
+    /// `whole_input` is the length of the whole stream when it is known
+    /// (all input taken and none of it written yet): a window that is
+    /// larger than the input is no use, so the smallest one covering it
+    /// is declared instead (`WBITS = 16`, the one-bit header, for
+    /// anything up to 64 KiB).
+    fn ensure_header(&mut self, whole_input: Option<usize>) {
+        if self.stage != EncStage::NeedHeader {
+            return;
+        }
+        let cfg = self.window_bits;
+        let mut w = cfg;
+        if let Some(n) = whole_input {
+            let first = if cfg > 16 { 16 } else { cfg };
+            w = (first..=cfg)
+                .find(|&w| w == cfg || encoder_lz77::max_distance(w as u32) >= n)
+                .unwrap_or(cfg);
+        }
+        self.wbits = w;
+        // RFC 7932 §9.1.
+        match w {
+            16 => self.bw.write(0, 1, &mut self.out),
+            17 => self.bw.write(0b000_0001, 7, &mut self.out),
+            18..=24 => self
+                .bw
+                .write((((w - 17) as u32) << 1) | 1, 4, &mut self.out),
+            _ => self.bw.write((((w - 8) as u32) << 4) | 1, 7, &mut self.out),
+        }
+        self.stage = EncStage::Buffering;
+    }
+
+    /// Compress the next `mlen` pending bytes into one meta-block.
     /// `is_last` controls the ISLAST bit; when set, ISLASTEMPTY=0 and
-    /// ISUNCOMPRESSED is omitted. The caller removes the bytes from
-    /// `pending` (once per batch of blocks, not once per block).
-    fn emit_compressed_block(&mut self, start: usize, mlen: usize, is_last: bool) {
+    /// ISUNCOMPRESSED is omitted.
+    fn emit_compressed_block(&mut self, mlen: usize, is_last: bool) {
         debug_assert!((1..=MAX_BLOCK).contains(&mlen));
-        debug_assert!(start + mlen <= self.pending.len());
+        debug_assert!(mlen <= self.pending_len());
+        self.ensure_header(None);
         // Only pay the (~80 KiB) dictionary-index build cost on
         // quality tiers that actually consult the dictionary.
         if self.params.use_dict {
             self.ensure_dict_index();
         }
-        if self.scratch.is_none() {
-            self.scratch = Some(EncScratch::new());
+        let wbits = self.wbits as u32;
+        let scratch = self.scratch.get_or_insert_with(|| EncScratch::new(wbits));
+        if scratch.wbits != wbits {
+            scratch.reset_finders(wbits);
         }
         let dict_index = self.dict_index.clone();
-        let scratch = self.scratch.as_mut().expect("scratch initialised above");
         scratch.prepare();
-        // We treat `pending[start..start + mlen]` as the payload in place —
-        // no need to allocate a separate Vec.
-        let block = &self.pending[start..start + mlen];
+        let start = self.hist;
+        // The block, behind the window it may copy from.
+        let data = &self.buf[..start + mlen];
+        let block = &data[start..];
         let prev_out1 = self.prev_out1;
         let prev_out2 = self.prev_out2;
         // Where the block starts, to fall back to a stored block below.
@@ -535,22 +772,27 @@ impl Encoder {
         // Incompressible input (random, already compressed) would go
         // through the whole pipeline only to lose to a stored block below;
         // spot it up front from a quick match scan and the literal
-        // entropy, and store it straight away.
+        // entropy, and store it straight away — unless it repeats what
+        // came before.
         if mlen >= 4096
-            && !scratch.mf.match_bytes_exceed(block, mlen / 128)
+            && !encoder_lz77::block_match_bytes_exceed(block, mlen / 128, &mut scratch.probe)
             && encoder_ctx::literals_look_random(block, prev_out1, prev_out2)
+            && !scratch.window_repeats(data, start)
         {
+            scratch.note_stored(data, start, &self.params);
             write_stored_block(&mut self.bw, &mut self.out, block, is_last);
-            self.finish_block(start, mlen);
+            self.finish_block(mlen);
             return;
         }
         encode_meta_block(
             &mut self.bw,
             &mut self.out,
-            block,
+            data,
+            start,
             is_last,
             &mut self.ring,
             self.prev_total_out,
+            wbits,
             prev_out1,
             prev_out2,
             dict_index.as_deref(),
@@ -568,46 +810,63 @@ impl Encoder {
             self.out.truncate(start_bytes);
             self.bw = start_bw;
             self.ring = start_ring;
-            write_stored_block(
-                &mut self.bw,
-                &mut self.out,
-                &self.pending[start..start + mlen],
-                is_last,
-            );
+            write_stored_block(&mut self.bw, &mut self.out, block, is_last);
         }
-        self.finish_block(start, mlen);
+        self.finish_block(mlen);
     }
 
-    /// Bookkeeping after `pending[start..start + mlen]` went out as one
+    /// Bookkeeping after the next `mlen` pending bytes went out as one
     /// meta-block of either kind.
-    fn finish_block(&mut self, start: usize, mlen: usize) {
+    fn finish_block(&mut self, mlen: usize) {
         // Carry the last two output bytes of this block into the next
         // block's literal-context state (mirrors the decoder's p1/p2).
-        let end = start + mlen;
+        let end = self.hist + mlen;
         if mlen >= 2 {
-            self.prev_out2 = self.pending[end - 2];
-            self.prev_out1 = self.pending[end - 1];
+            self.prev_out2 = self.buf[end - 2];
+            self.prev_out1 = self.buf[end - 1];
         } else {
             self.prev_out2 = self.prev_out1;
-            self.prev_out1 = self.pending[start];
+            self.prev_out1 = self.buf[self.hist];
         }
         self.prev_total_out += mlen as u64;
+        self.hist = end;
+        self.trim_window();
     }
 
-    /// Pre-emit any complete-and-not-possibly-last blocks. We keep the
-    /// final MAX_BLOCK bytes pending so `finish` can emit them with
-    /// ISLAST=1, avoiding an extra empty terminator block when input
-    /// size is an exact multiple of MAX_BLOCK.
-    fn flush_full_blocks(&mut self) {
-        // Walk the blocks by offset and drop them from `pending` in one
-        // go: draining each block off the front is quadratic when a single
-        // `encode` call hands over many megabytes.
-        let mut start = 0;
-        while self.pending.len() - start > MAX_BLOCK {
-            self.emit_compressed_block(start, MAX_BLOCK, false);
-            start += MAX_BLOCK;
+    /// Drop compressed input no copy can reach any more — once there is a
+    /// quarter window (at least a block) of it, so that the window is
+    /// moved down once per that much input rather than per block.
+    fn trim_window(&mut self) {
+        let keep = encoder_lz77::max_distance(self.wbits as u32);
+        let slack = (keep / 4).max(MAX_BLOCK);
+        if self.hist > keep + slack {
+            self.drop_history(self.hist - keep);
         }
-        self.pending.drain(..start);
+    }
+
+    /// Drop the first `n` bytes of compressed input.
+    fn drop_history(&mut self, n: usize) {
+        debug_assert!(n <= self.hist);
+        self.buf.drain(..n);
+        self.hist -= n;
+        if let Some(s) = &mut self.scratch {
+            s.advance(n);
+        }
+    }
+
+    /// Take `input`, compressing every complete block that is not
+    /// possibly the last. The final MAX_BLOCK bytes stay pending so
+    /// `finish` can emit them with ISLAST=1, avoiding an extra empty
+    /// terminator block when input size is an exact multiple of MAX_BLOCK.
+    /// The input goes in a block at a time, so the buffer never holds
+    /// more than the window and two blocks.
+    fn take_input(&mut self, input: &[u8]) {
+        for piece in input.chunks(MAX_BLOCK) {
+            self.buf.extend_from_slice(piece);
+            while self.pending_len() > MAX_BLOCK {
+                self.emit_compressed_block(MAX_BLOCK, false);
+            }
+        }
     }
 
     /// Whether a flush has anything to write: input not yet in a
@@ -619,24 +878,19 @@ impl Encoder {
     /// was followed by `encode` instead of more `flush` is not mistaken for
     /// a finished one: input taken since is pending again, and is flushed.
     fn flush_owed(&self) -> bool {
-        self.stage == EncStage::NeedHeader
-            || !self.pending.is_empty()
-            || self.bw.pending_bits() != 0
+        self.stage == EncStage::NeedHeader || self.pending_len() != 0 || self.bw.pending_bits() != 0
     }
 
     /// Put everything a flush owes into `out`: the pending input as
     /// ISLAST=0 meta-blocks, then an empty metadata meta-block, which
-    /// byte-aligns the stream. Leaves `pending` empty and the bit writer
+    /// byte-aligns the stream. Leaves no input pending and the bit writer
     /// on a byte boundary, i.e. [`Self::flush_owed`] false.
     fn emit_flush(&mut self) {
-        self.ensure_header();
-        let mut start = 0;
-        while start < self.pending.len() {
-            let mlen = (self.pending.len() - start).min(MAX_BLOCK);
-            self.emit_compressed_block(start, mlen, false);
-            start += mlen;
+        self.ensure_header(None);
+        while self.pending_len() > 0 {
+            let mlen = self.pending_len().min(MAX_BLOCK);
+            self.emit_compressed_block(mlen, false);
         }
-        self.pending.clear();
         // ISLAST = 0
         self.bw.write(0, 1, &mut self.out);
         // MNIBBLES = 3: metadata meta-block, MLEN = 0
@@ -653,20 +907,20 @@ impl Encoder {
     /// Emit the stream tail. Three cases:
     ///   - never saw any input → empty-stream terminator (single byte).
     ///   - pending data left → emit it in one final compressed block.
-    ///   - pending is empty but we've emitted earlier non-final blocks
-    ///     → emit the empty-last terminator (ISLAST=1, ISLASTEMPTY=1).
+    ///   - nothing pending but earlier non-final blocks went out → emit
+    ///     the empty-last terminator (ISLAST=1, ISLASTEMPTY=1).
     fn emit_terminator(&mut self) {
-        if !self.seen_any_input || self.pending.is_empty() {
+        self.ensure_header(Some(self.buf.len()));
+        let n = self.pending_len();
+        if !self.seen_any_input || n == 0 {
             self.bw.write(1, 1, &mut self.out);
             self.bw.write(1, 1, &mut self.out);
             self.bw.align(&mut self.out);
             debug_assert_eq!(self.bw.pending_bits(), 0);
             return;
         }
-        let n = self.pending.len();
         debug_assert!(n <= MAX_BLOCK);
-        self.emit_compressed_block(0, n, true);
-        self.pending.clear();
+        self.emit_compressed_block(n, true);
         debug_assert_eq!(self.bw.pending_bits(), 0);
     }
 }
@@ -694,13 +948,11 @@ impl RawEncoder for Encoder {
             }
         }
         self.compact_out();
-        self.ensure_header();
         if !input.is_empty() {
             self.seen_any_input = true;
         }
-        self.pending.extend_from_slice(input);
+        self.take_input(input);
         let consumed = input.len();
-        self.flush_full_blocks();
         written += self.drain_out_into(&mut output[written..]);
         self.compact_out();
         Ok(RawProgress {
@@ -731,8 +983,7 @@ impl RawEncoder for Encoder {
         }
         self.compact_out();
         if self.stage != EncStage::Draining {
-            self.ensure_header();
-            self.flush_full_blocks();
+            // `take_input` leaves at most one block pending.
             self.emit_terminator();
             self.stage = EncStage::Draining;
         }
@@ -749,12 +1000,12 @@ impl RawEncoder for Encoder {
         })
     }
 
-    /// Both modes do the same: see the module docs. Meta-blocks never
-    /// refer to one another's data, so there is no history for
-    /// [`Flush::Full`] to drop. (The distance ring and the two bytes of
-    /// literal context do carry over, as the decoder's do; the format has
-    /// no way to reset them mid-stream.)
-    fn raw_flush(&mut self, output: &mut [u8], _mode: Flush) -> Result<RawProgress, Error> {
+    /// Both modes put every byte taken so far into meta-blocks and pad the
+    /// stream to a byte (see the module docs). [`Flush::Full`] also drops
+    /// the window: nothing after it copies from before it. (The distance
+    /// ring and the two bytes of literal context do carry over, as the
+    /// decoder's do; the format has no way to reset them mid-stream.)
+    fn raw_flush(&mut self, output: &mut [u8], mode: Flush) -> Result<RawProgress, Error> {
         if matches!(self.stage, EncStage::Draining | EncStage::Done) {
             // `finish` has written the last meta-block: no sync point can
             // follow it.
@@ -777,6 +1028,9 @@ impl RawEncoder for Encoder {
             written += self.drain_out_into(&mut output[written..]);
             self.compact_out();
         }
+        if mode == Flush::Full {
+            self.drop_history(self.hist);
+        }
         Ok(RawProgress {
             consumed: 0,
             written,
@@ -785,7 +1039,8 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_reset(&mut self) {
-        self.pending.clear();
+        self.buf.clear();
+        self.hist = 0;
         self.out.clear();
         self.out_pos = 0;
         self.bw = BitWriter::new();
@@ -795,6 +1050,10 @@ impl RawEncoder for Encoder {
         self.prev_total_out = 0;
         self.prev_out1 = 0;
         self.prev_out2 = 0;
+        self.wbits = self.window_bits;
+        if let Some(s) = &mut self.scratch {
+            s.reset_finders(s.wbits);
+        }
         // Keep `dict_index`, `params`, and `scratch` —
         // they're immutable tables / configuration / capacity we'd
         // rebuild identically. `scratch` is `prepare()`d before the next
@@ -870,15 +1129,20 @@ fn has_distinct_bytes_counts_across_skipped_runs() {
 ///
 /// When `dict_index` is `None` (low quality tiers),
 /// the static-dictionary path is skipped entirely.
+#[allow(clippy::too_many_arguments)]
 fn lz77_to_commands(
-    payload: &[u8],
+    data: &[u8],
+    start: usize,
     dict_index: Option<&encoder_dict::DictIndex>,
     prev_total_out: u64,
-    finder_params: encoder_lz77::FinderParams,
+    max_dist: usize,
+    level: &LevelParams,
     ring_start: DistRing,
     scratch: &mut EncScratch,
 ) {
     use encoder_lz77::{MAX_MATCH, MIN_MATCH};
+    let payload = &data[start..];
+    let finder_params = level.finder;
     // Disable dict-ref matching for inputs with very low literal
     // entropy (≤ 4 distinct bytes). On such inputs the literal
     // Huffman tree collapses to NSYM=1/2 (≤ 1 bit per literal) and
@@ -901,6 +1165,11 @@ fn lz77_to_commands(
     // Split-borrow the scratch up-front so the hot inner loop talks to
     // raw fields rather than going through method calls on
     // `&mut EncScratch`.
+    if finder_params.bucket_ways > 0 {
+        scratch.ensure_finder(level);
+    } else {
+        scratch.ensure_chains();
+    }
     let EncScratch {
         mf,
         bf,
@@ -908,16 +1177,9 @@ fn lz77_to_commands(
         insert_pool,
         ..
     } = scratch;
-    let mut bucket: Option<&mut BucketFinder> = None;
-    if finder_params.bucket_ways > 0 {
-        if bf
-            .as_ref()
-            .is_none_or(|b| b.ways() < finder_params.bucket_ways)
-        {
-            *bf = Some(BucketFinder::new(finder_params.bucket_ways));
-        }
-        bucket = bf.as_mut();
-    }
+    // Exactly one of the two: the finder of the quality.
+    let mut mf = mf.as_mut().filter(|_| finder_params.bucket_ways == 0);
+    let mut bucket = bf.as_mut().filter(|_| finder_params.bucket_ways > 0);
 
     // Pending literal-run accumulator for the next command. Reuses an
     // existing `Vec<u8>` from the insert-buffer free list to keep the
@@ -927,8 +1189,8 @@ fn lz77_to_commands(
     if pending.capacity() < 64 {
         pending.reserve(64 - pending.capacity());
     }
-    let payload_len = payload.len();
-    let mut pos = 0usize;
+    let payload_len = data.len();
+    let mut pos = start;
     // Local distance ring, mirroring the one `plan_commands` will rebuild,
     // so the repeat-distance preference sees the same recent distances the
     // decoder will. Backref distances push (unless they equal the current
@@ -949,9 +1211,10 @@ fn lz77_to_commands(
     // dictionary references this drives `max_dist` so the chosen
     // distance survives the magnitude comparison against `max_dist`.
     while pos < payload_len {
-        match bucket.as_deref_mut() {
-            Some(b) => b.insert(payload, pos),
-            None => mf.insert(payload, pos),
+        match (bucket.as_deref_mut(), mf.as_deref_mut()) {
+            (Some(b), _) => b.insert(data, pos),
+            (None, Some(m)) => m.insert(data, pos),
+            (None, None) => {}
         }
 
         let mut best_len: usize = 0;
@@ -967,12 +1230,13 @@ fn lz77_to_commands(
         //    cost-aware finder, which prefers closer (cheaper-distance)
         //    matches over marginally longer far ones.
         let found = if pos + MIN_MATCH <= payload_len {
-            if let Some(b) = bucket.as_deref() {
-                b.find_match_cost(payload, pos, finder_params)
-            } else if finder_params.cost_match {
-                mf.find_match_cost(payload, pos, finder_params)
-            } else {
-                mf.find_match(payload, pos, finder_params)
+            match (bucket.as_deref(), mf.as_deref()) {
+                (Some(b), _) => b.find_match_cost(data, pos, finder_params),
+                (None, Some(m)) if finder_params.cost_match => {
+                    m.find_match_cost(data, pos, finder_params)
+                }
+                (None, Some(m)) => m.find_match(data, pos, finder_params),
+                (None, None) => None,
             }
         } else {
             None
@@ -1029,10 +1293,10 @@ fn lz77_to_commands(
                     continue;
                 }
                 let rd = rd as usize;
-                if rd > pos {
+                if rd > pos || rd > max_dist {
                     continue;
                 }
-                let rl = encoder_lz77::match_len_at(payload, pos, rd);
+                let rl = encoder_lz77::match_len_at(data, pos, rd);
                 if rl < MIN_MATCH {
                     continue;
                 }
@@ -1057,10 +1321,10 @@ fn lz77_to_commands(
                 6u32
             };
             if let Some(dm) =
-                encoder_dict::find_dict_match(dict_index.unwrap(), payload, pos, dict_min_emit)
+                encoder_dict::find_dict_match(dict_index.unwrap(), data, pos, dict_min_emit)
             {
-                let total_out_at_pos: u64 = prev_total_out + pos as u64;
-                let max_dist: u64 = core::cmp::min((1u64 << 16) - 16, total_out_at_pos);
+                let total_out_at_pos: u64 = prev_total_out + (pos - start) as u64;
+                let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
                 let len = dm.word_len as usize;
                 let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[len] as u32;
                 let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
@@ -1083,15 +1347,16 @@ fn lz77_to_commands(
             // only its first and last positions: the ones in between would
             // mostly evict each other from the buckets anyway.
             let end = (pos + best_len).min(payload_len.saturating_sub(MIN_MATCH - 1));
-            match bucket.as_deref_mut() {
-                Some(b) if best_len > LONG_COPY_INSERT_ALL => {
+            match (bucket.as_deref_mut(), mf.as_deref_mut()) {
+                (Some(b), _) if best_len > LONG_COPY_INSERT_ALL => {
                     let tail = (end - LONG_COPY_EDGE).max(pos + LONG_COPY_EDGE);
                     for p in (pos + 1..pos + LONG_COPY_EDGE).chain(tail..end) {
-                        b.insert(payload, p);
+                        b.insert(data, p);
                     }
                 }
-                Some(b) => (pos + 1..end).for_each(|p| b.insert(payload, p)),
-                None => (pos + 1..end).for_each(|p| mf.insert(payload, p)),
+                (Some(b), _) => (pos + 1..end).for_each(|p| b.insert(data, p)),
+                (None, Some(m)) => (pos + 1..end).for_each(|p| m.insert(data, p)),
+                (None, None) => {}
             }
             // Flush pending literals + this copy as a single Command.
             // Swap a fresh empty insert Vec in via the pool to keep
@@ -1146,7 +1411,7 @@ fn lz77_to_commands(
         } else {
             1
         };
-        pending.extend_from_slice(&payload[pos..pos + step]);
+        pending.extend_from_slice(&data[pos..pos + step]);
         pos += step;
     }
 
@@ -1303,7 +1568,7 @@ fn plan_commands(
     mlen: u32,
     ring: &mut DistRing,
     prev_total_out: u64,
-    window_size: u32,
+    max_dist: usize,
     scratch: &mut EncScratch,
 ) {
     use encoder_iac::{copy_to_code, distance_to_normal_code, ic_command_sym, insert_to_code};
@@ -1392,8 +1657,7 @@ fn plan_commands(
                 // must be `> max_dist` at the decoder's read time.
                 let (cc, ceb, cev) = copy_to_code(c.copy_len);
                 let total_out_at_cmd: u64 = prev_total_out + emitted as u64 + insert_len as u64;
-                let max_dist: u64 =
-                    core::cmp::min(window_size.saturating_sub(16) as u64, total_out_at_cmd);
+                let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_cmd);
                 let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[c.copy_len as usize] as u32;
                 let off = (word_idx as u64) | ((transform_id as u64) << nwords_bits);
                 let distance: u64 = max_dist + 1 + off;
@@ -1654,20 +1918,22 @@ fn pick_huffman_strategy(freqs: &[u32], alphabet_size: usize) -> HuffStrategy {
 fn encode_meta_block(
     bw: &mut BitWriter,
     out: &mut Vec<u8>,
-    payload: &[u8],
+    data: &[u8],
+    start: usize,
     is_last: bool,
     ring: &mut DistRing,
     prev_total_out: u64,
+    wbits: u32,
     prev1: u8,
     prev2: u8,
     dict_index: Option<&DictIndex>,
     level: LevelParams,
     scratch: &mut EncScratch,
 ) {
+    let payload = &data[start..];
     let mlen = payload.len() as u32;
     debug_assert!(mlen >= 1 && mlen <= MAX_BLOCK as u32);
-    // Window size = 1 << WBITS = 1 << 16 (the encoder always picks WBITS=16).
-    const WINDOW_SIZE: u32 = 1 << 16;
+    let max_dist = encoder_lz77::max_distance(wbits);
 
     // 1. Run LZ77 + command construction. On the top quality tiers we use
     //    the iterative optimal (zopfli-style) forward DP; otherwise the
@@ -1678,6 +1944,7 @@ fn encode_meta_block(
     //    `plan_commands` then advances the real ring.
     let mut used_optimal = false;
     if level.opt_passes > 0 {
+        scratch.ensure_finder(&level);
         let EncScratch {
             tree,
             cmds,
@@ -1687,15 +1954,17 @@ fn encode_meta_block(
         cmds.clear();
         let dp_finder = encoder_lz77::FinderParams {
             max_chain: level.finder.max_chain,
-            nice_match: level.finder.nice_match.max(258),
+            nice_match: level.tree_nice(),
             cost_match: false,
             bucket_ways: 0,
         };
         encoder_optimal::optimal_parse(
-            payload,
-            tree.get_or_insert_with(TreeFinder::new),
+            data,
+            start,
+            tree.as_mut().expect("built above"),
             dict_index,
             prev_total_out,
+            max_dist,
             *ring,
             level.opt_passes,
             dp_finder,
@@ -1706,16 +1975,18 @@ fn encode_meta_block(
     }
     if !used_optimal {
         lz77_to_commands(
-            payload,
+            data,
+            start,
             dict_index,
             prev_total_out,
-            level.finder,
+            max_dist,
+            &level,
             *ring,
             scratch,
         );
     }
     // 2. Plan + tally frequencies in a single pass.
-    plan_commands(mlen, ring, prev_total_out, WINDOW_SIZE, scratch);
+    plan_commands(mlen, ring, prev_total_out, max_dist, scratch);
 
     // 3. Decide whether to model literal contexts. We do so when the
     //    encoder is on a dictionary-enabled tier (quality ≥ 4) and the
