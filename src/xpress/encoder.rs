@@ -180,19 +180,20 @@ fn hash3(b: [u8; 3]) -> usize {
 /// the emitted match length (and the wire bytes) are unchanged.
 #[inline]
 fn match_forward(input: &[u8], a: usize, b: usize, a_limit: usize) -> usize {
+    // Slice both runs up front so the loops carry no per-step bounds checks
+    // (the caller's `b < a` is not always visible to the optimiser).
+    let n = a_limit - a;
+    let sa = &input[a..a_limit];
+    let sb = &input[b..b + n];
     let mut len = 0usize;
-    while a + len + 8 <= a_limit {
-        let mut xa = [0u8; 8];
-        let mut xb = [0u8; 8];
-        xa.copy_from_slice(&input[a + len..a + len + 8]);
-        xb.copy_from_slice(&input[b + len..b + len + 8]);
-        let x = u64::from_le_bytes(xa) ^ u64::from_le_bytes(xb);
+    for (ca, cb) in sa.as_chunks::<8>().0.iter().zip(sb.as_chunks::<8>().0) {
+        let x = u64::from_le_bytes(*ca) ^ u64::from_le_bytes(*cb);
         if x != 0 {
             return len + (x.trailing_zeros() as usize >> 3);
         }
         len += 8;
     }
-    while a + len < a_limit && input[a + len] == input[b + len] {
+    while len < n && sa[len] == sb[len] {
         len += 1;
     }
     len
