@@ -18,7 +18,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::zstd::encoder::{SeqStore, assign_offset};
-use crate::zstd::fast::{extend, extend_back};
+use crate::zstd::fast::{extend, extend_back, read16};
 use crate::zstd::matcher::MAX_MATCH;
 
 /// Table sizes (log2 of the entry count) for one level.
@@ -96,7 +96,7 @@ impl DoubleFast {
         // The levels' table sizes, as constants: the hashes then shift by a
         // constant and index the tables without a bounds check.
         match (64 - self.long_shift, 64 - self.short_shift) {
-            (16, 15) => self.parse_with::<16, 15>(buf, start, reps, max_dist, out),
+            (16, 14) => self.parse_with::<16, 14>(buf, start, reps, max_dist, out),
             (17, 16) => self.parse_with::<17, 16>(buf, start, reps, max_dist, out),
             _ => self.parse_with::<0, 0>(buf, start, reps, max_dist, out),
         }
@@ -126,8 +126,8 @@ impl DoubleFast {
         if n < start + 16 {
             return start;
         }
-        // A probe reads 8 bytes.
-        let ilimit = n - 8;
+        // A probe reads 8 bytes, a pair of adjacent ones 16.
+        let ilimit = n - 16;
         let mut anchor = start;
         let mut ip = start;
         // The repeat offsets live in a local for the loop.
@@ -157,8 +157,12 @@ impl DoubleFast {
             if ip1 >= ilimit {
                 break;
             }
-            let v0 = read8(buf, ip);
-            let v1 = read8(buf, ip1);
+            let (v0, v1) = if stride == 1 {
+                let x = read16(buf, ip);
+                (x as u64, (x >> 8) as u64)
+            } else {
+                (read8(buf, ip), read8(buf, ip1))
+            };
             let (hl0, hs0) = (hl(v0), hs(v0));
             let (hl1, hs1) = (hl(v1), hs(v1));
             let cl0 = long[hl0] as usize;

@@ -264,7 +264,7 @@ impl LevelParams {
         let dfast = match level {
             2 => Some(DfastParams {
                 long_log: 16,
-                short_log: 15,
+                short_log: 14,
             }),
             3 => Some(DfastParams {
                 long_log: 17,

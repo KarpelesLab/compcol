@@ -38,6 +38,13 @@ fn read8(b: &[u8], i: usize) -> u64 {
 }
 
 #[inline(always)]
+pub(crate) fn read16(b: &[u8], i: usize) -> u128 {
+    let mut w = [0u8; 16];
+    w.copy_from_slice(&b[i..i + 16]);
+    u128::from_le_bytes(w)
+}
+
+#[inline(always)]
 fn read4(b: &[u8], i: usize) -> u32 {
     let mut w = [0u8; 4];
     w.copy_from_slice(&b[i..i + 4]);
@@ -118,8 +125,8 @@ impl Fast {
             return start;
         }
         let step1 = 1 + accel;
-        // A probe reads 8 bytes.
-        let ilimit = n - 8;
+        // A probe reads 8 bytes, a pair of adjacent ones 16.
+        let ilimit = n - 16;
         let mut anchor = start;
         let mut ip = start;
         let mut rp = *reps;
@@ -168,8 +175,12 @@ impl Fast {
                 if ip1 >= ilimit {
                     break;
                 }
-                let v0 = read8(buf, ip);
-                let v1 = read8(buf, ip1);
+                let (v0, v1) = if stride == 1 {
+                    let x = read16(buf, ip);
+                    (x as u64, (x >> 8) as u64)
+                } else {
+                    (read8(buf, ip), read8(buf, ip1))
+                };
                 let h0 = hash6(v0);
                 let h1 = hash6(v1);
                 let c0 = table[h0] as usize;
@@ -259,19 +270,15 @@ pub(crate) fn extend_back(buf: &[u8], b: usize, a: usize, max: usize) -> usize {
 /// Length of the common run of `buf[a..]` and `buf[b..]` (`a < b`), up to
 /// the end of the buffer.
 ///
-/// The first sixteen bytes are compared as two words whose results are
-/// combined without a branch, so matches shorter than that (most of them)
-/// cost one predictable branch.
+/// The first sixteen bytes are compared at once, so matches shorter than
+/// that (most of them) cost one predictable branch.
 #[inline(always)]
 pub(crate) fn extend(buf: &[u8], mut a: usize, mut b: usize) -> usize {
     let n = buf.len();
     let from = b;
     if b + 16 <= n {
-        let x0 = read8(buf, a) ^ read8(buf, b);
-        let x1 = read8(buf, a + 8) ^ read8(buf, b + 8);
-        let l0 = (x0.trailing_zeros() / 8) as usize;
-        let l1 = (x1.trailing_zeros() / 8) as usize;
-        let l = if l0 < 8 { l0 } else { 8 + l1 };
+        let x = read16(buf, a) ^ read16(buf, b);
+        let l = (x.trailing_zeros() / 8) as usize;
         if l < 16 {
             return l;
         }
