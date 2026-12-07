@@ -38,7 +38,7 @@ pub struct HuffTable {
     /// Longest code length of the table.
     pub max_bits: u8,
     /// Indexed by the next [`HUF_MAX_BITS`] bits of the stream (MSB-first):
-    /// `symbol | code_length << 8`. The code is complete, so every entry is
+    /// `code_length | symbol << 8`. The code is complete, so every entry is
     /// filled with a length in `1..=max_bits`.
     lookup: alloc::boxed::Box<[u16; LOOKUP_SIZE]>,
 }
@@ -48,7 +48,7 @@ impl HuffTable {
     #[cfg(test)]
     fn entry(&self, index: usize) -> (u8, u8) {
         let e = self.lookup[index];
-        (e as u8, (e >> 8) as u8)
+        ((e >> 8) as u8, e as u8)
     }
 
     /// Decode one symbol from `br`, consuming exactly its bit length.
@@ -62,12 +62,12 @@ impl HuffTable {
             return Err(Error::Corrupt);
         }
         let e = self.lookup[(raw as usize) & (LOOKUP_SIZE - 1)];
-        let len = u32::from(e >> 8);
+        let len = u32::from(e as u8);
         if len == 0 || len > avail {
             return Err(Error::Corrupt);
         }
         br.consume(len);
-        Ok(e as u8)
+        Ok((e >> 8) as u8)
     }
 
     /// One symbol in a fast loop: the caller guarantees `b.used < 64` and
@@ -75,8 +75,16 @@ impl HuffTable {
     #[inline(always)]
     fn step_fast(&self, b: &mut BackBits<'_>) -> u8 {
         let e = self.lookup[(b.window.wrapping_shl(b.used) >> LOOKUP_SHIFT) as usize];
-        b.used += u32::from(e >> 8);
-        e as u8
+        b.used += u32::from(e as u8);
+        (e >> 8) as u8
+    }
+
+    /// One symbol in [`Self::decode_4streams`]'s rounds.
+    #[inline(always)]
+    fn step_lane(&self, l: &mut Lane) -> u8 {
+        let e = self.lookup[(l.bits >> LOOKUP_SHIFT) as usize];
+        l.bits <<= e & 63;
+        (e >> 8) as u8
     }
 
     /// One symbol anywhere in a stream: reloads first, and fails once the
@@ -87,8 +95,8 @@ impl HuffTable {
             return Err(Error::Corrupt);
         }
         let e = self.lookup[(b.top() >> LOOKUP_SHIFT) as usize];
-        b.used = b.used.saturating_add(u32::from(e >> 8));
-        Ok(e as u8)
+        b.used = b.used.saturating_add(u32::from(e as u8));
+        Ok((e >> 8) as u8)
     }
 
     /// Decode exactly `out.len()` symbols from the single Huffman bitstream
@@ -163,29 +171,36 @@ impl HuffTable {
         // Interleaved rounds while every stream has a full window ahead and
         // every output has room for a round (the fourth is the shortest).
         let mut i = 0usize;
-        while i + SYMS_PER_RELOAD <= last
-            && b1.pos >= 8
-            && b2.pos >= 8
-            && b3.pos >= 8
-            && b4.pos >= 8
-        {
-            b1.reload_fast();
-            b2.reload_fast();
-            b3.reload_fast();
-            b4.reload_fast();
-            let mut t = [[0u8; SYMS_PER_RELOAD]; 4];
-            for j in 0..SYMS_PER_RELOAD {
-                t[0][j] = self.step_fast(&mut b1);
-                t[1][j] = self.step_fast(&mut b2);
-                t[2][j] = self.step_fast(&mut b3);
-                t[3][j] = self.step_fast(&mut b4);
+        if i + SYMS_PER_RELOAD <= last && b1.pos >= 8 && b2.pos >= 8 && b3.pos >= 8 && b4.pos >= 8 {
+            let mut l = [
+                Lane::new(&b1),
+                Lane::new(&b2),
+                Lane::new(&b3),
+                Lane::new(&b4),
+            ];
+            loop {
+                for (lane, b) in l.iter_mut().zip([&b1, &b2, &b3, &b4]) {
+                    lane.reload(b.data);
+                }
+                let end = i + SYMS_PER_RELOAD;
+                for (lane, o) in l.iter_mut().zip([
+                    &mut o1[i..end],
+                    &mut o2[i..end],
+                    &mut o3[i..end],
+                    &mut o4[i..end],
+                ]) {
+                    for x in o.iter_mut() {
+                        *x = self.step_lane(lane);
+                    }
+                }
+                i = end;
+                if !(i + SYMS_PER_RELOAD <= last && l.iter().all(|lane| lane.pos >= 8)) {
+                    break;
+                }
             }
-            let end = i + SYMS_PER_RELOAD;
-            o1[i..end].copy_from_slice(&t[0]);
-            o2[i..end].copy_from_slice(&t[1]);
-            o3[i..end].copy_from_slice(&t[2]);
-            o4[i..end].copy_from_slice(&t[3]);
-            i = end;
+            for (lane, b) in l.iter().zip([&mut b1, &mut b2, &mut b3, &mut b4]) {
+                lane.store(b);
+            }
         }
 
         // Each stream finishes on its own.
@@ -199,6 +214,62 @@ impl HuffTable {
             }
         }
         Ok(())
+    }
+}
+
+/// A stream in [`HuffTable::decode_4streams`]'s rounds: the unread bits of
+/// its window, MSB-aligned, followed by a marker bit and zeros. The marker
+/// moves up with every bit read, so its position tells how many were read
+/// without a counter to keep: with `used` bits of the window read, it is
+/// bit `used - 1`. `used` is kept in `1..=8` after a reload, which leaves
+/// room for a round of [`SYMS_PER_RELOAD`] codes of up to 11 bits.
+struct Lane {
+    /// Start of the window in the stream.
+    pos: usize,
+    bits: u64,
+}
+
+impl Lane {
+    /// A lane from `b` (`b.used` in `1..=8`, as [`BackBits::new`] leaves it).
+    fn new(b: &BackBits<'_>) -> Self {
+        Self {
+            pos: b.pos,
+            bits: Self::mark(b.window, b.used),
+        }
+    }
+
+    /// `window` with its first `used` bits (`1..=64`) read.
+    #[inline(always)]
+    fn mark(window: u64, used: u32) -> u64 {
+        ((window << 1) | 1) << (used - 1)
+    }
+
+    /// Bits of the window read so far, `1..=64`.
+    #[inline(always)]
+    fn used(&self) -> u32 {
+        self.bits.trailing_zeros() + 1
+    }
+
+    /// Slide the window down by whole bytes read, keeping at least one bit
+    /// read. The caller keeps `pos >= 8`, so the window stays in `data`.
+    #[inline(always)]
+    fn reload(&mut self, data: &[u8]) {
+        let used = self.used();
+        let back = (used - 1) >> 3;
+        self.pos -= back as usize;
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&data[self.pos..self.pos + 8]);
+        self.bits = Self::mark(u64::from_le_bytes(w), used - 8 * back);
+    }
+
+    /// Hand the stream's position back to `b`, whose window is the one at
+    /// `self.pos`.
+    fn store(&self, b: &mut BackBits<'_>) {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&b.data[self.pos..self.pos + 8]);
+        b.pos = self.pos;
+        b.window = u64::from_le_bytes(w);
+        b.used = self.used();
     }
 }
 
@@ -267,7 +338,7 @@ fn table_from_lengths(lengths: &[u8]) -> Result<HuffTable, Error> {
         let shift = LOOKUP_BITS - u32::from(len);
         let start = (code << shift) as usize;
         let count = 1usize << shift;
-        let entry = sym as u16 | u16::from(len) << 8;
+        let entry = u16::from(len) | (sym as u16) << 8;
         lookup
             .get_mut(start..start + count)
             .ok_or(Error::Corrupt)?
