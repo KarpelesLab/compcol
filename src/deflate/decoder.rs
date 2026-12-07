@@ -950,6 +950,17 @@ impl Decoder {
                 err = Some(Error::InvalidDistance);
                 break;
             }
+            if length + 32 <= output.len() - op {
+                // Room for the chunked copies' overrun, as in the fast
+                // loop: copy as it does.
+                if distance <= op {
+                    copy_match_fast(output, op, distance, length);
+                    op += length;
+                } else {
+                    op = self.copy_from_window(output, op, distance, length);
+                }
+                continue;
+            }
             let n = self.copy_match(output, &mut op, distance, length);
             if n < length {
                 exit = FastExit::Stopped(HuffmanPhase::EmittingMatch {
