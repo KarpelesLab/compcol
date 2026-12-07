@@ -429,6 +429,8 @@ struct EncScratch {
     bf: Option<BucketFinder>,
     /// Binary-tree match finder of the optimal parse.
     tree: Option<TreeFinder>,
+    /// Tables of the optimal parse.
+    parse: encoder_optimal::ParseTables,
     /// Hash table of the incompressible-block check.
     probe: Box<[u32]>,
     /// Commands produced by the LZ77 pass — each carries an
@@ -474,6 +476,7 @@ impl EncScratch {
             mf: None,
             bf: None,
             tree: None,
+            parse: encoder_optimal::ParseTables::default(),
             probe: alloc::vec![0u32; 1 << 15].into_boxed_slice(),
             cmds: Vec::new(),
             insert_pool: Vec::new(),
@@ -2043,6 +2046,7 @@ fn encode_meta_block(
         scratch.ensure_finder(&level);
         let EncScratch {
             tree,
+            parse,
             cmds,
             insert_pool,
             ..
@@ -2058,6 +2062,7 @@ fn encode_meta_block(
             data,
             start,
             tree.as_mut().expect("built above"),
+            parse,
             dict_index,
             prev_total_out,
             max_dist,

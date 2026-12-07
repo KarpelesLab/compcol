@@ -151,39 +151,44 @@ impl CostModel {
     }
 }
 
-/// A DP node: the optimal way to have encoded `payload[0..pos]`, where
-/// `pos` is the node's index. Literal-only progress sets `copy_len == 0`
-/// and accumulates `insert_len`; a copy resets the run.
+/// A DP node: the cheapest way found to encode `payload[..pos]`, `pos`
+/// being the node's index, through the last command of that way.
 #[derive(Clone, Copy)]
 struct Node {
-    /// Minimal cost in bits to reach this byte position.
+    /// Cost in bits.
     cost: f32,
-    /// Insert-run length of the command that ends here (literals consumed
-    /// immediately before the copy, or the running literal count).
+    /// Literals of the last command: those before its copy, or all of
+    /// them so far when it has no copy (yet).
     insert_len: u32,
-    /// Bytes consumed by the copy (0 for a literal step / stream start).
-    copy_len: u32,
-    /// Back-distance for a normal copy. For a dictionary ref this is the
-    /// synthesised dict distance (used only for the histogram/plan).
+    /// Bytes the copy consumes (0: no copy), with [`DICT`] set for a
+    /// dictionary word: the [`ParseTables::dict`] entry of the position
+    /// the copy starts at.
+    copy: u32,
+    /// Distance of the copy (for a dictionary word, the distance that
+    /// codes it).
     dist: u32,
-    dict_word_idx: u32,
-    dict_tr_id: u8,
-    /// Dictionary word length placed in the copy field.
-    dict_word_len: u8,
-    is_dict: bool,
 }
+
+/// [`Node::copy`] flag of a dictionary word.
+const DICT: u32 = 1 << 31;
 
 impl Node {
     const INF: Node = Node {
         cost: f32::INFINITY,
         insert_len: 0,
-        copy_len: 0,
+        copy: 0,
         dist: 0,
-        dict_word_idx: 0,
-        dict_tr_id: 0,
-        dict_word_len: 0,
-        is_dict: false,
     };
+
+    #[inline(always)]
+    fn copy_len(self) -> u32 {
+        self.copy & !DICT
+    }
+
+    #[inline(always)]
+    fn is_dict(self) -> bool {
+        self.copy & DICT != 0
+    }
 }
 
 /// Command bit cost (everything except the literal run, already priced
@@ -235,11 +240,12 @@ fn dist_ring_at(nodes: &[Node], mut pos: usize, out: &mut [u32; 4]) {
     let mut guard = 0;
     while pos > 0 && filled < 4 && guard < 256 {
         let n = nodes[pos];
-        if n.copy_len == 0 && n.insert_len == 0 {
+        let copy_len = n.copy_len();
+        if copy_len == 0 && n.insert_len == 0 {
             break;
         }
-        let back = n.copy_len as usize + n.insert_len as usize;
-        if !n.is_dict && n.copy_len != 0 && n.dist != 0 {
+        let back = copy_len as usize + n.insert_len as usize;
+        if !n.is_dict() && copy_len != 0 && n.dist != 0 {
             // Skip duplicates of the most recent (code-0 reuse does not
             // push a fresh ring entry).
             if filled == 0 || out[filled - 1] != n.dist {
@@ -255,6 +261,58 @@ fn dist_ring_at(nodes: &[Node], mut pos: usize, out: &mut [u32; 4]) {
     }
 }
 
+/// The optimal parse's tables for one meta-block, kept from one block to
+/// the next so that their memory is reused.
+#[derive(Default)]
+pub(crate) struct ParseTables {
+    /// `n + 1` DP nodes.
+    nodes: Vec<Node>,
+    /// The explicit match candidates of every position, in position order.
+    cand: Vec<Cand>,
+    /// `cand[cand_off[p]..cand_off[p + 1]]` are position `p`'s.
+    cand_off: Vec<u32>,
+    /// The dictionary candidate of every position.
+    dict: Vec<DictCand>,
+}
+
+/// An explicit match candidate.
+#[derive(Clone, Copy)]
+struct Cand {
+    /// Length (17 bits), distance code (bits 17 to 23) and the number of
+    /// extra bits of the distance (from bit 24).
+    meta: u32,
+    dist: u32,
+}
+
+impl Cand {
+    #[inline(always)]
+    fn len(self) -> usize {
+        (self.meta & 0x1_FFFF) as usize
+    }
+
+    #[inline(always)]
+    fn dcode(self) -> u32 {
+        (self.meta >> 17) & 0x7F
+    }
+
+    #[inline(always)]
+    fn dextra_bits(self) -> u32 {
+        self.meta >> 24
+    }
+}
+
+/// A dictionary-match candidate at some position (`emit_len == 0`: none).
+#[derive(Clone, Copy, Default)]
+struct DictCand {
+    distance: u32,
+    word_idx: u16,
+    dcode: u8,
+    dextra_bits: u8,
+    emit_len: u8,
+    tr_id: u8,
+    word_len: u8,
+}
+
 /// Run the iterative optimal parse and append the chosen commands to
 /// `cmds`. On any internal inconsistency `cmds` is cleared so the caller
 /// can fall back to the greedy parse.
@@ -263,6 +321,7 @@ pub(crate) fn optimal_parse(
     data: &[u8],
     start: usize,
     tree: &mut TreeFinder,
+    tables: &mut ParseTables,
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
     max_dist: usize,
@@ -278,128 +337,83 @@ pub(crate) fn optimal_parse(
         return;
     }
 
-    let use_dict = dict_index.is_some();
-
-    // Precompute every position's match candidates *once*, filling the
-    // hash chains as we go. The candidates don't change between passes (only
-    // the cost model does), so caching them makes the extra iterations
-    // nearly free — the per-pass work is just the DP relaxation.
-    let cache = MatchCache::build(
+    // Find every position's match candidates *once*, filling the tree as
+    // we go. They don't change between passes (only the cost model
+    // does), so the extra passes cost only the DP relaxation.
+    tables.find_candidates(
         data,
         start,
         tree,
         dict_index,
         prev_total_out,
         max_dist,
-        use_dict,
         finder,
     );
 
     let mut model = CostModel::estimate(payload);
-    let mut nodes: Vec<Node> = vec![Node::INF; n + 1];
+    tables.nodes.clear();
+    tables.nodes.resize(n + 1, Node::INF);
 
     let passes = iterations.max(1);
     for iter in 0..passes {
-        forward_dp(
-            data, start, max_dist, &cache, ring_start, &model, &mut nodes,
-        );
-        if !nodes[n].cost.is_finite() {
+        forward_dp(data, start, max_dist, tables, ring_start, &model);
+        if !tables.nodes[n].cost.is_finite() {
             cmds.clear();
             return;
         }
         if iter + 1 == passes {
             break;
         }
-        let (lit_hist, cmd_hist, dist_hist) = histogram_path(payload, &nodes, ring_start);
+        let (lit_hist, cmd_hist, dist_hist) =
+            histogram_path(payload, &tables.nodes, &tables.dict, ring_start);
         model = CostModel::from_hist(&lit_hist, &cmd_hist, &dist_hist);
     }
 
-    emit_path(payload, &nodes, cmds, insert_pool);
+    emit_path(payload, &tables.nodes, &tables.dict, cmds, insert_pool);
 }
 
-/// A dictionary-match candidate at some position.
-#[derive(Clone, Copy)]
-struct DictCand {
-    distance: u32,
-    dcode: u32,
-    dextra_bits: u32,
-    emit_len: u32,
-    word_idx: u32,
-    tr_id: u8,
-    word_len: u8,
-}
-
-/// Per-position precomputed match candidates, shared across DP passes.
-struct MatchCache {
-    /// Flat list of `(len, dist)` explicit-match candidates.
-    cand: Vec<(u32, u32)>,
-    /// `cand_off[p]..cand_off[p+1]` is position `p`'s candidate slice.
-    cand_off: Vec<u32>,
-    /// Precomputed `(dcode, dextra_bits)` for each explicit candidate,
-    /// aligned with `cand`.
-    cand_dcode: Vec<(u32, u32)>,
-    /// One optional dictionary candidate per position.
-    dict: Vec<Option<DictCand>>,
-}
-
-impl MatchCache {
+impl ParseTables {
+    /// Fill the candidate tables for the block `data[start..]`.
     #[allow(clippy::too_many_arguments)]
-    fn build(
+    fn find_candidates(
+        &mut self,
         data: &[u8],
         start: usize,
         tree: &mut TreeFinder,
         dict_index: Option<&DictIndex>,
         prev_total_out: u64,
         max_dist: usize,
-        use_dict: bool,
         finder: FinderParams,
-    ) -> Self {
+    ) {
         let payload = &data[start..];
         let n = payload.len();
-        let mut cand: Vec<(u32, u32)> = Vec::with_capacity(n);
-        let mut cand_dcode: Vec<(u32, u32)> = Vec::with_capacity(n);
-        let mut cand_off: Vec<u32> = Vec::with_capacity(n + 1);
-        let mut dict: Vec<Option<DictCand>> = Vec::with_capacity(n);
+        self.cand.clear();
+        self.cand_off.clear();
+        self.dict.clear();
+        self.cand_off.reserve(n + 1);
+        self.dict.reserve(n);
 
         let mut buf = [(0u32, 0u32); 16];
         for p in 0..n {
-            cand_off.push(cand.len() as u32);
+            self.cand_off.push(self.cand.len() as u32);
             let cnt = tree.insert_and_find(data, start + p, finder.max_chain, &mut buf);
             for &(clen, cdist) in &buf[..cnt] {
+                debug_assert!(clen as usize <= MAX_MATCH);
                 if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
-                    cand.push((clen, cdist));
-                    cand_dcode.push((dcode, ndb));
+                    self.cand.push(Cand {
+                        meta: clen | dcode << 17 | ndb << 24,
+                        dist: cdist,
+                    });
                 }
             }
-            dict.push(dict_candidate(
-                payload,
-                dict_index,
-                prev_total_out,
-                max_dist,
-                use_dict,
-                p,
-            ));
+            self.dict.push(
+                dict_candidate(payload, dict_index, prev_total_out, max_dist, p)
+                    .unwrap_or_default(),
+            );
         }
-        cand_off.push(cand.len() as u32);
-        Self {
-            cand,
-            cand_off,
-            cand_dcode,
-            dict,
-        }
-    }
-
-    #[inline]
-    fn explicit(&self, p: usize) -> ExplicitCands<'_> {
-        let lo = self.cand_off[p] as usize;
-        let hi = self.cand_off[p + 1] as usize;
-        (&self.cand[lo..hi], &self.cand_dcode[lo..hi])
+        self.cand_off.push(self.cand.len() as u32);
     }
 }
-
-/// `(len, dist)` candidates paired with their precomputed
-/// `(dcode, dist_extra_bits)`.
-type ExplicitCands<'a> = (&'a [(u32, u32)], &'a [(u32, u32)]);
 
 /// Compute the single dictionary-match candidate at position `p`, if any.
 fn dict_candidate(
@@ -407,11 +421,10 @@ fn dict_candidate(
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
     max_dist: usize,
-    use_dict: bool,
     p: usize,
 ) -> Option<DictCand> {
     let n = payload.len();
-    if !use_dict || p + 4 > n {
+    if p + 4 > n {
         return None;
     }
     let dm = encoder_dict::find_dict_match(dict_index?, payload, p, 4)?;
@@ -431,35 +444,46 @@ fn dict_candidate(
     }
     Some(DictCand {
         distance: distance as u32,
-        dcode,
-        dextra_bits: ndb,
-        emit_len: emit_len as u32,
-        word_idx: dm.word_idx,
+        word_idx: u16::try_from(dm.word_idx).ok()?,
+        dcode: dcode as u8,
+        dextra_bits: ndb as u8,
+        emit_len: u8::try_from(emit_len).ok().filter(|&l| l > 0)?,
         tr_id: dm.transform_id,
         word_len: dm.word_len,
     })
 }
 
 /// One forward DP pass: fill `nodes[1..=n]` with least-cost arrivals,
-/// using the precomputed match cache.
+/// using the precomputed candidates.
 fn forward_dp(
     data: &[u8],
     start: usize,
     max_dist: usize,
-    cache: &MatchCache,
+    tables: &mut ParseTables,
     ring_start: DistRing,
     model: &CostModel,
-    nodes: &mut [Node],
 ) {
     let payload = &data[start..];
     let n = payload.len();
-    for node in nodes.iter_mut() {
-        *node = Node::INF;
-    }
+    let ParseTables {
+        nodes,
+        cand,
+        cand_off,
+        dict,
+    } = tables;
+    let nodes = &mut nodes[..=n];
+    nodes.fill(Node::INF);
     nodes[0] = Node {
         cost: 0.0,
         ..Node::INF
     };
+
+    // The distance part of the cost of the repeat codes 0..=3, and those
+    // codes cheapest first (lowest code on ties): the order in which they
+    // would win.
+    let rep_dist_cost: [f32; 4] = core::array::from_fn(|k| model.dist.get(k));
+    let mut order = [0usize, 1, 2, 3];
+    order.sort_by(|&a, &b| rep_dist_cost[a].total_cmp(&rep_dist_cost[b]));
 
     let mut ring4 = [0u32; 4];
     // Positions before this lie inside a long copy taken whole (see
@@ -474,11 +498,7 @@ fn forward_dp(
         // The running literal-run length entering position `p` is the
         // accumulated insert for the *next* command. A copy-end node
         // restarts the run at 0; a literal-step node carries its count.
-        let run_in = if here.copy_len == 0 {
-            here.insert_len
-        } else {
-            0
-        };
+        let run_in = if here.copy == 0 { here.insert_len } else { 0 };
 
         // (a) Literal step: extend the running insert run by one byte. The
         //     per-literal cost is added incrementally so a copy starting
@@ -490,12 +510,8 @@ fn forward_dp(
                 *nx = Node {
                     cost: lit_c,
                     insert_len: run_in.wrapping_add(1),
-                    copy_len: 0,
+                    copy: 0,
                     dist: 0,
-                    dict_word_idx: 0,
-                    dict_tr_id: 0,
-                    dict_word_len: 0,
-                    is_dict: false,
                 };
             }
         }
@@ -507,34 +523,34 @@ fn forward_dp(
         if p < skip_copies_until {
             continue;
         }
+        let (ins_code, _, _) = insert_to_code(insert_len);
 
         // (b) Copy transitions.
         if p + MIN_MATCH <= n {
             dist_ring_at(nodes, p, &mut ring4);
-            let seed = ring_start;
-            let ring_get = |k: usize| -> u32 {
+            // The ring as the decoder would have it here: the distances of
+            // the path, then those of the block start.
+            let slots: [i32; 4] = core::array::from_fn(|k| {
                 if ring4[k] != 0 {
-                    ring4[k]
+                    ring4[k] as i32
                 } else {
-                    let v = seed.nth_last((k + 1) as u32);
-                    if v > 0 { v as u32 } else { 0 }
+                    ring_start.nth_last((k + 1) as u32)
                 }
-            };
+            });
 
             // Repeat-distance match lengths, and whether any copy from
             // here (repeat or explicit) reaches `LONG_COPY`.
             let mut rep_len = [0usize; 4];
-            for (k, rl) in rep_len.iter_mut().enumerate() {
-                let d = ring_get(k);
-                if d == 0 || d as usize > start + p || d as usize > max_dist {
+            for (rl, &d) in rep_len.iter_mut().zip(&slots) {
+                if d <= 0 || d as usize > start + p || d as usize > max_dist {
                     continue;
                 }
                 *rl = match_len_at(data, start + p, d as usize)
                     .min(MAX_MATCH)
                     .min(n - p);
             }
-            let (cands, dcodes) = cache.explicit(p);
-            let explicit_max = cands.last().map_or(0, |&(l, _)| l as usize);
+            let cands = &cand[cand_off[p] as usize..cand_off[p + 1] as usize];
+            let explicit_max = cands.last().map_or(0, |c| c.len());
             let longest = rep_len
                 .iter()
                 .copied()
@@ -561,12 +577,8 @@ fn forward_dp(
             // distance part is no cheaper than that of an earlier-relaxed
             // one can only tie or lose at the lengths that one covers;
             // those lengths are skipped (ties keep the earlier arrival
-            // anyway). Repeat codes go cheapest first, lowest code on ties
-            // — the order in which they would win.
-            let (ins_code, _, _) = insert_to_code(insert_len);
-            let rep_dist_cost: [f32; 4] = core::array::from_fn(|k| model.dist.get(k));
-            let mut order = [0usize, 1, 2, 3];
-            order.sort_by(|&a, &b| rep_dist_cost[a].total_cmp(&rep_dist_cost[b]));
+            // anyway).
+            //
             // Longest length covered by repeat candidates whose distance
             // part costs at most `c`.
             let rep_cover = |c: f32| -> usize {
@@ -582,7 +594,7 @@ fn forward_dp(
                 if maxl < MIN_MATCH || maxl <= covered {
                     continue;
                 }
-                let d = ring_get(k);
+                let d = slots[k] as u32;
                 let first = if long { maxl } else { covered + 1 };
                 covered = maxl;
                 for_each_copy_code(first, maxl, |code, lo, hi| {
@@ -592,9 +604,9 @@ fn forward_dp(
                 });
             }
 
-            // Explicit chain matches (precomputed). Candidates have
-            // strictly increasing length, each at the closest distance
-            // achieving that length. For candidate `j` spanning lengths
+            // Explicit matches (precomputed). Candidates have strictly
+            // increasing length, each at the closest distance achieving
+            // that length. For candidate `j` spanning lengths
             // `(prev_len, len_j]`, that distance is the cheapest available
             // for every length in the band, so we relax all of them.
             //
@@ -603,12 +615,13 @@ fn forward_dp(
             // full distance symbol + extra bits — price it as the cheaper
             // of the two so the DP prefers ring-reusing matches.
             let mut prev_len = MIN_MATCH - 1;
-            for (&(clen, cdist), &(dcode, ndb)) in cands.iter().zip(dcodes.iter()) {
-                let maxl = (clen as usize).min(MAX_MATCH).min(n - p);
+            for &c in cands {
+                let maxl = c.len().min(MAX_MATCH).min(n - p);
                 if maxl <= prev_len {
                     continue;
                 }
-                let short = ring_short_code(&ring4, &seed, cdist);
+                let (dcode, ndb) = (c.dcode(), c.dextra_bits());
+                let short = ring_short_code(&slots, c.dist);
                 let mut dist_part = model.dist.get(dcode as usize);
                 if let Some(sc) = short {
                     dist_part = dist_part.min(model.dist.get(sc as usize));
@@ -632,96 +645,59 @@ fn forward_dp(
                         }
                         None => copy_start_cost + full,
                     };
-                    relax_band(nodes, p, lo, hi, cost, insert_len, cdist);
+                    relax_band(nodes, p, lo, hi, cost, insert_len, c.dist);
                 });
             }
         }
 
         // (c) Dictionary reference (precomputed).
-        if let Some(dc) = cache.dict[p] {
+        let dc = dict[p];
+        if dc.emit_len != 0 {
             let dest = p + dc.emit_len as usize;
-            let (ins_code, _, _) = insert_to_code(insert_len);
             let (copy_code, _, _) = copy_to_code(dc.word_len as u32);
             let cost = copy_start_cost
-                + command_cost(model, ins_code, copy_code, dc.dcode, dc.dextra_bits);
-            relax(
-                nodes,
-                dest,
-                cost,
-                insert_len,
-                dc.emit_len,
-                dc.distance,
-                Some((dc.word_idx, dc.tr_id, dc.word_len)),
-            );
+                + command_cost(
+                    model,
+                    ins_code,
+                    copy_code,
+                    dc.dcode as u32,
+                    dc.dextra_bits as u32,
+                );
+            let nd = &mut nodes[dest];
+            if cost < nd.cost {
+                *nd = Node {
+                    cost,
+                    insert_len,
+                    copy: dc.emit_len as u32 | DICT,
+                    dist: dc.distance,
+                };
+            }
         }
     }
 }
 
-/// Return the short distance code (0..=15) for `dist` given the recent
-/// ring (reconstructed `ring4`, falling back to the block-start `seed`),
-/// or `None` if `dist` needs a full distance symbol. Mirrors the subset
-/// of `DistRing::try_short_code` the DP relies on.
+/// Return the short distance code (0..=15) for `dist` given the ring
+/// `slots` (most recent first), or `None` if `dist` needs a full distance
+/// symbol. Mirrors `DistRing::try_short_code`.
 #[inline]
-fn ring_short_code(ring4: &[u32; 4], seed: &DistRing, dist: u32) -> Option<u32> {
-    let slot = |k: usize| -> i32 {
-        if ring4[k] != 0 {
-            ring4[k] as i32
-        } else {
-            seed.nth_last((k + 1) as u32)
-        }
-    };
+fn ring_short_code(slots: &[i32; 4], dist: u32) -> Option<u32> {
     let d = dist as i32;
-    let last = slot(0);
-    let last2 = slot(1);
-    if d == last {
-        return Some(0);
+    if let Some(k) = slots.iter().position(|&s| s == d) {
+        return Some(k as u32);
     }
-    if d == last2 {
-        return Some(1);
+    if d <= 0 {
+        return None;
     }
-    if d == slot(2) {
-        return Some(2);
+    // Codes 4..=9: the last distance -1, +1, -2, +2, -3, +3; 10..=15: the
+    // same around the one before (an offset of 0 matched above).
+    const NEAR: [u32; 7] = [8, 6, 4, 0, 5, 7, 9];
+    let off = d.wrapping_sub(slots[0]).wrapping_add(3) as u32;
+    if off < 7 {
+        return Some(NEAR[off as usize]);
     }
-    if d == slot(3) {
-        return Some(3);
-    }
-    if d > 0 {
-        if d == last - 1 {
-            return Some(4);
-        }
-        if d == last + 1 {
-            return Some(5);
-        }
-        if d == last - 2 {
-            return Some(6);
-        }
-        if d == last + 2 {
-            return Some(7);
-        }
-        if d == last - 3 {
-            return Some(8);
-        }
-        if d == last + 3 {
-            return Some(9);
-        }
-        if d == last2 - 1 {
-            return Some(10);
-        }
-        if d == last2 + 1 {
-            return Some(11);
-        }
-        if d == last2 - 2 {
-            return Some(12);
-        }
-        if d == last2 + 2 {
-            return Some(13);
-        }
-        if d == last2 - 3 {
-            return Some(14);
-        }
-        if d == last2 + 3 {
-            return Some(15);
-        }
+    let off = d.wrapping_sub(slots[1]).wrapping_add(3) as u32;
+    if off < 7 {
+        return Some(NEAR[off as usize] + 6);
     }
     None
 }
@@ -743,52 +719,9 @@ fn relax_band(
             *nd = Node {
                 cost,
                 insert_len,
-                copy_len: len as u32,
+                copy: len as u32,
                 dist,
-                ..Node::INF
             };
-        }
-    }
-}
-
-/// Relax a copy transition landing at `dest`.
-#[inline]
-fn relax(
-    nodes: &mut [Node],
-    dest: usize,
-    cost: f32,
-    insert_len: u32,
-    copy_len: u32,
-    dist: u32,
-    dict: Option<(u32, u8, u8)>,
-) {
-    let nd = &mut nodes[dest];
-    if cost < nd.cost {
-        match dict {
-            Some((word_idx, tr_id, word_len)) => {
-                *nd = Node {
-                    cost,
-                    insert_len,
-                    copy_len,
-                    dist,
-                    dict_word_idx: word_idx,
-                    dict_tr_id: tr_id,
-                    dict_word_len: word_len,
-                    is_dict: true,
-                };
-            }
-            None => {
-                *nd = Node {
-                    cost,
-                    insert_len,
-                    copy_len,
-                    dist,
-                    dict_word_idx: 0,
-                    dict_tr_id: 0,
-                    dict_word_len: 0,
-                    is_dict: false,
-                };
-            }
         }
     }
 }
@@ -809,7 +742,7 @@ fn collect_path(payload: &[u8], nodes: &[Node]) -> Option<Vec<(usize, usize, Nod
         if !node.cost.is_finite() {
             return None;
         }
-        let span = node.copy_len as usize + node.insert_len as usize;
+        let span = node.copy_len() as usize + node.insert_len as usize;
         if span == 0 || span > pos {
             return None;
         }
@@ -826,6 +759,7 @@ fn collect_path(payload: &[u8], nodes: &[Node]) -> Option<Vec<(usize, usize, Nod
 fn histogram_path(
     payload: &[u8],
     nodes: &[Node],
+    dict: &[DictCand],
     ring_start: DistRing,
 ) -> ([u32; 256], [u32; 704], [u32; 64]) {
     let mut lit_hist = [0u32; 256];
@@ -844,21 +778,20 @@ fn histogram_path(
         for &b in &payload[start..copy_start] {
             lit_hist[b as usize] += 1;
         }
-        if node.copy_len == 0 {
-            let (ins_code, _, _) = insert_to_code(ins as u32);
+        let (ins_code, _, _) = insert_to_code(ins as u32);
+        if node.copy == 0 {
             cmd_hist[ic_command_sym(ins_code, 0, false) as usize] += 1;
             continue;
         }
-        let copy_field = if node.is_dict {
-            node.dict_word_len as u32
+        let copy_field = if node.is_dict() {
+            dict[copy_start].word_len as u32
         } else {
-            node.copy_len
+            node.copy_len()
         };
-        let (ins_code, _, _) = insert_to_code(ins as u32);
         let (copy_code, _, _) = copy_to_code(copy_field);
         cmd_hist[ic_command_sym(ins_code, copy_code, false) as usize] += 1;
 
-        if node.is_dict {
+        if node.is_dict() {
             if let Some((dcode, _, _)) = distance_to_normal_code(node.dist) {
                 dist_hist[dcode as usize] += 1;
             }
@@ -882,6 +815,7 @@ fn histogram_path(
 fn emit_path(
     payload: &[u8],
     nodes: &[Node],
+    dict: &[DictCand],
     cmds: &mut Vec<Command>,
     insert_pool: &mut Vec<Vec<u8>>,
 ) {
@@ -899,26 +833,27 @@ fn emit_path(
         let mut buf = insert_pool.pop().unwrap_or_default();
         buf.clear();
         buf.extend_from_slice(&payload[start..copy_start]);
-        if node.copy_len == 0 {
+        if node.copy == 0 {
             cmds.push(Command {
                 insert: buf,
                 copy_len: 0,
                 kind: CopyKind::None,
             });
-        } else if node.is_dict {
+        } else if node.is_dict() {
+            let dc = dict[copy_start];
             cmds.push(Command {
                 insert: buf,
-                copy_len: node.dict_word_len as u32,
+                copy_len: dc.word_len as u32,
                 kind: CopyKind::Dict {
-                    word_idx: node.dict_word_idx,
-                    transform_id: node.dict_tr_id,
-                    emit_len: node.copy_len,
+                    word_idx: dc.word_idx as u32,
+                    transform_id: dc.tr_id,
+                    emit_len: node.copy_len(),
                 },
             });
         } else {
             cmds.push(Command {
                 insert: buf,
-                copy_len: node.copy_len,
+                copy_len: node.copy_len(),
                 kind: CopyKind::Backref {
                     distance: node.dist,
                 },
