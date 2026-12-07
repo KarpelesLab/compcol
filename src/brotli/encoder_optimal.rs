@@ -20,7 +20,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::encoder_dict::{self, DictIndex, IdTransform};
+use super::encoder_dict::{self, DictIndex};
 use super::encoder_iac::{
     COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym, insert_to_code,
 };
@@ -241,7 +241,6 @@ pub(crate) fn optimal_parse(
     payload: &[u8],
     mf: &mut MatchFinder,
     dict_index: Option<&DictIndex>,
-    id_transforms: Option<&[IdTransform]>,
     prev_total_out: u64,
     ring_start: DistRing,
     iterations: u32,
@@ -254,22 +253,14 @@ pub(crate) fn optimal_parse(
         return;
     }
 
-    let use_dict = dict_index.is_some() && id_transforms.is_some();
+    let use_dict = dict_index.is_some();
 
     // Precompute every position's match candidates *once*, filling the
     // hash chains as we go. The candidates don't change between passes (only
     // the cost model does), so caching them makes the extra iterations
     // nearly free — the per-pass work is just the DP relaxation.
     mf.reset();
-    let cache = MatchCache::build(
-        payload,
-        mf,
-        dict_index,
-        id_transforms,
-        prev_total_out,
-        use_dict,
-        finder,
-    );
+    let cache = MatchCache::build(payload, mf, dict_index, prev_total_out, use_dict, finder);
 
     let mut model = CostModel::estimate(payload);
     let mut nodes: Vec<Node> = vec![Node::INF; n + 1];
@@ -321,7 +312,6 @@ impl MatchCache {
         payload: &[u8],
         mf: &mut MatchFinder,
         dict_index: Option<&DictIndex>,
-        id_transforms: Option<&[IdTransform]>,
         prev_total_out: u64,
         use_dict: bool,
         finder: FinderParams,
@@ -356,7 +346,6 @@ impl MatchCache {
             dict.push(dict_candidate(
                 payload,
                 dict_index,
-                id_transforms,
                 prev_total_out,
                 use_dict,
                 p,
@@ -387,7 +376,6 @@ type ExplicitCands<'a> = (&'a [(u32, u32)], &'a [(u32, u32)]);
 fn dict_candidate(
     payload: &[u8],
     dict_index: Option<&DictIndex>,
-    id_transforms: Option<&[IdTransform]>,
     prev_total_out: u64,
     use_dict: bool,
     p: usize,
@@ -396,7 +384,7 @@ fn dict_candidate(
     if !use_dict || p + 4 > n {
         return None;
     }
-    let dm = encoder_dict::find_dict_match(dict_index?, id_transforms?, payload, p, 4)?;
+    let dm = encoder_dict::find_dict_match(dict_index?, payload, p, 4)?;
     let total_out_at_pos: u64 = prev_total_out + p as u64;
     let max_dist: u64 = core::cmp::min((1u64 << 16) - 16, total_out_at_pos);
     let wl = dm.word_len as usize;

@@ -87,7 +87,7 @@ use alloc::rc::Rc;
 use context::ContextMode;
 use huffman::{BitSource, HuffmanDecoder};
 
-use encoder_dict::{DictIndex, IdTransform};
+use encoder_dict::DictIndex;
 use encoder_huffman::reverse_bits;
 use encoder_lz77::MatchFinder;
 
@@ -313,9 +313,6 @@ pub struct Encoder {
     /// Lazily built static-dictionary index for encoder-side dictionary
     /// references. The index is ~80 KiB and is reused across meta-blocks.
     dict_index: Option<Rc<DictIndex>>,
-    /// Cached identity-transform table (~64 entries). Used together with
-    /// `dict_index` during the LZ77 pass.
-    id_transforms: Option<Rc<Vec<IdTransform>>>,
     /// Match-finder tuning + feature toggles derived from
     /// [`EncoderConfig::quality`]. Persisted across `reset` since
     /// configuration is meant to survive resets.
@@ -428,21 +425,17 @@ impl Encoder {
             prev_out1: 0,
             prev_out2: 0,
             dict_index: None,
-            id_transforms: None,
             params: LevelParams::from_quality(config.quality),
             scratch: None,
         }
     }
 
-    /// Build (or reuse) the dictionary index and identity-transform
-    /// table. Both are cached on the encoder so multi-meta-block streams
-    /// pay the build cost once.
+    /// Build (or reuse) the dictionary index (words and transforms). It
+    /// is cached on the encoder so multi-meta-block streams pay the build
+    /// cost once.
     fn ensure_dict_index(&mut self) {
         if self.dict_index.is_none() {
             self.dict_index = Some(Rc::new(DictIndex::build()));
-        }
-        if self.id_transforms.is_none() {
-            self.id_transforms = Some(Rc::new(encoder_dict::identity_transforms()));
         }
     }
 
@@ -496,7 +489,6 @@ impl Encoder {
             self.scratch = Some(EncScratch::new());
         }
         let dict_index = self.dict_index.clone();
-        let id_transforms = self.id_transforms.clone();
         let scratch = self.scratch.as_mut().expect("scratch initialised above");
         scratch.prepare();
         // We treat `pending[start..start + mlen]` as the payload in place —
@@ -518,7 +510,6 @@ impl Encoder {
             prev_out1,
             prev_out2,
             dict_index.as_deref(),
-            id_transforms.as_deref().map(|v| v.as_slice()),
             self.params,
             scratch,
         );
@@ -754,7 +745,7 @@ impl RawEncoder for Encoder {
         self.prev_total_out = 0;
         self.prev_out1 = 0;
         self.prev_out2 = 0;
-        // Keep `dict_index`, `id_transforms`, `params`, and `scratch` —
+        // Keep `dict_index`, `params`, and `scratch` —
         // they're immutable tables / configuration / capacity we'd
         // rebuild identically. `scratch` is `prepare()`d before the next
         // meta-block so any stale state from the previous run is wiped.
@@ -827,12 +818,11 @@ fn has_distinct_bytes_counts_across_skipped_runs() {
 /// of the same stream; dictionary references are gated on the per-
 /// command `max_dist`, which depends on the running output total.
 ///
-/// When `dict_index` / `id_transforms` are `None` (low quality tiers),
+/// When `dict_index` is `None` (low quality tiers),
 /// the static-dictionary path is skipped entirely.
 fn lz77_to_commands(
     payload: &[u8],
     dict_index: Option<&encoder_dict::DictIndex>,
-    id_transforms: Option<&[encoder_dict::IdTransform]>,
     prev_total_out: u64,
     finder_params: encoder_lz77::FinderParams,
     ring_start: DistRing,
@@ -846,8 +836,7 @@ fn lz77_to_commands(
     //
     // We also disable it when the caller passed no dictionary index
     // (low quality tier).
-    let use_dict =
-        dict_index.is_some() && id_transforms.is_some() && has_distinct_bytes(payload, 5);
+    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5);
 
     // Pre-reserve enough capacity for a worst-case command-count
     // estimate (one per ~8 input bytes is generous for compressible
@@ -993,13 +982,9 @@ fn lz77_to_commands(
             } else {
                 6u32
             };
-            if let Some(dm) = encoder_dict::find_dict_match(
-                dict_index.unwrap(),
-                id_transforms.unwrap(),
-                payload,
-                pos,
-                dict_min_emit,
-            ) {
+            if let Some(dm) =
+                encoder_dict::find_dict_match(dict_index.unwrap(), payload, pos, dict_min_emit)
+            {
                 let total_out_at_pos: u64 = prev_total_out + pos as u64;
                 let max_dist: u64 = core::cmp::min((1u64 << 16) - 16, total_out_at_pos);
                 let len = dm.word_len as usize;
@@ -1581,7 +1566,6 @@ fn encode_meta_block(
     prev1: u8,
     prev2: u8,
     dict_index: Option<&DictIndex>,
-    id_transforms: Option<&[IdTransform]>,
     level: LevelParams,
     scratch: &mut EncScratch,
 ) {
@@ -1615,7 +1599,6 @@ fn encode_meta_block(
             payload,
             mf,
             dict_index,
-            id_transforms,
             prev_total_out,
             *ring,
             level.opt_passes,
@@ -1629,7 +1612,6 @@ fn encode_meta_block(
         lz77_to_commands(
             payload,
             dict_index,
-            id_transforms,
             prev_total_out,
             level.finder,
             *ring,

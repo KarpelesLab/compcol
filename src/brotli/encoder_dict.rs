@@ -20,9 +20,15 @@ use alloc::vec::Vec;
 use super::dictionary::{self, MAX_DICTIONARY_WORD_LENGTH, MIN_DICTIONARY_WORD_LENGTH};
 use super::transforms::{PREFIX_SUFFIX, TRANSFORMS, Tr};
 
-const HASH_BITS: u32 = 15;
-const HASH_SIZE: usize = 1 << HASH_BITS;
-const NIL: u16 = u16::MAX;
+/// log2 of the number of slots in the key table. There are fewer than
+/// 13,504 distinct 4-byte word prefixes, so the table stays under half
+/// full and a miss usually ends at the first or second probe.
+const KEY_BITS: u32 = 15;
+const KEY_SLOTS: usize = 1 << KEY_BITS;
+
+/// Longest run of same-prefix words a lookup walks (the most common
+/// prefixes have dozens of words; the longest words come first).
+const MAX_WORDS_PER_KEY: usize = 32;
 
 /// Total number of dictionary words across all length classes.
 /// 13,504 = 2^14 + ε.
@@ -41,103 +47,172 @@ const fn compute_num_words() -> usize {
     total
 }
 
-/// Packed (length, word_idx) — length in low 5 bits, word_idx in upper.
-/// Max length 24 fits in 5 bits; max word_idx (1<<10 = 1024) fits in 11 bits.
+/// One dictionary word: its byte offset in [`dictionary::DATA`], its
+/// index within its length class, and its length.
 #[derive(Clone, Copy, Debug)]
-struct WordRef(u32);
+struct WordRef {
+    off: u32,
+    idx: u16,
+    len: u8,
+}
 
 impl WordRef {
-    const fn new(len: u8, idx: u32) -> Self {
-        Self((idx << 5) | (len as u32 & 0x1F))
-    }
-    fn len(self) -> u8 {
-        (self.0 & 0x1F) as u8
-    }
-    fn idx(self) -> u32 {
-        self.0 >> 5
+    fn bytes(self) -> &'static [u8] {
+        let off = self.off as usize;
+        &dictionary::DATA[off..off + self.len as usize]
     }
 }
 
-/// Dictionary hash index. `head[h]` points into `entries[]` via `prev`-
-/// chained slots. Each slot is a `(WordRef, next_idx)` pair.
+/// Open-addressing slot: every word whose first four bytes (read as a
+/// little-endian `u32`) equal `key` sits in `words[start..start + count]`.
+/// `count == 0` marks an empty slot.
+#[derive(Clone, Copy, Debug, Default)]
+struct KeySlot {
+    key: u32,
+    start: u16,
+    count: u16,
+}
+
+/// Transforms that share a prefix and body kind, so one key lookup and
+/// one body comparison per word serve all of them; they differ only in
+/// the suffix.
+#[derive(Debug)]
+struct TransformGroup {
+    prefix: &'static [u8],
+    body: BodyKind,
+    /// Index of the group's first transform in `DictIndex::transforms`
+    /// (members are contiguous, in increasing transform id).
+    first: usize,
+    /// Bit `i`: member `first + i` has an empty suffix.
+    empty_suffix: u64,
+    /// `by_first[b]` bit `i`: member `first + i` has a suffix starting
+    /// with byte `b`.
+    by_first: [u64; 256],
+}
+
+/// Encoder-side index of the static dictionary: words grouped by their
+/// exact 4-byte prefix behind an open-addressing table, plus the
+/// identity/uppercase-first transforms grouped by prefix.
 pub(crate) struct DictIndex {
-    head: Box<[u16; HASH_SIZE]>,
-    entries: Box<[(WordRef, u16)]>,
+    slots: Box<[KeySlot]>,
+    words: Box<[WordRef]>,
+    transforms: Vec<IdTransform>,
+    groups: Vec<TransformGroup>,
 }
 
 impl core::fmt::Debug for DictIndex {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("DictIndex")
-            .field("hash_size", &HASH_SIZE)
-            .field("entries", &self.entries.len())
+            .field("words", &self.words.len())
+            .field("transforms", &self.transforms.len())
             .finish()
     }
 }
 
-fn hash4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 {
-    let v = (b0 as u32) | ((b1 as u32) << 8) | ((b2 as u32) << 16) | ((b3 as u32) << 24);
-    v.wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)
+#[inline(always)]
+fn key_hash(key: u32) -> usize {
+    (key.wrapping_mul(0x9E37_79B1) >> (32 - KEY_BITS)) as usize
 }
 
 impl DictIndex {
-    /// Build the dictionary index. Iterates all 13,504 words, hashes
-    /// their first 4 bytes, and threads them into the hash table.
+    /// Build the dictionary index: every word of at least four bytes,
+    /// grouped by its first four bytes, longest words (then highest
+    /// index) first within a group.
     pub(crate) fn build() -> Self {
-        let mut head: Box<[u16; HASH_SIZE]> = Box::new([NIL; HASH_SIZE]);
-        let mut entries: Vec<(WordRef, u16)> = Vec::with_capacity(NUM_WORDS);
-
+        let mut all: Vec<(u32, WordRef)> = Vec::with_capacity(NUM_WORDS);
         for len in MIN_DICTIONARY_WORD_LENGTH..=MAX_DICTIONARY_WORD_LENGTH {
             let bits = dictionary::SIZE_BITS_BY_LENGTH[len];
             if bits == 0 {
                 continue;
             }
-            let count = 1u32 << bits;
-            for idx in 0..count {
-                let word = match dictionary::word(len, idx) {
-                    Some(w) => w,
-                    None => continue,
-                };
-                if word.len() < 4 {
+            for idx in 0..1u32 << bits {
+                let Some(w) = dictionary::word(len, idx) else {
                     continue;
-                }
-                let h = hash4(word[0], word[1], word[2], word[3]);
-                let bucket = h as usize;
-                let entry_idx = entries.len();
-                // Cap at u16::MAX - 1 to fit the NIL sentinel.
-                if entry_idx >= u16::MAX as usize {
-                    // Should not happen — NUM_WORDS == 13504.
-                    break;
-                }
-                let prev = head[bucket];
-                head[bucket] = entry_idx as u16;
-                entries.push((WordRef::new(len as u8, idx), prev));
+                };
+                let key = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+                let off = dictionary::OFFSETS_BY_LENGTH[len] + idx * len as u32;
+                all.push((
+                    key,
+                    WordRef {
+                        off,
+                        idx: idx as u16,
+                        len: len as u8,
+                    },
+                ));
             }
+        }
+        // Stable: within a key, words stay in (length, index) order, and
+        // are then reversed so the longest come first.
+        all.sort_by_key(|&(k, _)| k);
+        let mut slots = alloc::vec![KeySlot::default(); KEY_SLOTS].into_boxed_slice();
+        let mut words: Vec<WordRef> = Vec::with_capacity(all.len());
+        let mut i = 0;
+        while i < all.len() {
+            let key = all[i].0;
+            let mut j = i;
+            while j < all.len() && all[j].0 == key {
+                j += 1;
+            }
+            let start = words.len();
+            words.extend(all[i..j].iter().rev().map(|&(_, w)| w));
+            let count = (j - i).min(MAX_WORDS_PER_KEY);
+            let mut h = key_hash(key);
+            while slots[h].count != 0 {
+                h = (h + 1) & (KEY_SLOTS - 1);
+            }
+            slots[h] = KeySlot {
+                key,
+                start: start as u16,
+                count: count as u16,
+            };
+            i = j;
+        }
+
+        let transforms = identity_transforms();
+        let mut groups = Vec::new();
+        let mut first = 0;
+        while first < transforms.len() {
+            let t0 = transforms[first];
+            let len = (t0.group_rest as usize).clamp(1, 64);
+            let mut g = TransformGroup {
+                prefix: t0.prefix,
+                body: t0.body,
+                first,
+                empty_suffix: 0,
+                by_first: [0; 256],
+            };
+            for (i, t) in transforms[first..first + len].iter().enumerate() {
+                match t.suffix.first() {
+                    None => g.empty_suffix |= 1 << i,
+                    Some(&b) => g.by_first[b as usize] |= 1 << i,
+                }
+            }
+            groups.push(g);
+            first += len;
         }
 
         Self {
-            head,
-            entries: entries.into_boxed_slice(),
+            slots,
+            words: words.into_boxed_slice(),
+            transforms,
+            groups,
         }
     }
 
-    /// Iterate the bucket for `input[..4]`, calling `f(word_len, word_idx, word_bytes)`.
-    fn for_each_candidate<F: FnMut(u8, u32, &'static [u8])>(&self, key: &[u8], mut f: F) {
-        if key.len() < 4 {
-            return;
-        }
-        let h = hash4(key[0], key[1], key[2], key[3]);
-        let mut cur = self.head[h as usize];
-        // Bound chain traversal to avoid pathological buckets.
-        let mut steps = 0usize;
-        while cur != NIL && steps < 32 {
-            let (wref, next) = self.entries[cur as usize];
-            let len = wref.len();
-            let idx = wref.idx();
-            if let Some(w) = dictionary::word(len as usize, idx) {
-                f(len, idx, w);
+    /// The words whose first four bytes are `key`, longest first.
+    #[inline]
+    fn words_with_key(&self, key: u32) -> &[WordRef] {
+        let mut h = key_hash(key);
+        loop {
+            let s = self.slots[h];
+            if s.count == 0 {
+                return &[];
             }
-            cur = next;
-            steps += 1;
+            if s.key == key {
+                let start = s.start as usize;
+                return &self.words[start..start + s.count as usize];
+            }
+            h = (h + 1) & (KEY_SLOTS - 1);
         }
     }
 }
@@ -267,19 +342,17 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Search for a dictionary reference at `input[pos..]`. Returns the
 /// longest emit_len found; among equally long matches the lowest
-/// transform id wins, then the earliest word in the hash chain.
+/// transform id wins, then the longest word with that 4-byte prefix.
 ///
-/// `transforms` is (a suffix of) the list [`identity_transforms`] built:
-/// each run of transforms sharing a prefix and body kind shares one
-/// hash-chain walk (bounded to 32 steps) and one body comparison per
-/// word.
+/// Each run of transforms sharing a prefix and body kind shares one key
+/// lookup and one body comparison per word; the suffixes worth checking
+/// are picked by their first byte.
 ///
 /// Constraints: word_len must be in `[MIN_DICTIONARY_WORD_LENGTH,
 /// MAX_DICTIONARY_WORD_LENGTH]` AND the dictionary class for that length
 /// must be non-empty.
 pub(crate) fn find_dict_match(
     index: &DictIndex,
-    transforms: &[IdTransform],
     input: &[u8],
     pos: usize,
     min_emit_len: u32,
@@ -292,13 +365,8 @@ pub(crate) fn find_dict_match(
     let mut best: Option<DictMatch> = None;
     let mut best_len: u32 = min_emit_len.saturating_sub(1);
 
-    let mut rest = transforms;
-    while let Some(first) = rest.first() {
-        let group_len = (first.group_rest as usize).clamp(1, rest.len());
-        let (group, next) = rest.split_at(group_len);
-        rest = next;
-
-        let pre = first.prefix;
+    for group in &index.groups {
+        let pre = group.prefix;
         // Need at least prefix + MIN_DICTIONARY_WORD_LENGTH bytes; each
         // suffix is checked against what is left per candidate word.
         if tail.len() < pre.len() + MIN_DICTIONARY_WORD_LENGTH {
@@ -312,62 +380,53 @@ pub(crate) fn find_dict_match(
 
         // For UppercaseFirst, the first byte of the emitted body is
         // `to_uppercase(word[0])`. We only handle the ASCII case here:
-        // word[0] is an ASCII lowercase letter and emitted byte is
+        // word[0] is an ASCII lowercase letter and the emitted byte is
         // word[0] ^ 32. So the input byte must be an ASCII uppercase
-        // letter; we lowercase it to recover the dictionary's first
-        // byte before hashing.
+        // letter; we lowercase it to recover the dictionary's first byte.
         //
-        // For OmitLast(N), the emitted body is `word[..wl - N]`. The
-        // hash key is the input's first 4 bytes (which equal the
-        // word's first 4 bytes only when `wl - N >= 4`; we skip if
-        // not, since shorter emitted bodies can't be hashed reliably
-        // here).
-        let body_kind = first.body;
-        let (key_first, body_offset_first_byte) = match body_kind {
-            BodyKind::Identity => (after_pre[0], 0u8),
+        // For OmitLast(N), the emitted body is `word[..wl - N]`; its
+        // first 4 bytes are the word's only when `wl - N >= 4`, so
+        // shorter bodies are skipped.
+        let body_kind = group.body;
+        let key_first = match body_kind {
+            BodyKind::Identity | BodyKind::OmitLast(_) => after_pre[0],
             BodyKind::UppercaseFirstAscii => {
                 if !after_pre[0].is_ascii_uppercase() {
                     continue;
                 }
-                (after_pre[0] | 0x20, 32u8)
+                after_pre[0] | 0x20
             }
-            BodyKind::OmitLast(_) => (after_pre[0], 0u8),
         };
-        let key = [key_first, after_pre[1], after_pre[2], after_pre[3]];
+        let key = u32::from_le_bytes([key_first, after_pre[1], after_pre[2], after_pre[3]]);
 
-        // Look up candidates whose first 4 bytes hash to the same bucket
-        // as `key`. Hash collisions are possible, so we verify byte-by-
-        // byte below.
-        index.for_each_candidate(&key, |word_len, word_idx, word| {
-            let wl = word_len as usize;
-            // Compute the emitted body length (= bytes of input consumed
-            // for the word body, before suffix).
+        // Every candidate's first four bytes equal the (case-folded)
+        // input, so the body comparison starts at byte 4.
+        for &w in index.words_with_key(key) {
+            let wl = w.len as usize;
             let body_len = match body_kind {
                 BodyKind::Identity | BodyKind::UppercaseFirstAscii => wl,
                 BodyKind::OmitLast(n) => {
                     let n = n as usize;
                     if wl <= n + 3 {
-                        // After omission the body would be < 4 bytes;
-                        // not worth checking — the hash isn't valid for
-                        // such short bodies and the match would be
-                        // tiny anyway.
-                        return;
+                        continue;
                     }
                     wl - n
                 }
             };
             if after_pre.len() < body_len {
-                return;
+                continue;
             }
-            // Verify the body's first byte, then the rest of it.
-            if after_pre[0] ^ body_offset_first_byte != word[0] {
-                return;
-            }
-            if body_len > 1 && !bytes_eq(&after_pre[1..body_len], &word[1..body_len]) {
-                return;
+            if body_len > 4 && !bytes_eq(&after_pre[4..body_len], &w.bytes()[4..body_len]) {
+                continue;
             }
             let after_body = &after_pre[body_len..];
-            for tr in group {
+            let mut members = group.empty_suffix
+                | after_body
+                    .first()
+                    .map_or(0, |&b| group.by_first[b as usize]);
+            while members != 0 {
+                let tr = &index.transforms[group.first + members.trailing_zeros() as usize];
+                members &= members - 1;
                 // Verify the suffix.
                 let suf = tr.suffix;
                 if after_body.len() < suf.len() || !bytes_eq(&after_body[..suf.len()], suf) {
@@ -375,21 +434,21 @@ pub(crate) fn find_dict_match(
                 }
                 let emit_len = (pre.len() + body_len + suf.len()) as u32;
                 // Strictly longer wins; an equal length only from a lower
-                // transform id (within one transform the chain is walked
+                // transform id (within one transform the words are walked
                 // in order, so the earlier word keeps a tie).
                 let better = emit_len > best_len
                     || (emit_len == best_len && best.is_some_and(|b| tr.id < b.transform_id));
                 if better {
                     best_len = emit_len;
                     best = Some(DictMatch {
-                        word_len,
-                        word_idx,
+                        word_len: w.len,
+                        word_idx: w.idx as u32,
                         transform_id: tr.id,
                         emit_len,
                     });
                 }
             }
-        });
+        }
     }
 
     best
@@ -404,10 +463,27 @@ mod tests {
         let _ = DictIndex::build();
     }
 
-    /// The search as it was before transforms were grouped: one chain
-    /// walk per transform, in transform-id order, strictly-longer wins.
+    /// Every word of the dictionary by its first four bytes, longest
+    /// (then highest index) first, at most `MAX_WORDS_PER_KEY` of them.
+    fn words_by_key() -> alloc::collections::BTreeMap<[u8; 4], Vec<(u8, u32)>> {
+        let mut m: alloc::collections::BTreeMap<[u8; 4], Vec<(u8, u32)>> = Default::default();
+        for len in (MIN_DICTIONARY_WORD_LENGTH..=MAX_DICTIONARY_WORD_LENGTH).rev() {
+            let bits = dictionary::SIZE_BITS_BY_LENGTH[len];
+            for idx in (0..(1u32 << bits)).rev().filter(|_| bits > 0) {
+                let w = dictionary::word(len, idx).unwrap();
+                let v = m.entry([w[0], w[1], w[2], w[3]]).or_default();
+                if v.len() < MAX_WORDS_PER_KEY {
+                    v.push((len as u8, idx));
+                }
+            }
+        }
+        m
+    }
+
+    /// The search done the slow way: one word lookup per transform, in
+    /// transform-id order, strictly-longer wins.
     fn find_dict_match_per_transform(
-        index: &DictIndex,
+        words: &alloc::collections::BTreeMap<[u8; 4], Vec<(u8, u32)>>,
         transforms: &[IdTransform],
         input: &[u8],
         pos: usize,
@@ -432,14 +508,15 @@ mod tests {
                 _ => (after_pre[0], 0u8),
             };
             let key = [k0, after_pre[1], after_pre[2], after_pre[3]];
-            index.for_each_candidate(&key, |word_len, word_idx, word| {
+            for &(word_len, word_idx) in words.get(&key).map_or(&[][..], |v| v) {
+                let word = dictionary::word(word_len as usize, word_idx).unwrap();
                 let body_len = word_len as usize;
                 if after_pre.len() < body_len + suf.len()
                     || after_pre[0] ^ flip != word[0]
                     || after_pre[1..body_len] != word[1..body_len]
                     || after_pre[body_len..body_len + suf.len()] != *suf
                 {
-                    return;
+                    continue;
                 }
                 let emit_len = (pre.len() + body_len + suf.len()) as u32;
                 if emit_len > best_len {
@@ -451,18 +528,17 @@ mod tests {
                         emit_len,
                     });
                 }
-            });
+            }
         }
         best
     }
 
-    /// The grouped search picks exactly what the per-transform search
-    /// picks (same word, transform and length), so encoder output is
-    /// unchanged by the grouping.
+    /// The grouped, indexed search picks exactly what the per-transform
+    /// search picks (same word, transform and length).
     #[test]
     fn grouped_search_matches_per_transform_search() {
         let index = DictIndex::build();
-        let trs = identity_transforms();
+        let words = words_by_key();
         // Text stitched from dictionary words, transform prefixes and
         // suffixes, capitalisation and noise, from a fixed LCG.
         let mut s: u32 = 0x2545_F491;
@@ -495,8 +571,9 @@ mod tests {
         let mut found = 0usize;
         for pos in 0..input.len() {
             for min in [4u32, 6, 9] {
-                let got = find_dict_match(&index, &trs, &input, pos, min);
-                let want = find_dict_match_per_transform(&index, &trs, &input, pos, min);
+                let got = find_dict_match(&index, &input, pos, min);
+                let want =
+                    find_dict_match_per_transform(&words, &index.transforms, &input, pos, min);
                 let key = |m: Option<DictMatch>| {
                     m.map(|m| (m.word_len, m.word_idx, m.transform_id, m.emit_len))
                 };
@@ -515,9 +592,8 @@ mod tests {
         // The first word in the dictionary is "time" (length 4, idx 0).
         // Transform 0 is `(49, Identity, 49)` — i.e. pure identity.
         let index = DictIndex::build();
-        let trs = identity_transforms();
         let input = b"time";
-        let m = find_dict_match(&index, &trs, input, 0, 4).expect("should find 'time'");
+        let m = find_dict_match(&index, input, 0, 4).expect("should find 'time'");
         assert_eq!(m.word_len, 4);
         assert_eq!(m.word_idx, 0);
         assert_eq!(m.emit_len, 4);
@@ -527,9 +603,8 @@ mod tests {
     fn find_time_space_suffix() {
         // "time " — should pick transform 1 (= 49, Identity, 0 = "" + word + " ").
         let index = DictIndex::build();
-        let trs = identity_transforms();
         let input = b"time ";
-        let m = find_dict_match(&index, &trs, input, 0, 4).expect("should find 'time '");
+        let m = find_dict_match(&index, input, 0, 4).expect("should find 'time '");
         assert!(m.emit_len >= 4);
     }
 }
