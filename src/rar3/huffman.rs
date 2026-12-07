@@ -150,20 +150,11 @@ impl Huffman {
     }
 
     /// Decode one symbol from the bit reader.
+    #[inline(always)]
     pub fn decode(&self, reader: &mut BitReader) -> Result<u16, Error> {
-        if self.max_length == 0 {
-            return Err(Error::InvalidHuffmanTree);
-        }
-        let max = self.max_length as u32;
-        // Slow-path scan lower bound. A LUT miss below (peek succeeded but no
-        // code ≤ PRIMARY_BITS matched) proves the code is longer than
-        // PRIMARY_BITS, so the canonical scan can skip lengths 1..=PRIMARY_BITS
-        // entirely. It stays 1 only when the fast-path peek itself failed
-        // (stream near end), where a short code may still be valid.
-        let mut min_len = 1u32;
-
         // Fast path: when we can peek PRIMARY_BITS bits, a single LUT
-        // lookup resolves any code of length ≤ PRIMARY_BITS.
+        // lookup resolves any code of length ≤ PRIMARY_BITS. (An empty
+        // tree's table is all zeros, so it always takes the slow path.)
         if let Ok(idx) = reader.peek(PRIMARY_BITS) {
             let entry = self.lut[idx as usize];
             let len = (entry >> LUT_LEN_SHIFT) as u32;
@@ -173,9 +164,28 @@ impl Huffman {
                 reader.consume(len);
                 return Ok(entry & LUT_SYM_MASK);
             }
-            // Long code (> PRIMARY_BITS) -- fall through to the slow path.
-            min_len = PRIMARY_BITS + 1;
         }
+        self.decode_slow(reader)
+    }
+
+    /// [`decode`](Self::decode) for codes the primary table does not
+    /// resolve: longer codes, an empty tree, or a stream near its end.
+    #[inline(never)]
+    fn decode_slow(&self, reader: &mut BitReader) -> Result<u16, Error> {
+        if self.max_length == 0 {
+            return Err(Error::InvalidHuffmanTree);
+        }
+        let max = self.max_length as u32;
+        // Slow-path scan lower bound. A LUT miss (peek succeeded but no
+        // code ≤ PRIMARY_BITS matched) proves the code is longer than
+        // PRIMARY_BITS, so the canonical scan can skip lengths 1..=PRIMARY_BITS
+        // entirely. It stays 1 only when the peek itself fails (stream near
+        // end), where a short code may still be valid.
+        let min_len = if reader.peek(PRIMARY_BITS).is_ok() {
+            PRIMARY_BITS + 1
+        } else {
+            1
+        };
 
         // Peek `max` bits; if not enough, peek the remaining smaller widths
         // one at a time. For RAR3 trees this is unlikely to matter -- most

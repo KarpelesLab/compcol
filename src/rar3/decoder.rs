@@ -500,6 +500,9 @@ const HEADER_MARGIN: usize = 2048;
 /// its own length (see [`expand`]).
 const LZ_SYMBOL_MARGIN: usize = 16;
 
+/// Smallest step the window grows by (see `RunCtx::window`).
+const WINDOW_MIN_GROWTH: usize = 64 * 1024;
+
 /// Most input one PPMd symbol reads: the first decision plus one per
 /// escape — each escape moves to a context with strictly more symbols, of
 /// which there are at most 256 — and the range coder gives up after 64
@@ -597,11 +600,16 @@ struct RunCtx {
     /// Decoding progress of the current member.
     phase: Phase,
     /// Sliding window — kept in sync with `out` for back-reference lookups.
-    /// We use a plain Vec sized to DICT_DEFAULT_SIZE so wrap-around at the
-    /// end is cheap; reads use bitwise masking.
+    /// A ring of `wmask + 1` bytes (DICT_DEFAULT_SIZE) that starts out all
+    /// zeros, as in unrar: a match may reach before the start of the
+    /// stream and copies zeros from there. Only a prefix is materialised:
+    /// the Vec grows (zero-filled) ahead of the write position, so a small
+    /// stream neither allocates nor clears the whole dictionary. Bytes at
+    /// or past `window.len()` are zeros never written, and the ring only
+    /// wraps once the Vec has reached its full size.
     window: Vec<u8>,
-    /// Cached `window.len() - 1`. The window length is always a power of two
-    /// so wrap-around is a single AND.
+    /// Ring size minus one. The ring size is always a power of two so
+    /// wrap-around is a single AND.
     wmask: usize,
     window_pos: usize,
     unpack_size: u64,
@@ -690,7 +698,7 @@ impl RunCtx {
             filter_work: 0,
             e8: None,
             phase: Phase::Finished,
-            window: vec![0u8; DICT_DEFAULT_SIZE],
+            window: Vec::new(),
             wmask: {
                 debug_assert!(DICT_DEFAULT_SIZE.is_power_of_two());
                 DICT_DEFAULT_SIZE - 1
@@ -950,14 +958,34 @@ impl RunCtx {
         Ok(())
     }
 
+    #[inline]
     fn emit_literal(&mut self, b: u8) -> Result<(), Error> {
         if self.produced() >= self.out_limit {
             return Err(Error::OutputLimitExceeded);
         }
         self.out.push(b);
+        if self.window_pos >= self.window.len() {
+            self.grow_window(self.window_pos + 1);
+        }
         self.window[self.window_pos] = b;
         self.window_pos = (self.window_pos + 1) & self.wmask;
         Ok(())
+    }
+
+    /// Materialise at least `need` bytes of the window (capped at the ring
+    /// size), at least doubling it so the zero-fill stays proportional to
+    /// the output.
+    #[cold]
+    #[inline(never)]
+    fn grow_window(&mut self, need: usize) {
+        let ring = self.wmask + 1;
+        let len = need
+            .max(self.window.len().saturating_mul(2))
+            .max(WINDOW_MIN_GROWTH)
+            .min(ring);
+        if len > self.window.len() {
+            self.window.resize(len, 0);
+        }
     }
 
     fn emit_match(&mut self, offset: u32, length: u32) -> Result<(), Error> {
@@ -965,7 +993,7 @@ impl RunCtx {
             return Err(Error::InvalidDistance);
         }
         // Copy `length` bytes from `offset` behind the window head.
-        let wlen = self.window.len();
+        let wlen = self.wmask + 1;
         let wmask = self.wmask;
         let off = offset as usize;
         if off > wlen {
@@ -981,6 +1009,20 @@ impl RunCtx {
             return Err(Error::OutputLimitExceeded);
         }
         let length = length as usize;
+        if self.window.len() < wlen {
+            // Not wrapped yet: everything written is in front of
+            // `window_pos`. A match from there needs the window up to the
+            // end of its copy; one reaching before the start of the stream
+            // reads the unwritten tail of the ring, so materialise all of it.
+            let need = if off > self.window_pos {
+                wlen
+            } else {
+                self.window_pos + length
+            };
+            if need > self.window.len() {
+                self.grow_window(need);
+            }
+        }
         let mut src = (self.window_pos + wlen - off) & wmask;
         self.out.reserve(length);
 
@@ -2103,6 +2145,37 @@ mod tests {
                 self.push(v, 32);
             }
         }
+    }
+
+    /// The window is materialised lazily, but reads as the all-zero ring
+    /// unrar starts from: a match reaching before the start of the stream
+    /// copies zeros, however far back it reaches.
+    #[test]
+    fn window_reads_zeros_before_first_write_and_grows_lazily() {
+        let mut ctx = RunCtx::new();
+        ctx.begin_member(1 << 20, u64::MAX, None);
+        assert!(ctx.window.is_empty());
+        ctx.emit_literal(7).unwrap();
+        for i in 0..200_000u32 {
+            ctx.emit_literal(i as u8 | 1).unwrap();
+        }
+        ctx.emit_match(200_001, 3).unwrap();
+        assert!(ctx.window.len() < DICT_DEFAULT_SIZE);
+        let back = ctx.window_pos + 10;
+        ctx.emit_match(back as u32, 12).unwrap();
+        let n = ctx.out.len();
+        assert_eq!(ctx.out[n - 15..n - 12], [7, 1, 1]);
+        assert_eq!(ctx.out[n - 12..n - 2], [0; 10]);
+        assert_eq!(ctx.out[n - 2..], [7, 1]);
+        assert_eq!(ctx.window.len(), DICT_DEFAULT_SIZE);
+
+        // Two bytes before the start, then the literal, then the match's
+        // own first byte.
+        let mut ctx = RunCtx::new();
+        ctx.begin_member(1 << 20, u64::MAX, None);
+        ctx.emit_literal(7).unwrap();
+        ctx.emit_match(3, 4).unwrap();
+        assert_eq!(ctx.out, [7, 0, 0, 7, 0]);
     }
 
     fn test_ctx() -> RunCtx {
