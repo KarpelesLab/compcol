@@ -563,7 +563,6 @@ impl Decoder {
                 }
                 self.comp_total = block_size;
                 self.comp_buf.clear();
-                self.comp_buf.reserve(block_size as usize);
                 Ok(DecPhase::CompressedBuffer)
             }
             3 => {
@@ -865,21 +864,37 @@ impl Decoder {
                     }
                 }
                 DecPhase::CompressedBuffer => {
-                    // Accumulate `comp_total` bytes from input.
-                    let need = self.comp_total as usize - self.comp_buf.len();
+                    let total = self.comp_total as usize;
                     let in_avail = input.len() - consumed;
-                    let n = core::cmp::min(need, in_avail);
-                    if n > 0 {
-                        self.comp_buf
-                            .extend_from_slice(&input[consumed..consumed + n]);
-                        consumed += n;
+                    // A block that is all in `input` is decoded from there;
+                    // otherwise its `comp_total` bytes are accumulated in
+                    // `comp_buf` first.
+                    let direct = self.comp_buf.is_empty() && in_avail >= total;
+                    if !direct {
+                        let need = total - self.comp_buf.len();
+                        let n = core::cmp::min(need, in_avail);
+                        if n > 0 {
+                            self.comp_buf.reserve(need);
+                            self.comp_buf
+                                .extend_from_slice(&input[consumed..consumed + n]);
+                            consumed += n;
+                        }
                     }
-                    if self.comp_buf.len() == self.comp_total as usize {
+                    if direct || self.comp_buf.len() == total {
+                        let buffered = core::mem::take(&mut self.comp_buf);
+                        let block = if direct {
+                            consumed += total;
+                            &input[consumed - total..consumed]
+                        } else {
+                            &buffered[..]
+                        };
                         if contiguous && output.len() - written >= self.block_max_size() as usize {
                             // Room for any block: decode it straight into
                             // the caller's buffer. Nothing counts as written
                             // until it is all decoded and validated.
-                            let end = match self.decode_compressed_block_into(output, written) {
+                            let res = self.decode_compressed_block_into(block, output, written);
+                            self.restore_comp_buf(buffered);
+                            let end = match res {
                                 Ok(end) => end,
                                 Err(e) => return Err(self.poison(e)),
                             };
@@ -893,10 +908,11 @@ impl Decoder {
                         // Decode the block: into history, or in contiguous
                         // mode as far as a validated sequence list.
                         let decoded = if contiguous {
-                            self.prepare_compressed_block()
+                            self.prepare_compressed_block(block)
                         } else {
-                            self.decode_compressed_block()
+                            self.decode_compressed_block(block)
                         };
+                        self.restore_comp_buf(buffered);
                         if let Err(e) = decoded {
                             return Err(self.poison(e));
                         }
@@ -1143,10 +1159,15 @@ impl Decoder {
         self.history_emitted = end;
     }
 
-    /// Decode the fully-buffered Compressed_Block in `comp_buf` into the
-    /// history, where `CompressedEmit` drains it from. Later blocks
-    /// reference it there.
-    fn decode_compressed_block(&mut self) -> Result<(), Error> {
+    /// Hand `comp_buf`'s allocation back, emptied, for the next block.
+    fn restore_comp_buf(&mut self, mut buf: Vec<u8>) {
+        buf.clear();
+        self.comp_buf = buf;
+    }
+
+    /// Decode the Compressed_Block `block` into the history, where
+    /// `CompressedEmit` drains it from. Later blocks reference it there.
+    fn decode_compressed_block(&mut self, block: &[u8]) -> Result<(), Error> {
         // Per RFC 8478 §3.1.1.2 a single Compressed_Block decodes to at most
         // Block_Maximum_Size = min(Window_Size, 128 KiB): the history gets
         // that much room (plus copy slack) and the block is held to it, so a
@@ -1159,25 +1180,25 @@ impl Decoder {
         }
         let start = self.hist_len;
         let mut history = core::mem::take(&mut self.history);
-        let end = self.decode_compressed_block_into(&mut history, start);
+        let end = self.decode_compressed_block_into(block, &mut history, start);
         self.history = history;
         self.hist_len = end?;
         Ok(())
     }
 
-    /// Decode the Compressed_Block in `comp_buf` into `out[pos..]`, with
+    /// Decode the Compressed_Block `block` into `out[pos..]`, with
     /// `out[..pos]` holding this frame's output so far (or, for the history,
     /// at least its last `Window_Size` bytes), and account for it against
     /// Frame_Content_Size. Returns the position after the block. `out` must
     /// have room for `Block_Maximum_Size` bytes at `pos`; bytes past the
     /// block are scratch.
-    fn decode_compressed_block_into(&mut self, out: &mut [u8], pos: usize) -> Result<usize, Error> {
-        let block = core::mem::take(&mut self.comp_buf);
-        let res = self.decode_block_body(&block, out, pos);
-        // Return ownership of comp_buf for reuse.
-        self.comp_buf = block;
-        self.comp_buf.clear();
-        let end = res?;
+    fn decode_compressed_block_into(
+        &mut self,
+        block: &[u8],
+        out: &mut [u8],
+        pos: usize,
+    ) -> Result<usize, Error> {
+        let end = self.decode_block_body(block, out, pos)?;
         // Frame_Content_Size check, before any of this block is emitted.
         self.account_block((end - pos) as u64)?;
         Ok(end)
@@ -1223,16 +1244,15 @@ impl Decoder {
     }
 
     /// Contiguous-mode counterpart of [`Self::decode_compressed_block`]:
-    /// decode the literals and the sequence list of the block in `comp_buf`
+    /// decode the literals and the sequence list of the block `block`
     /// and validate them exactly as execution into a history would — block
     /// size, literal bounds, every offset against the frame's start and its
     /// window, then Frame_Content_Size — leaving them pending for
     /// `CompressedEmit` to execute into the caller's buffer once it has
     /// `pend_regen` bytes of room. Nothing is written here, so a block that
     /// does not fit yet costs no output and no second copy.
-    fn prepare_compressed_block(&mut self) -> Result<(), Error> {
-        let block = core::mem::take(&mut self.comp_buf);
-        let lit = decode_literals(&block, &mut self.lit_state, &mut self.lits)?;
+    fn prepare_compressed_block(&mut self, block: &[u8]) -> Result<(), Error> {
+        let lit = decode_literals(block, &mut self.lit_state, &mut self.lits)?;
         let after_lit = lit.consumed;
         if after_lit > block.len() {
             return Err(Error::Corrupt);
@@ -1252,8 +1272,6 @@ impl Decoder {
         self.pend_lit_len = lit.regenerated;
         self.pend_seqs = seqs;
         self.pend_regen = regen;
-        self.comp_buf = block;
-        self.comp_buf.clear();
         Ok(())
     }
 
