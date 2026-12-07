@@ -7,6 +7,249 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.2](https://github.com/KarpelesLab/compcol/compare/v0.8.1...v0.8.2) - 2026-12-07
+
+### Added
+
+- *(ppmd)* standalone decoder streams; drop the 64 MiB output cap ([#181](https://github.com/KarpelesLab/compcol/pull/181))
+- *(ppmd)* SevenZDecoder streams 7z PPMd coders from their props ([#180](https://github.com/KarpelesLab/compcol/pull/180))
+- *(lzma2)* encoder level and dictionary size (EncoderConfig) ([#183](https://github.com/KarpelesLab/compcol/pull/183))
+- *(bcj2)* streaming Bcj2Decoder with bounded memory, and a std Bcj2Reader ([#182](https://github.com/KarpelesLab/compcol/pull/182))
+- *(brotli)* q11 copies from other command starts, more dictionary transforms, cheaper prefix codes
+- *(brotli)* q0-3 gather blocks of runs into one meta-block; run starts take a literal
+- *(brotli)* gathered meta-blocks at q4-8 too; copies continuing one at the same distance merge
+- *(brotli)* multi-MiB meta-blocks with block splitting at q9-11
+- *(brotli)* match across meta-blocks over a configurable window, 4 MiB by default
+
+### Fixed
+
+- *(deflate)* output left over from an earlier call goes out before an error
+- *(bwt)* bound the many-chain walk's bookkeeping on columns of many cycles
+- *(zstd)* fixed-point log2 of even numbers
+- *(deflate64)* keep MatchFinder::find_match's 0.8.1 signature
+- *(lzx)* pretree code 19 repeats one length for the whole run
+
+### Other
+
+- *(fuzz)* rustfmt import order in decoder_h2_huffman
+- *(fuzz)* differential decoder_bcj2 target for the streaming decoder ([#182](https://github.com/KarpelesLab/compcol/pull/182))
+- *(brotli)* even out prefix-code frequencies at q9-11 only
+- *(brotli)* keep q9-10's optimal parse on one node array; q10 gets the full dictionary and short copies
+- *(bench)* brotli quality 9-11 after block splitting
+- *(brotli)* q9's optimal parse takes copies of 160 bytes or more whole
+- *(brotli)* gathered meta-blocks in the module and memory docs; fix private doc links
+- *(brotli)* record one position in 16 inside copies the optimal parse takes whole
+- *(brotli)* copies of 2 and 3 bytes at ring distances in the optimal parse
+- cancel superseded CI and fuzz runs on a new push
+- *(rar)* word-at-a-time single-channel Delta
+- *(rar3)* run Delta filters through a reusable source buffer
+- *(rar5)* take block bodies straight from the caller's input
+- fix broken and ambiguous intra-doc links in private docs
+- *(bench)* round up the 2026-12 decode work (zstd, deflate, lzma, bwt, RAR)
+- *(deflate64)* no intra-doc link to a private constant in public docs
+- *(lzma)* pick a bit's dependent values with one select
+- *(lzma)* address a tree node's second child as `2i | 1`
+- *(xz)* CRC-64 in 16-byte braided blocks
+- *(lzma)* probability trees indexed straight from the node index
+- *(deflate64)* decode inside the ring for output buffers up to 256 KiB
+- *(deflate64)* decode ahead inside the history ring for small output buffers
+- *(zstd)* keep the sequence states masked to the tables' size
+- *(zstd)* no calls in the sequence batches' inner loop
+- *(zstd)* decode a frame's last block straight into an exact-size buffer
+- *(zstd)* the batches' copy bound is the view's end less the slack
+- *(zstd)* branch-free repeat offsets where repeats and new offsets mix
+- *(zstd)* copy short literals and matches 32 bytes at a time, unconditionally
+- *(zstd)* rebuild the literals' Huffman table in place
+- *(zstd)* build the sequence tables straight from the normalized counts
+- *(zstd)* fewer checks and spills in the sequence batches
+- *(rar5)* pass output straight from the window instead of through two byte queues
+- *(rar)* scan for x86 call opcodes a word at a time; row-wise Delta decode
+- *(bwt)* classify suffix types a word at a time
+- *(bwt)* invert decoded blocks straight into the caller's buffer
+- *(bwt)* reuse the rotation sort's working memory across blocks; emit encoded blocks straight into the caller's buffer
+- *(deflate64)* hash chains on four bytes, three-byte matches from a table
+- *(deflate64)* the deflate encoder's symbol pipeline
+- *(deflate)* decode ahead into the window for small output buffers
+- *(rar5)* wider primary Huffman table; bulk-queue non-overlapping match bytes
+- *(rar3)* copy overlapping matches a doubling span at a time
+- *(rar5)* materialise the window as it fills; inline table-hit Huffman decodes
+- *(rar3)* materialise the window as it fills; inline the table-hit Huffman path
+- *(lzx)* size the window to the stream when it is shorter than the window
+- *(lzx)* decode literal runs without per-token bookkeeping in the bulk loop
+- *(lzx)* scan for E8 call bytes a word at a time; inline in-frame match copies
+- *(bwt)* many-chain inverse walk for blocks of any size, in a chunked lane buffer kept from block to block
+- *(zstd)* the double-fast matcher's paired probes
+- *(zstd)* canonical Huffman codes in one pass over the symbols
+- *(zstd)* build FSE encoder tables without heap scratch
+- *(zstd)* fast levels over input whose statistics shift block to block
+- *(zstd)* state a candidate's window test as two plain comparisons
+- *(zstd)* fewer reads after a double-fast match
+- *(zstd)* one store per sequence of the bitstream when its extra bits fit
+- *(zstd)* level 1 keys its table on eight bytes, twice as many entries
+- *(zstd)* 16-byte reads for match extension and adjacent probes; smaller level-2 short table
+- *(zstd)* no hash-chain tables at the fast and double-fast levels
+- *(zstd)* write compressed blocks straight into the output buffer
+- *(zstd)* double-fast tables indexed with constant shifts and no bounds checks
+- *(zstd)* paired probes in the double-fast matcher; repeat tables, split blocks at level 3
+- *(zstd)* paired probes and one emit path in the level-1 matcher; leaner sequence bitstream
+- *(brotli)* is_multiple_of in the reset test
+- *(brotli)* a reset forgets the optimal parse's statistics
+- *(brotli)* the optimal parse's tables are smaller now
+- *(brotli)* walk a quarter of the hash chains in blocks that are not text
+- *(brotli)* half the bucket candidates in blocks that are not text
+- *(brotli)* no dictionary lookups in blocks with few letters
+- *(brotli)* keep only the positions that have a dictionary candidate
+- *(brotli)* look up dictionary words longer than the longest match only
+- *(brotli)* price copy lengths from a per-pass table in the optimal parse
+- *(brotli)* take copies of 256 bytes or more whole in the optimal parse
+- *(brotli)* zeroed match-finder tables instead of filled ones
+- *(brotli)* walk at most 32 tree nodes at q9, 64 at q10
+- *(brotli)* no candidate search inside copies the optimal parse takes whole
+- *(brotli)* price the optimal parse's first pass by the last block's statistics
+- *(brotli)* carry the distance ring along the optimal parse's nodes
+- *(brotli)* 16-byte optimal-parse nodes, packed candidates, tables reused across blocks
+- *(bench)* refresh the snapshot after the 2026-12 speed pass
+- *(lzma)* is_multiple_of for the walk sampling test
+- *(lzma)* pick the binary-tree walk from how often its side repeats
+- *(lzma,xz,lzma2)* size the greedy levels' hash chain to small inputs
+- *(lzma)* cmov-only tree walks and a shorter bit in the decoder kernel
+- *(zstd)* a mask per u8 bit count, indexed without masking the count
+- *(zstd)* decode a compressed block from the input when it is all there
+- *(zstd)* independent bit reads in the sequence batches
+- *(huff0)* marker-bit lanes in the 4-stream Huffman rounds
+- *(zstd)* batched sequence loop with u32 positions in a view of the output
+- *(brotli)* 64 KiB meta-blocks and miss skipping at q0-3
+- *(brotli)* lazy matching at q5-8, 2^15 buckets for large windows
+- *(brotli)* 256 KiB meta-blocks and copies of up to 64 KiB
+- *(bzip2,bwt)* rustfmt and clippy on the new walk and its test
+- *(bwt)* share the many-chain inverse walk with the bwt codec
+- *(bzip2)* inverse BWT as twelve chains stitched together
+- *(bzip2)* branch-free bulk writer for the symbol codes
+- *(bzip2)* decoder reuses its block buffers, decodes whole groups
+- *(mtf,bzip2)* rank-form MTF encoding in batches of distinct bytes
+- *(bzip2)* packed table costs, 32-bit writer flushes
+- *(bzip2)* RLE-1 the input a slice at a time
+- *(mtf,bzip2)* shift the first 16 MTF entries as one word
+- *(deflate)* chunked match copies in the tail loop when they fit
+- *(deflate)* decode small output buffers inside the history buffer
+- *(xz)* braided CRC-32 and CRC-64 for the Block Check
+- *(lzma)* skip pricing what the optimal parse cannot choose
+- *(lzma)* tighter binary-tree walk in the match finder
+- *(xz,lzma2)* hand decoded chunks out straight from the LZMA2 window
+- *(brotli)* wider buckets at q4-5 to keep their sizes
+- *(brotli)* insert only the ends of long copies into the bucket finder
+- *(brotli)* build the dictionary index without sorting
+- *(brotli)* keep code-lookup test lengths within the encodable range
+- *(brotli)* skip optimal-parse lengths a cheaper repeat code covers
+- *(brotli)* inline the first eight bytes of repeat-distance probes
+- *(brotli)* binary-tree match finder for the optimal parse
+- *(brotli)* price optimal-parse copies once per length code
+- *(brotli)* table and closed-form insert/copy/distance codes
+- *(brotli)* bucketed match finder and miss skipping for qualities 4-8
+- *(brotli)* pool contexts with fewer than 32 literals before clustering
+- *(brotli)* build plain Huffman codes, package-merge only past 15 bits
+- *(brotli)* cheaper dictionary lookups that miss
+- *(brotli)* write prefix codes from pre-reversed tables, flush bits 32 at a time
+- *(brotli)* cluster two literal context modes below quality 9, not four
+- *(brotli)* store incompressible blocks without running the full encoder
+- *(brotli)* index dictionary words by exact 4-byte prefix, pick suffixes by first byte
+- *(zstd)* inline match extension and local repeat offsets in the double-fast parser
+- *(lz4)* send stored frame blocks from the history, decode independent blocks into the caller's buffer
+- *(zstd)* fixed-size FSE encoder tables, no bounds checks in the step
+- *(zstd)* single-table fast matcher for level 1, per-level windows, leaner entropy stage
+- *(deflate)* table-driven tail loop for the last output bytes
+- *(deflate)* skip the match search when the chain head is out of reach
+- *(deflate)* unconditional two-chunk copy of short matches
+- *(deflate)* branchless bit-buffer refill in the fast inflate loop
+- *(checksum)* braided CRC-32 and SWAR Adler-32
+- *(arc_crunch, arc_squash)* inline the per-code decode path, branchless squash refill
+- *(xpress)* bounds-check-free match extension in the encoder
+- *(lzma)* no dead-code warnings in lzma-only test builds
+- *(lzma)* move long non-overlapping matches in one block
+- *(lzma)* rebuild distance prices every 64 matches, drop the rep0 length floor
+- *(lzma2)* no broken intra-doc links in the LZMA decoder modules
+- *(lzma)* cached distance prices and leaner optimum nodes in the encoder
+- *(lzma)* unchecked fast loop and preloaded tree bits in the decoder kernel
+- *(lzma)* one decoder kernel for .lzma and LZMA2
+- *(deflate64)* zlib's lazy cut-off at levels 6-7, table-driven code mapping
+- *(lz4)* fixed-size literal and match copies in the block decoder
+- *(hpack)* branch-free decoding of evenly mixed short and long codes
+- *(lzx,amiga_lzx)* bulk token loop for verbatim and aligned blocks
+- *(zstd)* describe the double-fast matcher; clippy as_chunks
+- *(zstd)* one table array for the three sequence fields
+- *(zstd)* two flushes per sequence when writing the sequence bitstream
+- *(zstd)* word-at-a-time Huffman literal encoding; exact copies for long runs
+- *(zstd)* double-fast matcher for levels 3 and below, leaner sequence coding
+- *(zstd)* keep the decoder's buffers across reset
+- *(zstd)* fused sequence execution, interleaved 4-stream Huffman literals
+- *(ppmd)* walk state arrays with as_chunks
+- *(ppmd)* scan var.H's first-level context as one slice
+- *(rar3)* refill the bit reader a word at a time, wider Huffman LUT
+- *(rar5)* move queued output in bulk and peek bits with one load
+- *(lzfse)* word-at-a-time FSE bit pulls and chunked LZ moves in v2 blocks
+- *(snappy)* decode into zero-filled scratch with fixed-size chunk moves
+- *(ppmd)* branch-free masked escape scan and slice-checked state walks
+- *(bwt)* describe the direct LMS sort and the two-way inverse walk
+- *(bzip2,bwt)* inverse BWT as two interleaved chains
+- *(bwt)* two-array inverse walk for columns of a few runs
+- *(bwt)* branch-free induction on varied data, early periodic exit
+- *(bzip2)* suffix sort first, mainSort only for periodic blocks
+- *(bwt)* sort LMS suffixes directly, rank doubling for deep ties
+- *(micro)* reuse pre-faulted buffers across timed runs
+- *(lzma2)* no dead-code warnings in lzma2-only builds
+- *(lzma)* describe the shared engine's match finders accurately
+- *(lzma)* thin tree insertion inside long matches up to level 6
+- *(rangecoder)* mask-select bit coding on incompressible runs
+- *(lzma)* decode literal bits without branching on the bit
+- *(lzma)* share one encoder engine, binary-tree match finder for optimal levels
+- *(xz)* slice-by-8, four-lane CRC-32 and CRC-64 for the Block Check
+- *(traits)* bytes past `written` in a decode output buffer are scratch
+- *(packbits)* feed runs and literal stretches in bulk, drain once per call
+- *(rle90)* feed runs and literal stretches in bulk, drain once per call
+- *(rle)* expand and emit whole pairs in bulk
+- *(adc)* decode whole tokens straight into the output
+- *(bcj)* convert whole runs in place, skip to x86 opcodes 8 bytes at a time
+- *(delta)* undo the transform in independent blocks
+- *(xpress-huffman)* rustfmt
+- *(lzss)* bulk-decode token groups, cheaper chain walk
+- *(xpress-huffman)* linear package-merge, block match copies, two-level decode
+- *(lzs,lznt1)* keep the candidate test branch-free
+- *(xpress)* bulk-decode plain symbols, copy matches in blocks
+- *(lznt1)* decode whole chunks in place, copy matches in blocks
+- *(lzs)* bulk-decode plain tokens, word-wide bit I/O, branch-free candidate test
+- *(lzf)* decode whole tokens straight into the output, test matches without branching
+- *(bzip2,bwt)* satisfy clippy on the shared modules
+- *(bwt)* name LMS substrings by length and bytes
+- *(bwt)* rotation sort without doubling the block, one-access inverse walk
+- *(bzip2,mtf)* linear-time rotation sort, faster MTF and decoder
+- *(lha)* halve the Huffman table entry
+- *(arc_squeeze)* root lookup table for the tree walk, word-wise bit writer
+- *(arc_squash)* copy repeated strings, cache-friendly dictionary hash
+- *(arc_crunch)* copy repeated strings, cache-friendly dictionary hash
+- *(lzw)* copy strings from 8 bytes up
+- *(huffman)* word-at-a-time bit writer, two-symbol decode table
+- *(lzw)* copy repeated strings, cache-friendly dictionary hash
+- *(lha)* faster bit reader, span match copies, linear package-merge
+- *(hpack)* table-driven Huffman decode, word-at-a-time encode
+- *(amiga_lzx)* copy uncompressed blocks straight from the input
+- *(lzx)* copy uncompressed blocks straight from the input
+- *(deflate64)* table-driven fast decode loop and faster match finder
+- *(brotli)* rustfmt and clippy on the encoder speedups
+- *(brotli)* sum sparse cluster merges over their used symbols only
+- *(brotli)* copy uncompressed meta-blocks into the output in one go
+- *(brotli)* skip repeated-byte runs when counting distinct bytes
+- *(brotli)* precompute dictionary transform group boundaries
+- *(brotli)* fill optimal-parse hash chains incrementally
+- *(brotli)* take copies of 512+ bytes whole in the optimal parse
+- *(brotli)* store incompressible meta-blocks uncompressed
+- *(brotli)* table-driven histogram cost in literal context clustering
+- *(brotli)* walk the dictionary hash chain once per prefix group
+- *(brotli)* compare dictionary prefixes/suffixes without libc memcmp
+- *(zstd,lz4)* cover the stride skip, the history cut and the carried hash table
+- *(zstd)* allocate the decoder history in one go
+- *(zstd)* skip ahead over incompressible input, compress blocks in place
+- *(lz4)* fast parse and in-place history for the frame codec
+
 ## [0.8.1](https://github.com/KarpelesLab/compcol/compare/v0.8.0...v0.8.1) - 2026-12-01
 
 ### Added
