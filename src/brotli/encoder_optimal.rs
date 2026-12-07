@@ -22,7 +22,8 @@ use alloc::vec::Vec;
 
 use super::encoder_dict::{self, DictIndex};
 use super::encoder_iac::{
-    COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym, insert_to_code,
+    COPY_BASE, COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym,
+    insert_to_code,
 };
 use super::encoder_lz77::{FinderParams, MAX_MATCH, MIN_MATCH, MatchFinder, match_len_at};
 use super::{Command, CopyKind, DistRing, dictionary};
@@ -99,8 +100,10 @@ impl SymCost {
 /// Bit-cost model for one DP pass.
 struct CostModel {
     lit: SymCost,
-    cmd: SymCost,
     dist: SymCost,
+    /// `ic[ins_code][copy_code]`: the IC symbol (explicit distance) plus
+    /// both lengths' extra bits.
+    ic: [[f32; 24]; 24],
 }
 
 impl CostModel {
@@ -112,26 +115,39 @@ impl CostModel {
         for &b in payload {
             lit_hist[b as usize] += 1;
         }
-        Self {
-            lit: SymCost::from_hist(&lit_hist),
-            cmd: SymCost {
+        Self::new(
+            SymCost::from_hist(&lit_hist),
+            SymCost {
                 cost: vec![log2f(11.0); 704],
                 missing: log2f(11.0),
             },
-            dist: SymCost {
+            SymCost {
                 cost: vec![log2f(20.0); 64],
                 missing: log2f(20.0),
             },
-        }
+        )
     }
 
     /// Build a model from the histograms of a previous pass's commands.
     fn from_hist(lit_hist: &[u32; 256], cmd_hist: &[u32; 704], dist_hist: &[u32; 64]) -> Self {
-        Self {
-            lit: SymCost::from_hist(lit_hist),
-            cmd: SymCost::from_hist(cmd_hist),
-            dist: SymCost::from_hist(dist_hist),
+        Self::new(
+            SymCost::from_hist(lit_hist),
+            SymCost::from_hist(cmd_hist),
+            SymCost::from_hist(dist_hist),
+        )
+    }
+
+    fn new(lit: SymCost, cmd: SymCost, dist: SymCost) -> Self {
+        let mut ic = [[0.0f32; 24]; 24];
+        for (ins_code, row) in ic.iter_mut().enumerate() {
+            for (copy_code, c) in row.iter_mut().enumerate() {
+                let sym = ic_command_sym(ins_code as u32, copy_code as u32, false);
+                *c = cmd.get(sym as usize)
+                    + INS_EXTRA[ins_code] as f32
+                    + COPY_EXTRA[copy_code] as f32;
+            }
         }
+        Self { lit, dist, ic }
     }
 }
 
@@ -172,21 +188,17 @@ impl Node {
 
 /// Command bit cost (everything except the literal run, already priced
 /// incrementally): IC symbol + insert/copy extra bits + distance symbol +
-/// distance extra bits.
+/// distance extra bits. Takes the insert and copy length *codes*: every
+/// length with the same code costs the same.
 #[inline]
 fn command_cost(
     model: &CostModel,
-    insert_len: u32,
-    copy_len: u32,
+    ins_code: u32,
+    copy_code: u32,
     dcode: u32,
     dextra_bits: u32,
 ) -> f32 {
-    let (ins_code, _, _) = insert_to_code(insert_len);
-    let (copy_code, _, _) = copy_to_code(copy_len);
-    let ic_sym = ic_command_sym(ins_code, copy_code, false);
-    model.cmd.get(ic_sym as usize)
-        + INS_EXTRA[ins_code as usize] as f32
-        + COPY_EXTRA[copy_code as usize] as f32
+    model.ic[ins_code as usize][copy_code as usize]
         + model.dist.get(dcode as usize)
         + dextra_bits as f32
 }
@@ -194,14 +206,24 @@ fn command_cost(
 /// Command bit cost for a copy reusing a recent distance (short code, no
 /// extra bits). `short_code` is the 0..=15 ring code.
 #[inline]
-fn repeat_command_cost(model: &CostModel, insert_len: u32, copy_len: u32, short_code: u32) -> f32 {
-    let (ins_code, _, _) = insert_to_code(insert_len);
-    let (copy_code, _, _) = copy_to_code(copy_len);
-    let ic_sym = ic_command_sym(ins_code, copy_code, false);
-    model.cmd.get(ic_sym as usize)
-        + INS_EXTRA[ins_code as usize] as f32
-        + COPY_EXTRA[copy_code as usize] as f32
-        + model.dist.get(short_code as usize)
+fn repeat_command_cost(model: &CostModel, ins_code: u32, copy_code: u32, short_code: u32) -> f32 {
+    model.ic[ins_code as usize][copy_code as usize] + model.dist.get(short_code as usize)
+}
+
+/// Split the copy lengths `lo..=hi` into runs sharing a copy-length code:
+/// calls `f(code, first, last)` for each run, in increasing order.
+#[inline]
+fn for_each_copy_code(lo: usize, hi: usize, mut f: impl FnMut(u32, usize, usize)) {
+    let mut len = lo;
+    while len <= hi {
+        let (code, _, _) = copy_to_code(len as u32);
+        let end = match COPY_BASE.get(code as usize + 1) {
+            Some(&next) => (next as usize - 1).min(hi),
+            None => hi,
+        };
+        f(code, len, end);
+        len = end + 1;
+    }
 }
 
 /// Recover the four most-recent distances reaching `pos` (decoder ring
@@ -522,18 +544,20 @@ fn forward_dp(
             // every length from MIN_MATCH up to the match length so the DP
             // can break a long copy when a better-aligned match starts a
             // few bytes in (the key zopfli win over greedy).
+            let (ins_code, _, _) = insert_to_code(insert_len);
             for (k, &maxl) in rep_len.iter().enumerate() {
                 if maxl < MIN_MATCH {
                     continue;
                 }
                 let d = ring_get(k);
-                let mut len = if long { maxl } else { MIN_MATCH };
-                while len <= maxl {
-                    let cost = copy_start_cost
-                        + repeat_command_cost(model, insert_len, len as u32, k as u32);
-                    relax(nodes, p + len, cost, insert_len, len as u32, d, None);
-                    len += 1;
-                }
+                let first = if long { maxl } else { MIN_MATCH };
+                for_each_copy_code(first, maxl, |code, lo, hi| {
+                    let cost =
+                        copy_start_cost + repeat_command_cost(model, ins_code, code, k as u32);
+                    for len in lo..=hi {
+                        relax(nodes, p + len, cost, insert_len, len as u32, d, None);
+                    }
+                });
             }
 
             // Explicit chain matches (precomputed). Candidates have
@@ -553,19 +577,20 @@ fn forward_dp(
                     continue;
                 }
                 let short = ring_short_code(&ring4, &seed, cdist);
-                let mut l = if long { maxl } else { prev_len + 1 };
-                while l <= maxl {
-                    let full = command_cost(model, insert_len, l as u32, dcode, ndb);
+                let first = if long { maxl } else { prev_len + 1 };
+                for_each_copy_code(first, maxl, |code, lo, hi| {
+                    let full = command_cost(model, ins_code, code, dcode, ndb);
                     let cost = match short {
                         Some(sc) => {
-                            let rep = repeat_command_cost(model, insert_len, l as u32, sc);
+                            let rep = repeat_command_cost(model, ins_code, code, sc);
                             copy_start_cost + full.min(rep)
                         }
                         None => copy_start_cost + full,
                     };
-                    relax(nodes, p + l, cost, insert_len, l as u32, cdist, None);
-                    l += 1;
-                }
+                    for l in lo..=hi {
+                        relax(nodes, p + l, cost, insert_len, l as u32, cdist, None);
+                    }
+                });
                 prev_len = maxl;
             }
         }
@@ -573,14 +598,10 @@ fn forward_dp(
         // (c) Dictionary reference (precomputed).
         if let Some(dc) = cache.dict[p] {
             let dest = p + dc.emit_len as usize;
+            let (ins_code, _, _) = insert_to_code(insert_len);
+            let (copy_code, _, _) = copy_to_code(dc.word_len as u32);
             let cost = copy_start_cost
-                + command_cost(
-                    model,
-                    insert_len,
-                    dc.word_len as u32,
-                    dc.dcode,
-                    dc.dextra_bits,
-                );
+                + command_cost(model, ins_code, copy_code, dc.dcode, dc.dextra_bits);
             relax(
                 nodes,
                 dest,
