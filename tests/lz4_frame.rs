@@ -1424,3 +1424,119 @@ mod factory {
         assert_eq!(factory::extension("lz4-frame"), Some("lz4"));
     }
 }
+
+/// Independent blocks are decoded straight into the caller's buffer when it
+/// has room for a whole block, and through the decoder's own buffer
+/// otherwise; the output is the same either way, and so is the error a
+/// corrupted block raises.
+#[test]
+fn independent_blocks_decode_alike_into_any_buffer() {
+    let mut input = Vec::new();
+    let mut s = 7u32;
+    for i in 0..300_000u32 {
+        // Text-like stretches with incompressible ones between them, so
+        // there are compressed and stored blocks.
+        if (i / 50_000) % 2 == 0 {
+            input.push(b"the quick brown fox "[(i % 20) as usize]);
+        } else {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            input.push((s >> 24) as u8);
+        }
+    }
+    for checksum in [false, true] {
+        let cfg = EncoderConfig {
+            block_independence: true,
+            block_checksum: checksum,
+            ..EncoderConfig::default()
+        };
+        let encoded = encode_with_cfg_chunked(cfg, &input, 1 << 20, 1 << 20);
+        for (in_chunk, out_chunk) in [
+            (1 << 20, 1 << 20),
+            (1 << 20, 65_535),
+            (1000, 70_000),
+            (7, 3),
+        ] {
+            assert_eq!(
+                decode_chunked(&encoded, in_chunk, out_chunk),
+                input,
+                "checksum {checksum}, chunks {in_chunk}/{out_chunk}"
+            );
+        }
+        if checksum {
+            continue;
+        }
+        // Make the first compressed block's first match reach before the
+        // block's start.
+        let mut bad = encoded.clone();
+        let mut pos = 7;
+        loop {
+            let word = u32::from_le_bytes(bad[pos..pos + 4].try_into().unwrap());
+            let len = (word & 0x7FFF_FFFF) as usize;
+            if word & 0x8000_0000 == 0 {
+                let mut lits = (bad[pos + 4] >> 4) as usize;
+                let mut at = pos + 5;
+                if lits == 15 {
+                    loop {
+                        lits += bad[at] as usize;
+                        at += 1;
+                        if bad[at - 1] != 255 {
+                            break;
+                        }
+                    }
+                }
+                let at = at + lits;
+                bad[at] = 0xFF;
+                bad[at + 1] = 0xFF;
+                break;
+            }
+            pos += 4 + len;
+        }
+        let mut errs = Vec::new();
+        for out_chunk in [1 << 20, 100] {
+            let mut dec = Decoder::new();
+            let mut buf = vec![0u8; out_chunk];
+            let mut consumed = 0;
+            let err = loop {
+                match dec.decode(&bad[consumed..], &mut buf) {
+                    Ok((p, _)) => {
+                        consumed += p.consumed;
+                        assert!(p.consumed + p.written > 0, "stalled");
+                    }
+                    Err(e) => break e,
+                }
+            };
+            errs.push(err);
+        }
+        assert_eq!(errs[0], errs[1]);
+        assert_eq!(errs[0], compcol::Error::InvalidDistance);
+    }
+}
+
+/// A block that does not compress goes out stored, at its raw size plus
+/// the size word (and checksum), however small the output buffer.
+#[test]
+fn incompressible_blocks_are_stored() {
+    let mut s = 1u32;
+    let input: Vec<u8> = (0..200_000)
+        .map(|_| {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (s >> 24) as u8
+        })
+        .collect();
+    for (independent, checksum) in [(false, false), (true, true)] {
+        let cfg = EncoderConfig {
+            block_independence: independent,
+            block_checksum: checksum,
+            content_checksum: false,
+            ..EncoderConfig::default()
+        };
+        for out_chunk in [1 << 20, 5] {
+            let encoded = encode_with_cfg_chunked(cfg, &input, 1 << 20, out_chunk);
+            // Header (7), four blocks of size word + payload (+ checksum),
+            // EndMark.
+            let per_block = 4 + if checksum { 4 } else { 0 };
+            assert_eq!(encoded.len(), 7 + 4 * per_block + input.len() + 4);
+            assert_eq!(decode_chunked(&encoded, 1 << 20, 1 << 20), input);
+        }
+    }
+}

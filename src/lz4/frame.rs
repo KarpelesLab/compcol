@@ -464,6 +464,13 @@ pub struct Encoder {
     table: block::FastTable,
     staged: Vec<u8>,
     staged_idx: usize,
+    /// A block that goes out uncompressed is sent straight from the
+    /// history: `staged` holds only its size word, then `hist[raw_from..
+    /// raw_to]` is drained, then `tail[..tail_len]` (its checksum, if any).
+    raw_from: usize,
+    raw_to: usize,
+    tail: [u8; 4],
+    tail_len: u8,
     phase: EncPhase,
     /// xxHash32 over the entire raw content. Only used when
     /// `cfg.content_checksum`.
@@ -487,6 +494,10 @@ impl Encoder {
             table: block::FastTable::new(),
             staged: Vec::with_capacity(block::compress_bound(bs) + 16),
             staged_idx: 0,
+            raw_from: 0,
+            raw_to: 0,
+            tail: [0; 4],
+            tail_len: 0,
             phase: EncPhase::Header,
             content_hash: XxHash32::new(),
         };
@@ -552,7 +563,9 @@ impl Encoder {
         self.staged_idx = 0;
     }
 
-    /// Compress the buffered block (`hist[block_start..]`) and stage it.
+    /// Compress the buffered block (`hist[block_start..]`) and stage it. The
+    /// history moves on to the next block once the block has been drained
+    /// ([`Self::drain_block`]), as an uncompressed block is sent from it.
     fn build_block(&mut self) {
         debug_assert!(self.pending() > 0);
         let raw_len = self.pending();
@@ -568,13 +581,14 @@ impl Encoder {
         // cross the block boundary.
         self.staged.clear();
         self.staged.extend_from_slice(&[0; 4]);
-        if self.cfg.level < block::HC_LEVEL_THRESHOLD {
+        let fits = if self.cfg.level < block::HC_LEVEL_THRESHOLD {
             block::encode_block_fast_prefix(
                 &self.hist,
                 self.block_start,
                 &mut self.table,
                 &mut self.staged,
-            );
+                raw_len,
+            )
         } else {
             let dict_from = self.block_start.saturating_sub(WINDOW_SIZE);
             let mut compressed = Vec::new();
@@ -585,35 +599,70 @@ impl Encoder {
                 self.cfg.level,
             );
             self.staged.extend_from_slice(&compressed);
-        }
+            self.staged.len() - 4 < raw_len
+        };
 
         // The LZ4 Frame spec: if compressed >= raw, set the high bit of the
         // size and store the raw payload — saves an unnecessary decode step
-        // and ensures the block never grows the output unnecessarily.
-        let payload_len;
-        let size_word;
-        if self.staged.len() - 4 >= raw_len {
-            self.staged.truncate(4);
-            self.staged
-                .extend_from_slice(&self.hist[self.block_start..]);
-            payload_len = raw_len;
-            size_word = raw_len as u32 | 0x8000_0000;
+        // and ensures the block never grows the output unnecessarily. That
+        // payload is drained from the history, not copied aside.
+        if fits {
+            let payload_len = self.staged.len() - 4;
+            self.staged[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+            if self.cfg.block_checksum {
+                let h = xxhash32(&self.staged[4..]);
+                self.staged.extend_from_slice(&h.to_le_bytes());
+            }
         } else {
-            payload_len = self.staged.len() - 4;
-            size_word = payload_len as u32;
+            self.staged.clear();
+            self.staged
+                .extend_from_slice(&(raw_len as u32 | 0x8000_0000).to_le_bytes());
+            self.raw_from = self.block_start;
+            self.raw_to = self.hist.len();
+            if self.cfg.block_checksum {
+                self.tail = xxhash32(&self.hist[self.block_start..]).to_le_bytes();
+                self.tail_len = 4;
+            }
         }
-        self.staged[..4].copy_from_slice(&size_word.to_le_bytes());
-
-        if self.cfg.block_checksum {
-            let h = xxhash32(&self.staged[4..4 + payload_len]);
-            self.staged.extend_from_slice(&h.to_le_bytes());
-        }
-
-        // The decoder's window tracks decoded output whether the block went
-        // out compressed or raw, so history always advances.
-        self.start_next_block();
         self.staged_idx = 0;
         self.phase = EncPhase::Flushing;
+    }
+
+    /// Drain the staged block (and its uncompressed payload and checksum,
+    /// when it is sent raw). Once all of it is out, the history moves on to
+    /// the next block — the decoder's window tracks decoded output whether
+    /// the block went out compressed or raw — and `true` is returned.
+    fn drain_block(&mut self, output: &mut [u8], written: &mut usize) -> bool {
+        self.drain_staged(output, written);
+        if !self.staged_done() {
+            return false;
+        }
+        let n = (self.raw_to - self.raw_from).min(output.len() - *written);
+        output[*written..*written + n]
+            .copy_from_slice(&self.hist[self.raw_from..self.raw_from + n]);
+        self.raw_from += n;
+        *written += n;
+        if self.raw_from < self.raw_to {
+            return false;
+        }
+        if self.tail_len > 0 {
+            // At most 4 bytes; staged is drained, so reuse it.
+            self.staged.clear();
+            self.staged
+                .extend_from_slice(&self.tail[..self.tail_len as usize]);
+            self.staged_idx = 0;
+            self.tail_len = 0;
+            self.drain_staged(output, written);
+            if !self.staged_done() {
+                return false;
+            }
+        }
+        self.staged.clear();
+        self.staged_idx = 0;
+        self.raw_from = 0;
+        self.raw_to = 0;
+        self.start_next_block();
+        true
     }
 
     /// Stage the EndMark and (optionally) content checksum.
@@ -675,16 +724,13 @@ impl RawEncoder for Encoder {
                     self.phase = EncPhase::Buffering;
                 }
                 EncPhase::Flushing => {
-                    self.drain_staged(output, &mut written);
-                    if !self.staged_done() {
+                    if !self.drain_block(output, &mut written) {
                         return Ok(RawProgress {
                             consumed,
                             written,
                             done: false,
                         });
                     }
-                    self.staged.clear();
-                    self.staged_idx = 0;
                     self.phase = EncPhase::Buffering;
                 }
                 EncPhase::Buffering => {
@@ -742,16 +788,13 @@ impl RawEncoder for Encoder {
                     }
                 }
                 EncPhase::Flushing => {
-                    self.drain_staged(output, &mut written);
-                    if !self.staged_done() {
+                    if !self.drain_block(output, &mut written) {
                         return Ok(RawProgress {
                             consumed: 0,
                             written,
                             done: false,
                         });
                     }
-                    self.staged.clear();
-                    self.staged_idx = 0;
                     self.phase = EncPhase::Buffering;
                 }
                 EncPhase::Terminating => {
@@ -784,6 +827,9 @@ impl RawEncoder for Encoder {
         self.table.clear();
         self.staged.clear();
         self.staged_idx = 0;
+        self.raw_from = 0;
+        self.raw_to = 0;
+        self.tail_len = 0;
         self.content_hash = XxHash32::new();
         self.phase = EncPhase::Header;
         self.build_header();
@@ -1058,6 +1104,54 @@ impl Decoder {
         Ok(())
     }
 
+    /// Decode an independent block's wire payload straight into
+    /// `output[written..]` when it is sure to fit there — the room is at
+    /// least the block's raw size (uncompressed) or the frame's block size
+    /// (compressed) — skipping `hist` and the drain that would copy it
+    /// out. Returns the bytes written, or `None` (having done nothing) when
+    /// the block must go through [`Self::decode_payload`]. Checks, errors
+    /// and accounting are those of [`Self::decode_payload`].
+    fn decode_payload_direct(
+        &mut self,
+        payload: &[u8],
+        output: &mut [u8],
+        written: usize,
+    ) -> Result<Option<usize>, Error> {
+        let raw_max = self.block_max.bytes();
+        let room = output.len() - written;
+        let need = if self.cur_block_uncompressed {
+            payload.len()
+        } else {
+            raw_max
+        };
+        if !self.block_independent || room < need {
+            return Ok(None);
+        }
+        // An independent block starts with nothing to reference.
+        self.start_block();
+        let out = &mut output[written..];
+        let len = if self.cur_block_uncompressed {
+            out[..payload.len()].copy_from_slice(payload);
+            payload.len()
+        } else {
+            block::decode_block_into(payload, out, raw_max)?
+        };
+        if len > raw_max {
+            return Err(Error::Corrupt);
+        }
+        self.content_count = self.content_count.saturating_add(len as u64);
+        if self
+            .content_size
+            .is_some_and(|size| self.content_count > size)
+        {
+            return Err(Error::Corrupt);
+        }
+        if self.content_checksum {
+            self.content_hash.update(&out[..len]);
+        }
+        Ok(Some(len))
+    }
+
     /// Parse FLG + BD, validate version + reserved bits, capture the
     /// flag set.
     fn parse_flg_bd(&mut self) -> Result<(), Error> {
@@ -1295,9 +1389,21 @@ impl RawDecoder for Decoder {
                         && input.len() - consumed >= len
                     {
                         // The whole block is in the caller's input: decode
-                        // it from there instead of copying it aside first.
+                        // it from there instead of copying it aside first,
+                        // and into the caller's output if it surely fits.
                         let payload = &input[consumed..consumed + len];
                         consumed += len;
+                        match self.decode_payload_direct(payload, output, written) {
+                            Ok(Some(n)) => {
+                                written += n;
+                                self.phase = DecPhase::BlockSize;
+                                self.accum_len = 0;
+                                self.accum_need = 4;
+                                continue;
+                            }
+                            Ok(None) => {}
+                            Err(e) => return self.poison(e),
+                        }
                         if let Err(e) = self.decode_payload(payload) {
                             return self.poison(e);
                         }
@@ -1352,6 +1458,23 @@ impl RawDecoder for Decoder {
                 }
                 DecPhase::Decode => {
                     let payload = core::mem::take(&mut self.compressed);
+                    match self.decode_payload_direct(&payload, output, written) {
+                        Ok(Some(n)) => {
+                            self.compressed = payload;
+                            self.compressed.clear();
+                            written += n;
+                            self.phase = DecPhase::BlockSize;
+                            self.accum_len = 0;
+                            self.accum_need = 4;
+                            continue;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            self.compressed = payload;
+                            self.compressed.clear();
+                            return self.poison(e);
+                        }
+                    }
                     let r = self.decode_payload(&payload);
                     self.compressed = payload;
                     self.compressed.clear();

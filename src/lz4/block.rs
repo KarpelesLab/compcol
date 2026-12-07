@@ -119,7 +119,7 @@ pub fn compress_bound(input_len: usize) -> usize {
 pub fn encode_block(input: &[u8], out: &mut Vec<u8>) {
     out.clear();
     let mut table = FastTable::new();
-    encode_block_fast_prefix(input, 0, &mut table, out);
+    encode_block_fast_prefix(input, 0, &mut table, out, usize::MAX);
 }
 
 /// Hash table of the fast greedy parse: `HASH_TABLE_SIZE` positions into the
@@ -192,21 +192,38 @@ fn read_u32(buf: &[u8], at: usize) -> u32 {
 /// so a fresh table means "no history". Every slot must be unset or a
 /// position below `start`; positions at or past the probe point are ignored
 /// anyway, so a stale table can only cost ratio, never correctness.
+///
+/// Returns `false` — with `out` holding an unspecified partial block — if
+/// the block would take `max_out` bytes or more: the closing literals are
+/// only written once they are known to fit, so a caller that sends such a
+/// block uncompressed does not pay for copying an incompressible block into
+/// `out` first.
 pub(crate) fn encode_block_fast_prefix(
     buf: &[u8],
     start: usize,
     table: &mut FastTable,
     out: &mut Vec<u8>,
-) {
+    max_out: usize,
+) -> bool {
     let n = buf.len();
     if start >= n {
-        return;
+        return 0 < max_out;
     }
+    let base = out.len();
+    // The closing literals, if the block then stays under `max_out`.
+    let close = |literals: &[u8], out: &mut Vec<u8>| {
+        let l = literals.len();
+        let len_bytes = if l >= 15 { (l - 15) / 255 + 1 } else { 0 };
+        if out.len() - base + 1 + len_bytes + l >= max_out {
+            return false;
+        }
+        emit_last_literals(literals, out);
+        true
+    };
     // Tiny blocks cannot contain a match satisfying the end-of-block rules
     // (last match start >= MFLIMIT before block end, last 5 bytes literals).
     if n - start < MFLIMIT + 1 {
-        emit_last_literals(&buf[start..], out);
-        return;
+        return close(&buf[start..], out);
     }
     let table = &mut table.slots;
 
@@ -238,8 +255,7 @@ pub(crate) fn encode_block_fast_prefix(
             // A match may only *start* at or before `match_limit`. Stop
             // there; the rest becomes trailing literals.
             if ip > match_limit {
-                emit_last_literals(&buf[anchor..], out);
-                return;
+                return close(&buf[anchor..], out);
             }
             let seq = read_u32(buf, ip);
             let h = fast_hash(buf, ip);
@@ -293,7 +309,7 @@ pub(crate) fn encode_block_fast_prefix(
     }
 
     // Emit anything past the last match as literals.
-    emit_last_literals(&buf[anchor..], out);
+    close(&buf[anchor..], out)
 }
 
 /// Encode `input` as a single LZ4 block at compression `level`.
@@ -1050,6 +1066,149 @@ pub(crate) fn decode_block_append(
             return Err(Error::Corrupt);
         }
         copy_match(out, offset, match_len);
+    }
+}
+
+/// Decode one LZ4 block from `input` into the start of `out`, with no
+/// history before it (an independent block), and return its length.
+///
+/// The same block, with the same checks in the same order and the same
+/// errors, as [`decode_block_append`] onto an empty `Vec` with the same
+/// `raw_max`; the caller guarantees `out.len() >= raw_max`, so a block that
+/// stays within `raw_max` always fits. Bytes of `out` past the returned
+/// length are scratch (short copies may write a few bytes beyond the end of
+/// a run), and on error `out` holds unspecified bytes.
+pub(crate) fn decode_block_into(
+    input: &[u8],
+    out: &mut [u8],
+    raw_max: usize,
+) -> Result<usize, Error> {
+    debug_assert!(out.len() >= raw_max);
+    if input.is_empty() {
+        return Ok(0);
+    }
+    let limit = raw_max.min(out.len());
+    let mut ip = 0usize;
+    let mut op = 0usize;
+    let n = input.len();
+
+    loop {
+        let Some(&token) = input.get(ip) else {
+            return Err(Error::UnexpectedEnd);
+        };
+        ip += 1;
+
+        let mut lit_len = (token >> 4) as usize;
+        if lit_len == 15 {
+            loop {
+                let Some(&b) = input.get(ip) else {
+                    return Err(Error::UnexpectedEnd);
+                };
+                ip += 1;
+                lit_len = lit_len.checked_add(b as usize).ok_or(Error::Corrupt)?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+
+        if lit_len > 0 {
+            if lit_len > n - ip {
+                return Err(Error::UnexpectedEnd);
+            }
+            if lit_len > limit - op {
+                return Err(Error::Corrupt);
+            }
+            if lit_len <= WILD && n - ip >= WILD && out.len() - op >= WILD {
+                out[op..op + WILD].copy_from_slice(&input[ip..ip + WILD]);
+            } else {
+                out[op..op + lit_len].copy_from_slice(&input[ip..ip + lit_len]);
+            }
+            ip += lit_len;
+            op += lit_len;
+        }
+
+        if ip == n {
+            return Ok(op);
+        }
+        if n - ip < 2 {
+            return Err(Error::UnexpectedEnd);
+        }
+        let offset = (input[ip] as usize) | ((input[ip + 1] as usize) << 8);
+        ip += 2;
+        if offset == 0 || offset > op {
+            return Err(Error::InvalidDistance);
+        }
+
+        let mut match_excess = (token & 0x0F) as usize;
+        if match_excess == 15 {
+            loop {
+                let Some(&b) = input.get(ip) else {
+                    return Err(Error::UnexpectedEnd);
+                };
+                ip += 1;
+                match_excess = match_excess.checked_add(b as usize).ok_or(Error::Corrupt)?;
+                if b != 255 {
+                    break;
+                }
+            }
+        }
+        let match_len = MIN_MATCH + match_excess;
+        if match_len > limit - op {
+            return Err(Error::Corrupt);
+        }
+        copy_match_within(out, op, offset, match_len);
+        op += match_len;
+    }
+}
+
+/// Copy `len` bytes from `offset` bytes back to `out[dst..]` (LZ77 match
+/// copy; the source may overlap the bytes being produced). The caller
+/// checked `1 <= offset <= dst` and `dst + len <= out.len()`.
+#[inline]
+fn copy_match_within(out: &mut [u8], dst: usize, offset: usize, len: usize) {
+    let start = dst - offset;
+    if offset >= WILD && len <= 4 * WILD && out.len() - dst >= len + WILD {
+        // 16 bytes at a time: each chunk reads only bytes already final (at
+        // least 16 back); the last may run past the match into scratch.
+        let mut i = 0;
+        while i < len {
+            out.copy_within(start + i..start + i + WILD, dst + i);
+            i += WILD;
+        }
+    } else if offset >= len {
+        // Non-overlapping: one memmove.
+        out.copy_within(start..start + len, dst);
+    } else if offset == 1 {
+        // Run of one byte: a fill.
+        let b = out[start];
+        out[dst..dst + len].fill(b);
+    } else if offset < WILD && out.len() - dst >= len + WILD {
+        // Short period: lay 16 bytes of the pattern out once, then store
+        // it at steps of a whole number of periods (the last store may run
+        // past the match into scratch).
+        let mut p = [0u8; WILD];
+        p[..offset].copy_from_slice(&out[start..dst]);
+        for i in offset..WILD {
+            p[i] = p[i - offset];
+        }
+        let step = WILD - WILD % offset;
+        let mut i = 0;
+        while i < len {
+            out[dst + i..dst + i + WILD].copy_from_slice(&p);
+            i += step;
+        }
+    } else {
+        // Overlapping: the output from `start` on is periodic with period
+        // `offset`, so whatever has been produced since `start` (a whole
+        // number of periods) can be copied as-is, doubling every round.
+        let end = dst + len;
+        let mut pos = dst;
+        while pos < end {
+            let k = (end - pos).min(pos - start);
+            out.copy_within(start..start + k, pos);
+            pos += k;
+        }
     }
 }
 
