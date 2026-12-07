@@ -117,12 +117,32 @@ impl MatchFinder {
         }
     }
 
+    /// Find the longest prior match for `window[rel..]`. Returns
+    /// `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
+    /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
+    ///
+    /// Kept with its original signature only so this accidentally public
+    /// item stays semver-compatible; the encoder uses `find_match_above`.
+    #[deprecated(note = "internal to the deflate64 encoder; will become private")]
+    #[inline]
+    pub fn find_match(
+        &self,
+        window: &[u8],
+        rel: usize,
+        abs_pos: u32,
+        have_good: bool,
+        max_chain: usize,
+        nice_match: usize,
+    ) -> Option<(u32, u32)> {
+        self.find_match_above(window, rel, abs_pos, have_good, 0, max_chain, nice_match)
+    }
+
     /// Find the longest prior match for `window[rel..]` longer than `floor`.
     /// Returns `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
     /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub fn find_match(
+    pub(crate) fn find_match_above(
         &self,
         window: &[u8],
         rel: usize,

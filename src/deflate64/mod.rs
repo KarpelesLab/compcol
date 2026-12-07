@@ -20,6 +20,8 @@ mod tables;
 
 pub mod decoder;
 pub mod encoder;
+// The encoder's match finder: public by accident; to become private at the
+// next breaking release.
 pub mod lz77;
 
 pub use decoder::{Decoder, DecoderConfig};

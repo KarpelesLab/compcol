@@ -32,6 +32,8 @@ pub mod encoder;
 #[cfg(not(feature = "embed"))]
 mod inftable;
 #[cfg(not(feature = "embed"))]
+// The encoder's match finder: public by accident; to become private at the
+// next breaking release.
 pub mod lz77;
 
 #[cfg(not(feature = "embed"))]

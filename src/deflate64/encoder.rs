@@ -459,7 +459,7 @@ impl Encoder {
                 } else {
                     0
                 };
-                self.match_finder.find_match(
+                self.match_finder.find_match_above(
                     &self.window,
                     pos,
                     abs as u32,
