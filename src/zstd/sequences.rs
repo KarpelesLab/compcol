@@ -734,25 +734,24 @@ fn run_batch(
             // `lp <= lit_next <= lit_end`, the compiler drops most of their
             // bounds checks.
             let view = &mut view[..wide + WILDCOPY_SLACK];
+            // Short literals and matches are copied 32 bytes at a time
+            // whatever their length, rather than 16 or 32 on a branch that
+            // a mix of lengths keeps mispredicting.
             let d = &mut view[p..p + 32];
             let l = &literals[lp..lp + 32];
-            d[..16].copy_from_slice(&l[..16]);
-            if ll > 16 {
-                if ll <= 32 {
-                    d[16..].copy_from_slice(&l[16..]);
-                } else {
-                    copy_literals_long(view, p, literals, lp, ll);
-                }
+            d.copy_from_slice(l);
+            if ll > 32 {
+                copy_literals_long(view, p, literals, lp, ll);
             }
             let src = mstart - offset;
             if offset >= 16 && ml <= 32 {
                 // One view from the match's source to 32 bytes past its
-                // start: the chunks never overlap the bytes they read.
+                // start. The first chunk never overlaps the bytes it reads;
+                // the second may read what the first wrote, which is what
+                // a match closer than 32 bytes repeats.
                 let w = &mut view[src..src + offset + 32];
                 chunk::<16>(w, 0, offset);
-                if ml > 16 {
-                    chunk::<16>(w, 16, offset + 16);
-                }
+                chunk::<16>(w, 16, offset + 16);
             } else {
                 copy_match_other(view, src, mstart, offset, ml);
             }
