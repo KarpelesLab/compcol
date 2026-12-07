@@ -47,14 +47,22 @@ struct SymbolTT {
     delta_find_state: i32,
 }
 
+/// Largest state table (accuracy log 9).
+const MAX_TABLE: usize = 1 << 9;
+/// Room for the largest alphabet (match-length codes: 53).
+const MAX_SYMBOLS: usize = 64;
+
 /// FSE encoder context built from a normalized-count distribution.
 pub struct FseEncoder {
     pub accuracy_log: u8,
     /// `state_table[i]` is a *decoder* state in `[0, table_size)`. Indexed in
     /// encoding by `(prev_state_in_high_half >> nb_bits_out) + delta_find_state[sym]`.
-    state_table: Vec<u16>,
-    /// One entry per symbol, indexed by symbol value.
-    symbol_tt: Vec<SymbolTT>,
+    /// Sized for the largest table (accuracy log 9), so a masked index needs
+    /// no bounds check.
+    state_table: [u16; MAX_TABLE],
+    /// One entry per symbol, indexed by symbol value (the alphabets have at
+    /// most 53 symbols).
+    symbol_tt: [SymbolTT; MAX_SYMBOLS],
     /// For symbol `s`, `cumul[s]` is the first state-table slot belonging to
     /// `s` — used to bootstrap [`init_state`].
     cumul: Vec<u32>,
@@ -67,6 +75,7 @@ impl FseEncoder {
     ///   - `n > 0` — symbol has `n` slots in the table.
     pub fn from_normalized(counts: &[i16], accuracy_log: u8) -> Self {
         assert!(accuracy_log > 0 && accuracy_log <= 9, "bad accuracy_log");
+        assert!(counts.len() <= MAX_SYMBOLS, "alphabet too large");
         let table_size = 1usize << accuracy_log;
         let table_mask = table_size - 1;
         let mut high_threshold = table_size as i32 - 1;
@@ -112,7 +121,7 @@ impl FseEncoder {
         // Stage 3: state_table — for each spread position, append to that
         // symbol's contiguous region.
         let mut next_per_sym: Vec<u32> = cumul[..n_symbols].to_vec();
-        let mut state_table: Vec<u16> = vec![0u16; table_size];
+        let mut state_table = [0u16; MAX_TABLE];
         for (state, &sym_signed) in spread.iter().enumerate() {
             let sym = sym_signed as usize;
             let slot = next_per_sym[sym] as usize;
@@ -121,13 +130,10 @@ impl FseEncoder {
         }
 
         // Stage 4: symbol_tt deltas.
-        let mut symbol_tt: Vec<SymbolTT> = vec![
-            SymbolTT {
-                delta_nb_bits: 0,
-                delta_find_state: 0,
-            };
-            n_symbols
-        ];
+        let mut symbol_tt = [SymbolTT {
+            delta_nb_bits: 0,
+            delta_find_state: 0,
+        }; MAX_SYMBOLS];
         for s in 0..n_symbols {
             let c = counts[s];
             if c == 0 {
@@ -179,13 +185,15 @@ impl FseEncoder {
     /// with `bits < 1 << bit_count` and `bit_count <= accuracy_log`.
     #[inline(always)]
     pub fn step(&self, state: u16, symbol: usize) -> (u16, u64, u32) {
-        let tt = self.symbol_tt[symbol];
+        debug_assert!(symbol < MAX_SYMBOLS);
+        let tt = self.symbol_tt[symbol % MAX_SYMBOLS];
         // Reference algorithm operates on states in [table_size, 2*table_size).
         let s_enc = state as i32 + (1i32 << self.accuracy_log);
         let nb_bits_out = ((s_enc + tt.delta_nb_bits) >> 16) as u32;
         let bits = (s_enc as u64) & ((1u64 << nb_bits_out) - 1);
         let idx = ((s_enc >> nb_bits_out) + tt.delta_find_state) as usize;
-        (self.state_table[idx], bits, nb_bits_out)
+        debug_assert!(idx < MAX_TABLE);
+        (self.state_table[idx % MAX_TABLE], bits, nb_bits_out)
     }
 
     /// Write out the final state as `accuracy_log` bits. The decoder will
