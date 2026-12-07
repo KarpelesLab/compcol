@@ -261,25 +261,29 @@ after 1 warmup.
 The 2026-12 speed pass (see the git log) touched nearly every codec.
 Highlights on this host, measured with `micro` or on real files as noted:
 
-- **`zstd`**: encode on Lorem/Random 5.5–6.4 GB/s (incompressible blocks
-  are detected and stored raw). On real text, level 1 runs at ~66–70%
-  of system `zstd -1 --single-thread` with 1–2.7% smaller output, level 3
-  at ~75–85%. Levels ≤ 3 now declare the same small windows as the
-  reference (512 KiB / 1 MiB / 2 MiB). Decode is at 83–92% of libzstd
-  1.5.7 in cycles per byte on real files (system zstd output at levels
-  1, 3 and 19).
+- **`zstd`**: encode on Lorem/Random 6–8 GB/s (incompressible blocks
+  are detected and stored raw). On real files, level 1 runs at 85–94%
+  of system `zstd -1 --single-thread`, level 2 at 77–85% and level 3 at
+  89–93%, with output smaller than the reference's at levels 1–3.
+  Levels ≤ 3 declare the same small windows as the reference
+  (512 KiB / 1 MiB / 2 MiB). Decode is at 96–107% of libzstd 1.5.7 in
+  cycles per byte on real files (system zstd output at levels 1, 3, 9
+  and 19), one-shot and streaming.
 - **`lz4` / `lz4-frame`**: the frame encoder uses the fast parse by
   default (sizes within 0.1% of `lz4 -1`; levels ≥ 3 keep the HC parse)
   and runs at 3–8 GB/s; frame decode is 8.5 GB/s on Lorem.
-- **`xz` / `lzma`**: one shared decoder kernel, within 2–15% of system
-  xz in cycles per byte (the CRC-64 is software; system xz uses CLMUL).
+- **`xz` / `lzma`**: one shared decoder kernel; decode matches liblzma
+  on binaries and is 6–9% behind on text and source in cycles per byte
+  (part of it is the CRC-64, table-driven here, CLMUL in system xz).
   Level 6 encode is level with or faster than `xz -6` with sizes within
   ~1%; level 3 is 3–8% smaller than `xz -3` but 2–3× slower. Zeros
   encode ~230 MB/s at level 6.
 - **`deflate` / `zlib` / `gzip`**: inflate runs at 2.0–2.5× the system
-  zlib 1.3 and 1.2–1.55× zlib-rs on real data, and streaming with 8 KiB
-  output buffers reaches 93–97% of whole-buffer speed (the decoder holds
-  3× its window: 96 KiB for the default 32 KiB window). CRC-32
+  zlib 1.3 and 1.2–1.55× zlib-rs on real data, and streaming into
+  output buffers as small as 256 B runs at whole-buffer speed (the
+  decoder holds 3× its window, 96 KiB for the default 32 KiB window, and
+  decodes ahead into it). `deflate64` does the same inside its 64 KiB
+  ring, and its level 6 encode is level with `deflate` level 6. CRC-32
   ~9–10 GB/s, Adler-32 17–20 GB/s.
 - **`brotli`**: 4 MiB window by default (`Encoder::with_window_bits`);
   quality 6 output is now within −4% … +2.3% of `brotli -q 6` on real
@@ -288,6 +292,12 @@ Highlights on this host, measured with `micro` or on real files as noted:
 - **`bzip2`**: output stays byte-identical to `/usr/bin/bzip2`; on real
   files encode is ~2× and decode ~2.3× the system tool. Highly
   repetitive blocks (Lorem) no longer hit libbzip2's slow fallback sort.
+  The inverse BWT walks 12 chains at once at every block size, so the
+  standalone `bwt` codec decodes 4 MiB blocks 3–5× faster than before.
+- **RAR3 / RAR5 / LZX**: windows are no longer zeroed up front (short
+  streams with large windows decode 6–30× faster), the E8 filters scan a
+  word at a time, and RAR5 output goes straight from the window to the
+  caller.
 - **LZX / LHA / deflate64 / lzf / lznt1 / xpress / lzs / bcj filters**:
   decoders 5–100× faster on runs and repeats (overlapping copies are
   no longer byte-at-a-time); bcj filters 3–14 GB/s.
@@ -352,15 +362,17 @@ buffer, with length/distance codes and extra bits merged into one write.
 
 ## Known issues surfaced by the bench
 
-1. **`brotli` quality 9–11 encode is slow** (a few MB/s on real text,
-   ~10× slower than `brotli -q 9`); quality 11 is ~1.6× faster than
-   `brotli -q 11` but 1–10% larger.
+1. **`brotli` quality 9–11** is about 2× faster than before the 2026-12
+   pass and quality 11 beats `brotli -q 11` on speed, but quality 9 is
+   still several times slower than `brotli -q 9`, and quality 11 output
+   is 1–10% larger than the reference's.
 2. **`lzma` / `xz` level 3** uses the binary tree with an optimal parse:
    smaller than `xz -3` but 2–3× slower.
-3. **`zstd` levels 1–3 encode** still trail the reference by 15–35% on
-   real text, limited by dependent loads in the match finders.
-4. **Small inflate buffers** (≤ 1 KiB per call) decode 22–45% below
-   whole-buffer speed (per-call overhead).
+3. **`zstd` level 2 encode** runs at 77–85% of the reference; closing
+   the gap costs output size with the two-table matcher.
+4. **`lzma` / `xz` decode** is 6–9% behind liblzma on text (compiler
+   output vs liblzma's hand-written assembly, and a table-driven
+   CRC-64 since `forbid(unsafe_code)` rules out CLMUL).
 
 ## Deflate / zlib / gzip decoding vs zlib
 
