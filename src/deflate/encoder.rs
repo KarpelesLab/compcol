@@ -1052,7 +1052,10 @@ impl Encoder {
 
             let mut cur_len = 0usize;
             let mut cur_dist = 0usize;
-            if cand != NIL && pos + MIN_MATCH <= end && prev_len < p.max_lazy {
+            // `in_reach` also rules out NIL; a chain head out of reach means
+            // the whole chain is, so the search is skipped outright (on
+            // incompressible input that is most positions).
+            if mf.in_reach(abs, cand) && pos + MIN_MATCH <= end && prev_len < p.max_lazy {
                 // Only a match strictly longer than the pending one helps;
                 // a long-enough pending match quarters the chain budget.
                 let (floor, chain) = if prev_len > 0 {

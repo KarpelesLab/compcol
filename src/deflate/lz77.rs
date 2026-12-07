@@ -167,6 +167,16 @@ impl MatchFinder {
         }
     }
 
+    /// Whether the chain head `cand` returned by [`insert`](Self::insert)
+    /// for absolute position `abs_pos` is a usable candidate: not [`NIL`]
+    /// and within the match distance. [`longest_match`](Self::longest_match)
+    /// stops at the first link out of reach, so it finds nothing then.
+    #[inline(always)]
+    pub fn in_reach(&self, abs_pos: u32, cand: u32) -> bool {
+        let max_dist = self.max_distance.min(abs_pos as usize) as u32;
+        abs_pos.wrapping_sub(cand).wrapping_sub(1) < max_dist
+    }
+
     /// Find the longest match for `window[rel..]` (absolute position
     /// `abs_pos`) that is longer than `best_len`, walking the hash chain
     /// from `cand` (the head returned by [`insert`](Self::insert) for this
