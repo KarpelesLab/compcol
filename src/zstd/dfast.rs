@@ -18,7 +18,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::zstd::encoder::{SeqStore, assign_offset};
-use crate::zstd::matcher::{MAX_MATCH, match_extend};
+use crate::zstd::fast::extend;
+use crate::zstd::matcher::MAX_MATCH;
 
 /// Table sizes (log2 of the entry count) for one level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +121,8 @@ impl DoubleFast {
         let ilimit = n - 9;
         let mut anchor = start;
         let mut ip = start;
+        // The repeat offsets live in a local for the loop.
+        let mut rp = *reps;
         // `cand` (taken from a table at position `at`) is usable when it is
         // behind `at` and within the window.
         let in_window = |cand: usize, at: usize| at.wrapping_sub(cand).wrapping_sub(1) < max_dist;
@@ -135,8 +138,8 @@ impl DoubleFast {
 
             let (mstart, mlen, dist);
             // Repeat offset at ip + 1 (the literal run is then non-empty, so
-            // `reps[0]` codes as repeat 1).
-            let r0 = reps[0] as usize;
+            // `rp[0]` codes as repeat 1).
+            let r0 = rp[0] as usize;
             if r0 != 0
                 && r0 <= ip + 1
                 && r0 <= max_dist
@@ -144,11 +147,11 @@ impl DoubleFast {
             {
                 let max = (n - (ip + 1)).min(MAX_MATCH);
                 mstart = ip + 1;
-                mlen = 4 + match_extend(buf, ip + 1 - r0 + 4, ip + 1 + 4, max - 4);
+                mlen = (4 + extend(buf, ip + 1 - r0 + 4, ip + 1 + 4)).min(max);
                 dist = r0;
             } else if in_window(cand_l, ip) && read8(buf, cand_l) == v {
                 let max = (n - ip).min(MAX_MATCH);
-                let l = 8 + match_extend(buf, cand_l + 8, ip + 8, max - 8);
+                let l = (8 + extend(buf, cand_l + 8, ip + 8)).min(max);
                 let (s, _, l) = catch_up(buf, anchor, ip, cand_l, l);
                 mstart = s;
                 mlen = l;
@@ -161,14 +164,14 @@ impl DoubleFast {
                 self.long[hl1] = (ip + 1) as u32;
                 if in_window(cand_l1, ip + 1) && read8(buf, cand_l1) == v1 {
                     let max = (n - (ip + 1)).min(MAX_MATCH);
-                    let l = 8 + match_extend(buf, cand_l1 + 8, ip + 1 + 8, max - 8);
+                    let l = (8 + extend(buf, cand_l1 + 8, ip + 1 + 8)).min(max);
                     let (s, _, l) = catch_up(buf, anchor, ip + 1, cand_l1, l);
                     mstart = s;
                     mlen = l;
                     dist = ip + 1 - cand_l1;
                 } else {
                     let max = (n - ip).min(MAX_MATCH);
-                    let l = 4 + match_extend(buf, cand_s + 4, ip + 4, max - 4);
+                    let l = (4 + extend(buf, cand_s + 4, ip + 4)).min(max);
                     let (s, _, l) = catch_up(buf, anchor, ip, cand_s, l);
                     mstart = s;
                     mlen = l;
@@ -183,7 +186,7 @@ impl DoubleFast {
             }
 
             let ll = mstart - anchor;
-            let offset_value = assign_offset(dist as u32, ll as u32, reps);
+            let offset_value = assign_offset(dist as u32, ll as u32, &mut rp);
             out.push(buf, anchor, ll, mlen, offset_value);
             ip = mstart + mlen;
             anchor = ip;
@@ -199,14 +202,14 @@ impl DoubleFast {
                 // Immediate repeat with the second offset (literal run 0, so
                 // it codes as repeat 1).
                 while ip < ilimit {
-                    let r1 = reps[1] as usize;
+                    let r1 = rp[1] as usize;
                     if r1 == 0 || r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1)
                     {
                         break;
                     }
                     let max = (n - ip).min(MAX_MATCH);
-                    let l = 4 + match_extend(buf, ip - r1 + 4, ip + 4, max - 4);
-                    let offset_value = assign_offset(r1 as u32, 0, reps);
+                    let l = (4 + extend(buf, ip - r1 + 4, ip + 4)).min(max);
+                    let offset_value = assign_offset(r1 as u32, 0, &mut rp);
                     out.push(buf, ip, 0, l, offset_value);
                     self.insert(buf, ip);
                     ip += l;
@@ -214,6 +217,7 @@ impl DoubleFast {
                 }
             }
         }
+        *reps = rp;
         anchor
     }
 }

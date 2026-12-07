@@ -187,7 +187,7 @@ impl Fast {
 /// Length of the common run of `buf[a..]` and `buf[b..]` (`a < b`), up to
 /// the end of the buffer.
 #[inline(always)]
-fn extend(buf: &[u8], mut a: usize, mut b: usize) -> usize {
+pub(crate) fn extend(buf: &[u8], mut a: usize, mut b: usize) -> usize {
     let n = buf.len();
     let from = b;
     while b + 8 <= n {
