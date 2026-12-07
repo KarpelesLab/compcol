@@ -42,6 +42,11 @@ const LEN_ROW: usize = LONG_COPY + 24;
 /// records (see `ParseTables::find_candidates`).
 const LONG_COPY_TAIL: usize = 16;
 
+/// Shortest copy the parse takes at a distance of the ring: the shortest
+/// brotli has. (Copies at other distances are at least `MIN_MATCH`
+/// long: short ones rarely pay for their distance.)
+const MIN_REP: usize = 2;
+
 /// `log2(x)` for positive, finite `x`, without `std`: `f32::log2` lives in
 /// `std` (it calls into libm) and this crate is `no_std`, so using it broke
 /// every build of the `brotli` feature without `std`. The exponent comes
@@ -166,7 +171,7 @@ impl CostModel {
         let mut len = Vec::with_capacity(24 * LEN_ROW);
         for row in &ic {
             len.extend((0..LONG_COPY).map(|l| match l {
-                0..MIN_MATCH => f32::INFINITY,
+                0..MIN_REP => f32::INFINITY,
                 _ => row[copy_to_code(l as u32).0 as usize],
             }));
             len.extend_from_slice(row);
@@ -179,7 +184,7 @@ impl CostModel {
                 cmd.get(sym as usize) + INS_EXTRA[ins_code] as f32 + COPY_EXTRA[copy_code] as f32
             };
             len_last.extend((0..LONG_COPY).map(|l| match l {
-                0..MIN_MATCH => f32::INFINITY,
+                0..MIN_REP => f32::INFINITY,
                 _ => {
                     let cc = copy_to_code(l as u32).0 as usize;
                     if cc < 16 {
@@ -631,7 +636,7 @@ fn forward_dp(
         let (ins_code, _, _) = insert_to_code(insert_len);
 
         // (b) Copy transitions.
-        if p + MIN_MATCH <= n {
+        if p + MIN_REP <= n {
             // Repeat-distance match lengths, and whether any copy from
             // here (repeat or explicit) reaches `LONG_COPY`.
             let mut rep_len = [0usize; 4];
@@ -642,7 +647,7 @@ fn forward_dp(
                 let len = match_len_at(data, start + p, d as usize)
                     .min(MAX_MATCH)
                     .min(n - p);
-                if len >= MIN_MATCH {
+                if len >= MIN_REP {
                     *rl = len;
                 }
             }
@@ -685,7 +690,7 @@ fn forward_dp(
                     .unwrap_or(0)
             };
             let len_cost = model.len_cost(ins_code);
-            let mut covered = MIN_MATCH - 1;
+            let mut covered = MIN_REP - 1;
             for &k in &order {
                 let maxl = rep_len[k];
                 if maxl <= covered {
