@@ -4,19 +4,26 @@
 //! as the Block Check `xz` writes by default.
 //!
 //! Both run over every uncompressed byte of a Block, so they have to keep
-//! up with the LZMA2 decoder. Each is table-driven, eight bytes per step
-//! (one table lookup per byte), and long inputs are *braided*: consecutive
-//! 8-byte words are dealt round-robin to `BRAIDS` lanes (6 for CRC-32, 4
-//! for CRC-64), each with its own register, so the lookups of one lane
-//! overlap the others' instead of all waiting on one dependency chain,
-//! while the input is still read front to back. A lane's register is XORed
-//! into its next word and the word's bytes are folded with tables that
-//! carry each byte's contribution forward to the start of the lane's
-//! following word, `8 · BRAIDS` bytes later. A CRC is linear over GF(2), so
-//! after the last whole round each lane's register is just what the data
-//! before its pending word owes: the final round runs those words through
-//! the ordinary eight-byte step in order, each XORed with its lane's
-//! register.
+//! up with the LZMA2 decoder. Each is table-driven, one table lookup per
+//! byte, and long inputs are *braided*: consecutive blocks (8 bytes for
+//! CRC-32, 16 for CRC-64) are dealt round-robin to `BRAIDS` lanes (6 for
+//! CRC-32, 3 for CRC-64), each with its own register, so the lookups of
+//! one lane overlap the others' instead of all waiting on one dependency
+//! chain, while the input is still read front to back. A lane's register
+//! is XORed into its next block and the block's bytes are folded with
+//! tables that carry each byte's contribution forward to the start of the
+//! lane's following block, `WIDTH · BRAIDS` bytes later. A CRC is linear
+//! over GF(2), so after the last whole round each lane's register is just
+//! what the data before its pending block owes: the final round runs those
+//! blocks through the ordinary eight-byte step in order, the first word of
+//! each XORed with its lane's register.
+//!
+//! The register only mixes with the first bytes of a block: the others
+//! index their tables straight from memory, which saves extracting them
+//! from a register with shifts and masks — what bounds the loop rather
+//! than the loads. CRC-32's register covers half of an 8-byte word;
+//! CRC-64's would cover all of one, so it takes 16-byte blocks to have
+//! half the bytes come from memory too, at the price of 32 KiB of tables.
 //!
 //! The wider crate has a `checksum::Crc32` built the same way, but it is
 //! gated to other features; an `xz`-only build keeps this self-sufficient
@@ -270,6 +277,11 @@ mod tests {
             65,
             95,
             96,
+            97,
+            143,
+            144,
+            145,
+            191,
             8191,
             data.len(),
         ] {
