@@ -79,16 +79,20 @@ pub struct Encoder {
     config: EncoderConfig,
     /// libbzip2's `workFactor`, set by [`Encoder::with_work_factor`].
     work_factor: u8,
-    /// The current block after RLE-1 (libbzip2's `block[0..nblock]`).
-    /// Runs enter it only once they end, so it never holds the run in
-    /// progress.
+    /// The current block after RLE-1, in `block[..nblock]` (libbzip2's
+    /// `block[0..nblock]`), and room for the rest of a block. Unlike
+    /// libbzip2's, it already holds the first `min(in_len, 4)` bytes of
+    /// the run in progress, which go in verbatim whatever the run's
+    /// length; only the count of a run of four or more waits for the
+    /// run to end.
     block: Vec<u8>,
+    nblock: usize,
     /// CRC of the raw bytes behind `block` (libbzip2's `blockCRC`).
     block_crc: Crc32,
     /// The run in progress: `in_len` copies of `in_ch`, 0..=255 of them
-    /// (libbzip2's `state_in_ch` / `state_in_len`). It is not part of
-    /// any block yet: when a block fills, the run carries over and
-    /// starts the next one, exactly as in libbzip2.
+    /// (libbzip2's `state_in_ch` / `state_in_len`). It belongs to the
+    /// block once it ends: when a block fills, the byte that ended the
+    /// last run starts the next one, exactly as in libbzip2.
     in_ch: u8,
     in_len: u32,
     /// Encoded bytes waiting to be returned to the caller.
@@ -118,6 +122,7 @@ impl Encoder {
             config,
             work_factor: DEFAULT_WORK_FACTOR,
             block: Vec::new(),
+            nblock: 0,
             block_crc: Crc32::new(),
             in_ch: 0,
             in_len: 0,
@@ -159,47 +164,63 @@ impl Encoder {
         (self.config.level as usize) * 100_000 - 19
     }
 
-    /// Move the finished run into the block (libbzip2's
-    /// `add_pair_to_block`): 1..=3 copies verbatim, 4..=255 as four
-    /// copies and a count of the rest.
-    fn add_pair_to_block(&mut self) {
-        let ch = self.in_ch;
-        let len = self.in_len as usize;
-        if len == 1 {
-            self.block_crc.update(&[ch]);
-            self.block.push(ch);
-            return;
+    /// RLE-1 `input` into the block (libbzip2's `ADD_CHAR_TO_BLOCK`)
+    /// until the block is full. Returns how many bytes were taken (all
+    /// of them unless the block filled first) and whether it filled.
+    ///
+    /// A run of 1..=3 copies enters the block verbatim and one of
+    /// 4..=255 as four copies and a count of the rest. The block is
+    /// closed as soon as a run ending brings it to the cap; the byte
+    /// that ended the run is then left for the next block.
+    fn absorb(&mut self, input: &[u8]) -> (usize, bool) {
+        let cap = self.block_input_cap();
+        if self.block.len() < cap + 5 {
+            self.block.resize(cap + 5, 0);
         }
-        self.block_crc.update(&[ch; 255][..len]);
-        if len < 4 {
-            self.block.extend_from_slice(&[ch; 3][..len]);
-        } else {
-            self.block
-                .extend_from_slice(&[ch, ch, ch, ch, (len - 4) as u8]);
-        }
-    }
-
-    /// Feed one raw byte (libbzip2's `ADD_CHAR_TO_BLOCK`).
-    #[inline]
-    fn add_char(&mut self, b: u8) {
-        if b == self.in_ch && self.in_len != 0 && self.in_len < 255 {
-            self.in_len += 1;
-        } else {
-            if self.in_len != 0 {
-                self.add_pair_to_block();
+        let blk = &mut self.block[..cap + 5];
+        let (mut ch, mut len, mut w) = (self.in_ch, self.in_len, self.nblock);
+        let mut full = false;
+        let mut i = 0;
+        while i < input.len() {
+            let b = input[i];
+            if b == ch && len.wrapping_sub(1) < 254 {
+                // The run goes on (it had 1..=254 copies).
+                if len < 4 {
+                    blk[w] = b;
+                    w += 1;
+                }
+                len += 1;
+            } else {
+                // The run in progress (if any) ends: its count, then
+                // the block length libbzip2 checks.
+                if len >= 4 {
+                    blk[w] = (len - 4) as u8;
+                    w += 1;
+                }
+                if w >= cap {
+                    len = 0;
+                    full = true;
+                    break;
+                }
+                blk[w] = b;
+                w += 1;
+                ch = b;
+                len = 1;
             }
-            self.in_ch = b;
-            self.in_len = 1;
+            i += 1;
         }
+        (self.in_ch, self.in_len, self.nblock) = (ch, len, w);
+        (i, full)
     }
 
     /// End the run in progress so the block can be closed (libbzip2's
     /// `flush_RL`), as `flush` and `finish` do.
     fn flush_run(&mut self) {
-        if self.in_len != 0 {
-            self.add_pair_to_block();
-            self.in_len = 0;
+        if self.in_len >= 4 {
+            self.block[self.nblock] = (self.in_len - 4) as u8;
+            self.nblock += 1;
         }
+        self.in_len = 0;
     }
 
     /// Lazy-init the stream header bit accumulator.
@@ -220,7 +241,7 @@ impl Encoder {
     /// Encode `self.block` (already RLE-1'd) as one bzip2 block,
     /// appending its bit-stream to `self.bw`, and start an empty block.
     fn encode_block(&mut self) {
-        let rle1: Vec<u8> = core::mem::take(&mut self.block);
+        let rle1 = &self.block[..self.nblock];
         // Sanity: a "no input" block is not produced — we only call
         // encode_block when the block is non-empty.
         debug_assert!(!rle1.is_empty());
@@ -234,10 +255,8 @@ impl Encoder {
         self.combined_crc = self.combined_crc.rotate_left(1) ^ block_crc;
 
         // Steps 2 and 3: RLE-1 already happened on the way in; BWT.
-        let (l_column, origin) = bwt_forward_with(&rle1, self.work_factor);
-        // Keep the allocation for the next block.
-        self.block = rle1;
-        self.block.clear();
+        let (l_column, origin) = bwt_forward_with(rle1, self.work_factor);
+        self.nblock = 0;
 
         // Step 4: reduced alphabet of the bytes that appear in L. The
         // 16-byte stripe map encoding (in the header) needs this.
@@ -637,7 +656,6 @@ impl RawEncoder for Encoder {
         }
         self.ensure_header();
 
-        let cap = self.block_input_cap();
         let mut consumed = 0usize;
         let mut written = 0usize;
 
@@ -656,12 +674,14 @@ impl RawEncoder for Encoder {
         // after RLE-1 and without the run in progress, and it is closed
         // as soon as it reaches the cap; the run in progress then
         // starts the next block. When a block fills we encode it, drain
-        // to output, and continue.
+        // to output, and continue. The block CRC covers the input
+        // taken, up to where the block closed.
         while consumed < input.len() {
-            self.add_char(input[consumed]);
-            consumed += 1;
+            let (n, full) = self.absorb(&input[consumed..]);
+            self.block_crc.update(&input[consumed..consumed + n]);
+            consumed += n;
 
-            if self.block.len() >= cap {
+            if full {
                 self.encode_block();
                 self.flush_full_bytes();
                 self.drain_out(output, &mut written);
@@ -700,7 +720,7 @@ impl RawEncoder for Encoder {
         // Encode any pending bytes into a final block.
         if matches!(self.phase, Phase::Accepting) {
             self.flush_run();
-            if !self.block.is_empty() {
+            if self.nblock != 0 {
                 self.encode_block();
                 self.flush_full_bytes();
             }
@@ -742,7 +762,7 @@ impl RawEncoder for Encoder {
             // bit writer until the next block or the footer follows
             // them, exactly as with libbzip2.
             self.flush_run();
-            if !self.block.is_empty() {
+            if self.nblock != 0 {
                 self.encode_block();
             }
             self.flush_full_bytes();
@@ -756,7 +776,7 @@ impl RawEncoder for Encoder {
     }
 
     fn raw_reset(&mut self) {
-        self.block.clear();
+        self.nblock = 0;
         self.block_crc = Crc32::new();
         self.in_len = 0;
         self.out.clear();
