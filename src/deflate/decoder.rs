@@ -496,10 +496,8 @@ fn copy_match_fast(out: &mut [u8], dst: usize, distance: usize, n: usize) {
         // their lengths do not cost a loop exit; then a loop.
         let chunk: [u8; 16] = out[s..s + 16].try_into().unwrap();
         out[d..d + 16].copy_from_slice(&chunk);
-        if n > 16 {
-            let chunk: [u8; 16] = out[s + 16..s + 32].try_into().unwrap();
-            out[d + 16..d + 32].copy_from_slice(&chunk);
-        }
+        let chunk: [u8; 16] = out[s + 16..s + 32].try_into().unwrap();
+        out[d + 16..d + 32].copy_from_slice(&chunk);
         if n > 32 {
             s += 32;
             d += 32;
@@ -516,10 +514,8 @@ fn copy_match_fast(out: &mut [u8], dst: usize, distance: usize, n: usize) {
     } else if distance >= 8 {
         let chunk: [u8; 8] = out[s..s + 8].try_into().unwrap();
         out[d..d + 8].copy_from_slice(&chunk);
-        if n > 8 {
-            let chunk: [u8; 8] = out[s + 8..s + 16].try_into().unwrap();
-            out[d + 8..d + 16].copy_from_slice(&chunk);
-        }
+        let chunk: [u8; 8] = out[s + 8..s + 16].try_into().unwrap();
+        out[d + 8..d + 16].copy_from_slice(&chunk);
         if n > 16 {
             s += 16;
             d += 16;
