@@ -1321,3 +1321,45 @@ fn bulk_tokens_decode_alike_every_way() {
         );
     }
 }
+
+// ─── Pretree code 19 over non-zero previous lengths ─────────────────────
+
+/// Two verbatim blocks, window 15, no E8 (stream bit 0), framed with the
+/// 5-byte standalone header (window_bits, LE total 38):
+///
+///   block 1: verbatim, BLOCK_SIZE 19. Pretree: symbols 0..=11 four bits,
+///            12..=19 five bits (the same pretree for every pass below).
+///            Main pass 1 over all-zero previous lengths: 18-runs of zeros
+///            up to 'a' (0x61), codes 16, 15, 14, 14 (lengths 1, 2, 3, 3
+///            for 'a'..'d'), zero runs to 256. Pass 2 and the length tree:
+///            zero runs only. Data: "abcdabcdabcdabcdaab".
+///   block 2: verbatim, BLOCK_SIZE 19. Main pass 1: zero runs up to 'a',
+///            then ONE code 19 + extra bit 0 (run of 4) + second code 16,
+///            zero runs to 256. Pass 2 / length tree as before. Data:
+///            "dcbadcbadcbadcbaddc" with 2-bit codes.
+///
+/// Code 19 sets the whole run to `(prev[first] - z) mod 17` =
+/// `(1 - 16) mod 17` = 2: lengths 2, 2, 2, 2, a complete code. Applying the
+/// delta per position instead gives 2, 3, 4, 4 (from 1, 2, 3, 3), an
+/// incomplete code the decoder used to reject with `InvalidHuffmanTree`.
+/// Only a tree redefined over non-zero previous lengths tells the two
+/// readings apart, so a stream's first block never shows it; real CABs
+/// (e.g. Windows Update's WSUSSCAN.cab) do it in their second block.
+const PRETREE_19_SAME_RUN: [u8; 125] = [
+    0x0f, 0x26, 0x00, 0x00, 0x00, 0x00, 0x10, 0x34, 0x01, 0x44, 0x44, 0x44, 0x44, 0x45, 0x44, 0x55,
+    0x55, 0x5f, 0x55, 0xda, 0x7f, 0xf5, 0xe6, 0x7f, 0xaf, 0xf7, 0xdf, 0x11, 0xc0, 0x11, 0x11, 0x11,
+    0x11, 0x15, 0x11, 0x55, 0x55, 0x7d, 0x55, 0x7f, 0xff, 0xf7, 0xdf, 0x04, 0xfd, 0x44, 0x44, 0x44,
+    0x44, 0x45, 0x44, 0x55, 0x55, 0x5f, 0x55, 0xdf, 0x7f, 0xfd, 0xf7, 0x65, 0xff, 0xb7, 0x6e, 0xad,
+    0x5b, 0x80, 0xc8, 0x09, 0x00, 0x22, 0xa2, 0x22, 0x22, 0x22, 0x22, 0xaa, 0x2a, 0xaa, 0xaa, 0xfe,
+    0xfb, 0xdc, 0xd7, 0xfd, 0xf7, 0x7c, 0xff, 0x11, 0x01, 0x11, 0x11, 0x11, 0x11, 0x55, 0x11, 0x55,
+    0x55, 0xdf, 0x57, 0xfd, 0xf7, 0x7f, 0xff, 0x44, 0xd0, 0x44, 0x44, 0x44, 0x44, 0x55, 0x44, 0x55,
+    0x55, 0xf7, 0x55, 0xff, 0xfd, 0xdf, 0x7f, 0x79, 0xf6, 0x39, 0x39, 0x3e, 0x39,
+];
+
+#[test]
+fn pretree_19_repeats_one_length_for_the_run() {
+    assert_eq!(
+        try_decode_all_ways(&PRETREE_19_SAME_RUN).as_deref(),
+        Ok(&b"abcdabcdabcdabcdaabdcbadcbadcbadcbaddc"[..])
+    );
+}

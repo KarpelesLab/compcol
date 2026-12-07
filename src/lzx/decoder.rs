@@ -200,7 +200,8 @@ enum PendingPretree {
     /// Symbol 18 — need 5 extra bits, run of zeros = value+20.
     EighteenExtra,
     /// Symbol 19 — need 1 extra bit (run = value+4), then a second pretree
-    /// symbol z, then `lens[x] = (prev_len - z) mod 17` for that run.
+    /// symbol z; every `lens[x]` of the run becomes `(prev_len - z) mod 17`
+    /// with `prev_len` taken at the run's first position.
     NineteenExtra,
     /// Symbol 19, run length known, need a second pretree symbol.
     NineteenSecond { run: u8 },
@@ -1505,9 +1506,15 @@ fn step_pretree_data(
                         if build.cursor + run as u16 > build.end {
                             return Err(Error::Corrupt);
                         }
+                        // The new length is worked out once, from the
+                        // previous length at the *first* position of the
+                        // run, and repeated for the whole run ("run of the
+                        // same length"); it is not a per-position delta.
+                        // Only a block that redefines a tree on top of
+                        // non-zero previous lengths can tell the two apart.
+                        let prev = read_len(ctx, target, build.cursor);
+                        let new_len = mod17(prev as i16 - z as i16);
                         for _ in 0..run {
-                            let prev = read_len(ctx, target, build.cursor);
-                            let new_len = mod17(prev as i16 - z as i16);
                             write_len(ctx, target, build.cursor, new_len)?;
                             build.cursor += 1;
                         }
