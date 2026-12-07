@@ -13,7 +13,7 @@ pub const HASH_BITS: u32 = 16;
 pub const HASH_SIZE: usize = 1 << HASH_BITS;
 
 /// Sentinel value meaning "no entry".
-const NIL: u32 = u32::MAX;
+pub(crate) const NIL: u32 = u32::MAX;
 
 /// Size of the `prev` ring buffer. Must be a power of two ≥ WINDOW_SIZE so
 /// any in-window absolute position maps uniquely.
@@ -25,7 +25,13 @@ const PREV_MASK: usize = PREV_SIZE - 1;
 #[inline(always)]
 fn hash3(b0: u8, b1: u8, b2: u8) -> u32 {
     let v = (b0 as u32) | (b1 as u32) << 8 | (b2 as u32) << 16;
-    (v << 8).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)
+    hash24(v) as u32
+}
+
+/// [`hash3`] of the low three bytes of `v` (its top byte is shifted out).
+#[inline(always)]
+fn hash24(v: u32) -> usize {
+    ((v << 8).wrapping_mul(0x9E37_79B1) >> (32 - HASH_BITS)) as usize & (HASH_SIZE - 1)
 }
 
 /// Length of the common prefix of `a` and `b`, eight bytes at a time.
@@ -99,6 +105,39 @@ impl MatchFinder {
         self.head[idx] = abs_pos;
     }
 
+    /// Hash of the three bytes at `window[rel..]` (the same as [`hash3`]
+    /// of them); the caller guarantees `rel + 3 <= window.len()`.
+    #[inline(always)]
+    fn hash_at(window: &[u8], rel: usize) -> usize {
+        let v = match window.get(rel..rel + 4) {
+            Some(s) => u32::from_le_bytes(s.try_into().unwrap()),
+            None => {
+                u32::from(window[rel])
+                    | (u32::from(window[rel + 1]) << 8)
+                    | (u32::from(window[rel + 2]) << 16)
+            }
+        };
+        hash24(v)
+    }
+
+    /// Splice `abs_pos` into the chain of `idx`; returns the old head.
+    #[inline(always)]
+    fn link(&mut self, idx: usize, abs_pos: u32) -> u32 {
+        let old = self.head[idx];
+        self.prev[(abs_pos as usize) & PREV_MASK] = old;
+        self.head[idx] = abs_pos;
+        old
+    }
+
+    /// Like [`insert`](Self::insert) for the three bytes at `window[rel..]`
+    /// (`rel + 3 <= window.len()`), returning the previous chain head: the
+    /// most recent earlier position with the same hash, or NIL.
+    #[inline(always)]
+    pub(crate) fn insert_at(&mut self, window: &[u8], rel: usize, abs_pos: u32) -> u32 {
+        let idx = Self::hash_at(window, rel);
+        self.link(idx, abs_pos)
+    }
+
     /// Insert every position in `window[from..to]` that has three bytes
     /// available; `abs_base` is the absolute position of `window[0]`. The
     /// same as calling [`insert`](Self::insert) for each in turn.
@@ -109,12 +148,29 @@ impl MatchFinder {
             return;
         }
         let mut abs = (abs_base + from as u64) as u32;
-        for w in window[from..to + 2].windows(3) {
-            let idx = (hash3(w[0], w[1], w[2]) as usize) & (HASH_SIZE - 1);
-            self.prev[(abs as usize) & PREV_MASK] = self.head[idx];
-            self.head[idx] = abs;
+        // Positions with four bytes available: one load each.
+        let fast_end = to.min(window.len() - 3);
+        if from < fast_end {
+            for w in window[from..fast_end + 3].windows(4) {
+                let idx = hash24(u32::from_le_bytes(w.try_into().unwrap()));
+                self.link(idx, abs);
+                abs = abs.wrapping_add(1);
+            }
+        }
+        for k in fast_end.max(from)..to {
+            self.insert_at(window, k, abs);
             abs = abs.wrapping_add(1);
         }
+    }
+
+    /// Whether the chain head `cand` returned by
+    /// [`insert_at`](Self::insert_at) for `abs_pos` is a usable candidate:
+    /// not NIL and within the window. [`longest_from`](Self::longest_from)
+    /// stops at the first link out of reach, so it finds nothing otherwise.
+    #[inline(always)]
+    pub(crate) fn in_reach(abs_pos: u32, cand: u32) -> bool {
+        let max_dist = WINDOW_SIZE.min(abs_pos as usize) as u32;
+        abs_pos.wrapping_sub(cand).wrapping_sub(1) < max_dist
     }
 
     /// Find the longest prior match for `window[rel..]`. Returns
@@ -122,7 +178,7 @@ impl MatchFinder {
     /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
     ///
     /// Kept with its original signature only so this accidentally public
-    /// item stays semver-compatible; the encoder uses `find_match_above`.
+    /// item stays semver-compatible; the encoder uses `longest_from`.
     #[deprecated(note = "internal to the deflate64 encoder; will become private")]
     #[inline]
     pub fn find_match(
@@ -134,52 +190,51 @@ impl MatchFinder {
         max_chain: usize,
         nice_match: usize,
     ) -> Option<(u32, u32)> {
-        self.find_match_above(window, rel, abs_pos, have_good, 0, max_chain, nice_match)
+        if rel + MIN_MATCH > window.len() {
+            return None;
+        }
+        let mut cand = self.head[Self::hash_at(window, rel)];
+        if cand == abs_pos {
+            // The caller inserted this position already.
+            cand = self.prev[abs_pos as usize & PREV_MASK];
+        }
+        let chain = if have_good { max_chain / 4 } else { max_chain };
+        let (len, dist) = self.longest_from(window, rel, abs_pos, cand, 0, chain, nice_match);
+        (len != 0).then_some((len as u32, dist as u32))
     }
 
-    /// Find the longest prior match for `window[rel..]` longer than `floor`.
-    /// Returns `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
-    /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
+    /// Find the longest match for `window[rel..]` (absolute position
+    /// `abs_pos`, `rel + MIN_MATCH <= window.len()`) longer than `floor`,
+    /// walking at most `max_chain` links of the hash chain from `cand`.
+    /// The search stops at a match of `nice_match` bytes. Returns
+    /// `(length, distance)`, `(0, 0)` when nothing longer than `floor` (and
+    /// at least `MIN_MATCH`) was found.
     #[inline]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn find_match_above(
+    pub(crate) fn longest_from(
         &self,
         window: &[u8],
         rel: usize,
         abs_pos: u32,
-        have_good: bool,
+        mut cand: u32,
         floor: usize,
         max_chain: usize,
         nice_match: usize,
-    ) -> Option<(u32, u32)> {
-        if rel + MIN_MATCH > window.len() {
-            return None;
-        }
-        let h = hash3(window[rel], window[rel + 1], window[rel + 2]);
-        let idx = (h as usize) & (HASH_SIZE - 1);
-
+    ) -> (usize, usize) {
         // The window keeps the full history behind `rel` the finder can
         // reach, so `rel` bounds the distance as well.
         let max_dist = WINDOW_SIZE.min(abs_pos as usize).min(rel) as u32;
         let max_len = MAX_MATCH.min(window.len() - rel);
-        if max_len < MIN_MATCH {
-            return None;
-        }
         let nice = nice_match.min(max_len);
         let cur_bytes = &window[rel..rel + max_len];
 
         // Only a match longer than `floor` is of use to the caller.
         let mut best_len: usize = floor.max(MIN_MATCH - 1);
         if best_len >= max_len {
-            return None;
+            return (0, 0);
         }
         let mut best_dist: usize = 0;
-        let mut cand = self.head[idx];
-        if cand == abs_pos {
-            // The caller inserted this position already.
-            cand = self.prev[abs_pos as usize & PREV_MASK];
-        }
-        let mut chain_left = if have_good { max_chain / 4 } else { max_chain };
+        let mut chain_left = max_chain;
         // Quick reject: a candidate can only beat the current best if the
         // four bytes ending at offset `best_len` match too (the first
         // three while nothing has been found; a window too short for a
@@ -208,9 +263,6 @@ impl MatchFinder {
                         break;
                     }
                     (scan_off, scan_mask) = scan_window(best_len);
-                    if best_len >= max_len {
-                        break;
-                    }
                     scan_end = load4(window, rel + scan_off) & scan_mask;
                 }
             }
@@ -219,9 +271,9 @@ impl MatchFinder {
         }
 
         if best_dist != 0 {
-            Some((best_len as u32, best_dist as u32))
+            (best_len, best_dist)
         } else {
-            None
+            (0, 0)
         }
     }
 }

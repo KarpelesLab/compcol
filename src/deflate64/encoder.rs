@@ -18,7 +18,7 @@ use crate::error::Error;
 use crate::huffman::{canonical_codes_from_lengths, length_limited_huffman};
 use crate::traits::{Flush, RawEncoder, RawProgress};
 
-use super::lz77::MatchFinder;
+use super::lz77::{MatchFinder, NIL};
 use super::tables::{
     CODE_LENGTH_ORDER, DIST_BASE, DIST_EXTRA, END_OF_BLOCK, FIXED_DIST_LENGTHS, FIXED_LIT_LENGTHS,
     LENGTH_BASE, LENGTH_EXTRA, MAX_MATCH, MIN_MATCH, NUM_DIST_SYMBOLS, NUM_LITLEN_SYMBOLS,
@@ -217,35 +217,170 @@ static DIST_INDEX: [u8; 768] = {
     t
 };
 
-/// Map a match length 3..=65538 to (code, extra_value, extra_bits). For
-/// lengths 3..=258 this is the same mapping deflate uses with codes
-/// 257..=284 (code 285 is intentionally not used there — it costs 16 extra
-/// bits vs the 0..=5 of the regular length codes); for lengths
-/// 259..=65538 we fall through to code 285 which carries 16 extra bits.
+// ─── packed symbol stream ────────────────────────────────────────────────
+//
+// Each LZ77 symbol of the current block is one `u64`: a literal is its byte
+// value (`< 256`); a match is `distance << 32 | length`, always `>= 1 << 32`
+// since `distance >= 1`.
+
 #[inline(always)]
-fn length_to_code(length: u32) -> (u16, u32, u8) {
+fn sym_literal(byte: u8) -> u64 {
+    u64::from(byte)
+}
+
+#[inline(always)]
+fn sym_match(length: usize, distance: usize) -> u64 {
+    ((distance as u64) << 32) | length as u64
+}
+
+/// Literal/length symbol of a match length in 3..=65538. Lengths 3..=258
+/// map as in deflate, to codes 257..=284 (code 285 is not used for them:
+/// it costs 16 extra bits against at most 5); longer ones take code 285,
+/// base 3 plus 16 extra bits.
+#[inline(always)]
+fn length_symbol(length: usize) -> usize {
     if length <= 258 {
-        let c = LENGTH_INDEX[(length - 3) as usize] as usize;
-        (c as u16 + 257, length - LENGTH_BASE[c], LENGTH_EXTRA[c])
+        257 + LENGTH_INDEX[(length - 3) & 0xFF] as usize
     } else {
-        // Code 285: base 3, 16 extra bits. Covers up to 3 + 0xFFFF = 65538.
-        (285, length - 3, 16)
+        285
     }
 }
 
-/// Map a distance 1..=65536 to (code, extra_value, extra_bits).
+/// Distance code of a distance in 1..=65536.
 #[inline(always)]
-fn distance_to_code(distance: u32) -> (u16, u32, u8) {
+fn dist_code(distance: usize) -> usize {
     let d = distance - 1;
     let i = if d < 256 { d } else { 256 + (d >> 7) };
-    let c = DIST_INDEX[i as usize] as usize;
-    (c as u16, distance - DIST_BASE[c], DIST_EXTRA[c])
+    DIST_INDEX[i % 768] as usize
 }
 
-#[derive(Clone, Copy)]
-enum Symbol {
-    Literal(u8),
-    Match { length: u32, distance: u32 },
+/// Appends LZ77 symbols to the block and tallies their Huffman
+/// frequencies on the fly.
+struct SymSink<'a> {
+    syms: &'a mut Vec<u64>,
+    lit_freq: &'a mut [u32; NUM_LITLEN_SYMBOLS],
+    dist_freq: &'a mut [u32; NUM_DIST_SYMBOLS],
+}
+
+impl SymSink<'_> {
+    #[inline(always)]
+    fn literal(&mut self, byte: u8) {
+        self.syms.push(sym_literal(byte));
+        self.lit_freq[byte as usize] += 1;
+    }
+
+    #[inline(always)]
+    fn matched(&mut self, length: usize, distance: usize) {
+        self.syms.push(sym_match(length, distance));
+        self.lit_freq[length_symbol(length)] += 1;
+        self.dist_freq[dist_code(distance)] += 1;
+    }
+}
+
+/// Extra bits the block's matches carry, from the code frequencies.
+fn extra_bits_total(
+    lit_freq: &[u32; NUM_LITLEN_SYMBOLS],
+    dist_freq: &[u32; NUM_DIST_SYMBOLS],
+) -> u64 {
+    let mut bits = 0u64;
+    for c in 0..29 {
+        bits += u64::from(lit_freq[257 + c]) * u64::from(LENGTH_EXTRA[c]);
+    }
+    for c in 0..NUM_DIST_SYMBOLS {
+        bits += u64::from(dist_freq[c]) * u64::from(DIST_EXTRA[c]);
+    }
+    bits
+}
+
+/// Write `syms` followed by end-of-block with the given canonical codes
+/// (`*_rev` already bit-reversed for LSB-first output) and code lengths.
+/// `payload_bits` is the exact size of what gets written (as computed from
+/// the histograms), used to size the output up front.
+#[allow(clippy::too_many_arguments)]
+fn emit_symbols(
+    syms: &[u64],
+    lit_rev: &[u32],
+    lit_len: &[u8],
+    dist_rev: &[u32],
+    dist_len: &[u8],
+    payload_bits: u64,
+    bw: &mut BitWriter,
+    out: &mut Vec<u8>,
+) {
+    // Per-symbol packed `bits | nbits << 32` tables: literals carry their
+    // code; lengths up to 258 carry code + extra bits pre-combined;
+    // distances carry the code, the extra value being added per symbol.
+    let mut lit_tbl = [0u64; 256];
+    for (i, e) in lit_tbl.iter_mut().enumerate() {
+        *e = u64::from(lit_rev[i]) | (u64::from(lit_len[i]) << 32);
+    }
+    let mut len_tbl = [0u64; 256];
+    for (l, e) in len_tbl.iter_mut().enumerate() {
+        let c = LENGTH_INDEX[l] as usize;
+        let cl = u32::from(lit_len[257 + c]);
+        let extra = (l + MIN_MATCH) as u32 - LENGTH_BASE[c];
+        let bits = lit_rev[257 + c] | (extra << cl);
+        *e = u64::from(bits) | (u64::from(cl + u32::from(LENGTH_EXTRA[c])) << 32);
+    }
+    let mut dist_tbl = [(0u64, 0u32, 0u32); NUM_DIST_SYMBOLS];
+    for (c, e) in dist_tbl.iter_mut().enumerate() {
+        *e = (
+            u64::from(dist_rev[c]),
+            u32::from(dist_len[c]),
+            u32::from(dist_len[c]) + u32::from(DIST_EXTRA[c]),
+        );
+    }
+    // Code 285: 16 extra bits for lengths 259..=65538.
+    let long_code = u64::from(lit_rev[285]);
+    let long_n = u32::from(lit_len[285]);
+
+    // Branch-free writer over a pre-sized buffer: each step stores the whole
+    // 64-bit accumulator, then advances by the whole bytes it held. The
+    // accumulator never holds more than 7 + 49 bits.
+    let start = out.len();
+    out.resize(start + (payload_bits / 8) as usize + 16, 0);
+    let buf = &mut out[start..];
+    let mut pos = 0usize;
+    let mut acc = bw.acc;
+    let mut nbits = bw.nbits;
+    {
+        let mut put = |bits: u64, n: u32| {
+            acc |= bits << nbits;
+            nbits += n;
+            buf[pos..pos + 8].copy_from_slice(&acc.to_le_bytes());
+            let whole = nbits >> 3;
+            pos += whole as usize;
+            acc >>= whole << 3;
+            nbits &= 7;
+        };
+
+        for &s in syms {
+            if s < 256 {
+                let e = lit_tbl[s as usize];
+                put(e & 0xFFFF_FFFF, (e >> 32) as u32);
+            } else {
+                let l = (s & 0xFFFF_FFFF) as usize;
+                let d = (s >> 32) as usize;
+                let dc = dist_code(d);
+                let (code, cl, dn) = dist_tbl[dc];
+                let extra = (d as u64 - u64::from(DIST_BASE[dc])) << cl;
+                if l <= 258 {
+                    let e = len_tbl[(l - MIN_MATCH) & 0xFF];
+                    let ln = (e >> 32) as u32;
+                    put((e & 0xFFFF_FFFF) | ((code | extra) << ln), ln + dn);
+                } else {
+                    // Up to 31 + 29 bits: two writes.
+                    put(long_code | ((l as u64 - 3) << long_n), long_n + 16);
+                    put(code | extra, dn);
+                }
+            }
+        }
+        let eob = END_OF_BLOCK as usize;
+        put(u64::from(lit_rev[eob]), u32::from(lit_len[eob]));
+    }
+    out.truncate(start + pos);
+    bw.acc = acc;
+    bw.nbits = nbits;
 }
 
 #[derive(Clone, Copy)]
@@ -350,8 +485,12 @@ pub struct Encoder {
     cursor: usize,
     window_start_abs: u64,
     match_finder: Box<MatchFinder>,
-    block_symbols: Vec<Symbol>,
-    block_bytes: Vec<u8>,
+    /// Pending symbols for the current block, packed (see `sym_match`).
+    block_symbols: Vec<u64>,
+    /// Index in `window` where the current block's bytes start; the block
+    /// covers `window[block_start..cursor]`, which is what a stored
+    /// encoding copies.
+    block_start: usize,
     bit_writer: BitWriter,
     out_buffer: Vec<u8>,
     out_pos: usize,
@@ -385,7 +524,7 @@ impl Encoder {
             window_start_abs: 0,
             match_finder: Box::new(MatchFinder::new()),
             block_symbols: Vec::new(),
-            block_bytes: Vec::new(),
+            block_start: 0,
             bit_writer: BitWriter::new(),
             out_buffer: Vec::new(),
             out_pos: 0,
@@ -408,11 +547,11 @@ impl Encoder {
     }
 
     fn drain(&mut self, output: &mut [u8], written: &mut usize) -> bool {
-        while self.out_pos < self.out_buffer.len() && *written < output.len() {
-            output[*written] = self.out_buffer[self.out_pos];
-            self.out_pos += 1;
-            *written += 1;
-        }
+        let n = (self.out_buffer.len() - self.out_pos).min(output.len() - *written);
+        output[*written..*written + n]
+            .copy_from_slice(&self.out_buffer[self.out_pos..self.out_pos + n]);
+        self.out_pos += n;
+        *written += n;
         self.out_pos >= self.out_buffer.len()
     }
 
@@ -425,134 +564,96 @@ impl Encoder {
         }
     }
 
+    /// Run LZ77 over `window[cursor..end]`, appending the result to
+    /// `block_symbols` (and the frequency histograms). Advances `cursor`.
+    /// Greedy parsing when `params.use_lazy` is false, zlib-style lazy
+    /// matching otherwise.
     fn lz77_pass(&mut self, end: usize) {
+        let p = self.params;
         let abs_base = self.window_start_abs;
-        let max_chain = self.params.max_chain;
-        let nice_match = self.params.nice_match;
-        let good_match = self.params.good_match;
-        let use_lazy = self.params.use_lazy;
-        let max_lazy = self.params.max_lazy;
+        let window = &self.window[..];
+        let wlen = window.len();
+        let mf = &mut *self.match_finder;
+        let mut sink = SymSink {
+            syms: &mut self.block_symbols,
+            lit_freq: &mut self.lit_freq,
+            dist_freq: &mut self.dist_freq,
+        };
         let mut pos = self.cursor;
 
-        let mut have_pending = false;
-        let mut prev_match_len: u32 = 0;
-        let mut prev_match_dist: u32 = 0;
-        let mut prev_match_start: usize = 0;
+        // Lazy-matching state: a match of `prev_len` bytes (0 = none)
+        // starting at `pos - 1`, held back to see whether the match at
+        // `pos` is strictly longer. Never set under greedy parsing.
+        let mut prev_len = 0usize;
+        let mut prev_dist = 0usize;
 
         while pos < end {
-            if pos + 3 <= self.window.len() {
-                let abs = abs_base + pos as u64;
-                self.match_finder.insert(
-                    abs as u32,
-                    self.window[pos],
-                    self.window[pos + 1],
-                    self.window[pos + 2],
-                );
-            }
-
-            let cur = if pos + MIN_MATCH <= end {
-                let abs = abs_base + pos as u64;
-                let have_good = have_pending && (prev_match_len as usize) >= good_match;
-                // With a match pending, only a longer one helps.
-                let floor = if have_pending {
-                    prev_match_len as usize
-                } else {
-                    0
-                };
-                self.match_finder.find_match_above(
-                    &self.window,
-                    pos,
-                    abs as u32,
-                    have_good,
-                    floor,
-                    max_chain,
-                    nice_match,
-                )
+            let abs = (abs_base + pos as u64) as u32;
+            // Splice `pos` into its hash chain; `cand` is the chain head.
+            let cand = if pos + 3 <= wlen {
+                mf.insert_at(window, pos, abs)
             } else {
-                None
+                NIL
             };
 
-            if have_pending {
-                let strictly_better = match cur {
-                    Some((cl, _)) => cl > prev_match_len,
-                    None => false,
+            let mut cur_len = 0usize;
+            let mut cur_dist = 0usize;
+            // A chain head out of reach means the whole chain is, so the
+            // search is skipped outright.
+            if pos + MIN_MATCH <= end && MatchFinder::in_reach(abs, cand) {
+                // Only a match strictly longer than the pending one helps;
+                // a long-enough pending match quarters the chain budget.
+                let chain = if prev_len > 0 && prev_len >= p.good_match {
+                    p.max_chain / 4
+                } else {
+                    p.max_chain
                 };
-                if strictly_better {
-                    let lit = self.window[prev_match_start];
-                    self.block_symbols.push(Symbol::Literal(lit));
-                    self.block_bytes.push(lit);
-                    let (cl, cd) = cur.unwrap();
-                    prev_match_len = cl;
-                    prev_match_dist = cd;
-                    prev_match_start = pos;
-                    have_pending = true;
+                (cur_len, cur_dist) =
+                    mf.longest_from(window, pos, abs, cand, prev_len, chain, p.nice_match);
+            }
+
+            if prev_len > 0 {
+                if cur_len > prev_len {
+                    // Better match one byte later: the held-back position
+                    // becomes a literal and `cur` is the new pending match.
+                    sink.literal(window[pos - 1]);
+                    prev_len = cur_len;
+                    prev_dist = cur_dist;
                     pos += 1;
                 } else {
-                    self.block_symbols.push(Symbol::Match {
-                        length: prev_match_len,
-                        distance: prev_match_dist,
-                    });
-                    let match_end = prev_match_start + prev_match_len as usize;
-                    self.block_bytes
-                        .extend_from_slice(&self.window[prev_match_start..match_end]);
-                    self.match_finder
-                        .insert_range(&self.window, pos + 1, match_end, abs_base);
+                    // Commit the pending match (it started at `pos - 1`;
+                    // `pos - 1` and `pos` are already in the chains).
+                    sink.matched(prev_len, prev_dist);
+                    let match_end = pos - 1 + prev_len;
+                    mf.insert_range(window, pos + 1, match_end, abs_base);
                     pos = match_end;
-                    have_pending = false;
+                    prev_len = 0;
                 }
-            } else if let Some((cl, cd)) = cur {
-                if !use_lazy {
-                    self.block_symbols.push(Symbol::Match {
-                        length: cl,
-                        distance: cd,
-                    });
-                    let match_end = pos + cl as usize;
-                    self.block_bytes
-                        .extend_from_slice(&self.window[pos..match_end]);
-                    self.match_finder
-                        .insert_range(&self.window, pos + 1, match_end, abs_base);
-                    pos = match_end;
+            } else if cur_len > 0 {
+                if p.use_lazy && cur_len < p.max_lazy {
+                    // Hold it back and probe the next position.
+                    prev_len = cur_len;
+                    prev_dist = cur_dist;
+                    pos += 1;
                 } else {
-                    prev_match_len = cl;
-                    prev_match_dist = cd;
-                    prev_match_start = pos;
-                    have_pending = true;
-                    // Long enough: commit it without probing the next
-                    // position.
-                    if (cl as usize) >= max_lazy {
-                        self.block_symbols.push(Symbol::Match {
-                            length: cl,
-                            distance: cd,
-                        });
-                        let match_end = pos + cl as usize;
-                        self.block_bytes
-                            .extend_from_slice(&self.window[pos..match_end]);
-                        self.match_finder
-                            .insert_range(&self.window, pos + 1, match_end, abs_base);
-                        pos = match_end;
-                        have_pending = false;
-                    } else {
-                        pos += 1;
-                    }
+                    sink.matched(cur_len, cur_dist);
+                    let match_end = pos + cur_len;
+                    mf.insert_range(window, pos + 1, match_end, abs_base);
+                    pos = match_end;
                 }
             } else {
-                let lit = self.window[pos];
-                self.block_symbols.push(Symbol::Literal(lit));
-                self.block_bytes.push(lit);
+                sink.literal(window[pos]);
                 pos += 1;
             }
         }
 
-        if have_pending {
-            self.block_symbols.push(Symbol::Match {
-                length: prev_match_len,
-                distance: prev_match_dist,
-            });
-            let match_end = prev_match_start + prev_match_len as usize;
-            self.block_bytes
-                .extend_from_slice(&self.window[prev_match_start..match_end]);
-            self.match_finder
-                .insert_range(&self.window, end, match_end, abs_base);
+        // Flush pending at end-of-block.
+        if prev_len > 0 {
+            // Commit the held-back match even though we ran out of
+            // lookahead. Positions up to `pos - 1` are in the chains.
+            sink.matched(prev_len, prev_dist);
+            let match_end = pos - 1 + prev_len;
+            mf.insert_range(window, pos, match_end, abs_base);
             pos = match_end;
         }
 
@@ -627,51 +728,32 @@ impl Encoder {
 
     /// Stored encoding requires the block fit in u16. Deflate64 blocks
     /// can be larger than that (BLOCK_SIZE = 32 KiB still fits, but a
-    /// single match of 65538 bytes could push block_bytes above 64 KiB);
+    /// single match of 65538 bytes could push the block above 64 KiB);
     /// callers must check the precondition.
     fn stored_cost_bits(&self) -> u64 {
         let pending = self.bit_writer.pending_bits() as u64;
         let after_header = (pending + 3) & 7;
         let pad = (8 - after_header) & 7;
-        3 + pad + 32 + (self.block_bytes.len() as u64) * 8
+        3 + pad + 32 + ((self.cursor - self.block_start) as u64) * 8
     }
 
-    fn emit_fixed_block(&mut self, bfinal: bool) {
+    fn emit_fixed_block(&mut self, bfinal: bool, payload_bits: u64) {
         let bw = &mut self.bit_writer;
         let out = &mut self.out_buffer;
 
         bw.write(if bfinal { 1 } else { 0 }, 1, out);
         bw.write(1, 2, out);
 
-        let lit_rev = &FIXED_LIT_REV;
-        let lit_len_tbl = &FIXED_LIT_LENGTHS;
-        let dist_rev = &FIXED_DIST_REV;
-        let dist_len_tbl = &FIXED_DIST_LENGTHS;
-
-        for s in &self.block_symbols {
-            match s {
-                Symbol::Literal(b) => {
-                    let bi = *b as usize;
-                    bw.write(lit_rev[bi], lit_len_tbl[bi] as u32, out);
-                }
-                Symbol::Match { length, distance } => {
-                    let (lc, lex, leb) = length_to_code(*length);
-                    let lci = lc as usize;
-                    bw.write(lit_rev[lci], lit_len_tbl[lci] as u32, out);
-                    if leb > 0 {
-                        bw.write(lex, leb as u32, out);
-                    }
-                    let (dc, dex, deb) = distance_to_code(*distance);
-                    let dci = dc as usize;
-                    bw.write(dist_rev[dci], dist_len_tbl[dci] as u32, out);
-                    if deb > 0 {
-                        bw.write(dex, deb as u32, out);
-                    }
-                }
-            }
-        }
-        let eob = END_OF_BLOCK as usize;
-        bw.write(lit_rev[eob], lit_len_tbl[eob] as u32, out);
+        emit_symbols(
+            &self.block_symbols,
+            &FIXED_LIT_REV,
+            &FIXED_LIT_LENGTHS,
+            &FIXED_DIST_REV,
+            &FIXED_DIST_LENGTHS,
+            payload_bits,
+            bw,
+            out,
+        );
 
         if bfinal {
             bw.align(out);
@@ -698,17 +780,18 @@ impl Encoder {
         bw.write(0, 2, out);
         bw.align(out);
 
-        let len = self.block_bytes.len() as u16;
+        let block = &self.window[self.block_start..self.cursor];
+        let len = block.len() as u16;
         let nlen = !len;
         out.push((len & 0xff) as u8);
         out.push((len >> 8) as u8);
         out.push((nlen & 0xff) as u8);
         out.push((nlen >> 8) as u8);
-        out.extend_from_slice(&self.block_bytes);
+        out.extend_from_slice(block);
         let _ = bfinal;
     }
 
-    fn emit_dynamic_block(&mut self, bfinal: bool) {
+    fn emit_dynamic_block(&mut self, bfinal: bool, payload_bits: u64) {
         let hlit_count = self.hlit_count;
         let hdist_count = self.hdist_count;
         let hclen_count = self.hclen_count;
@@ -765,32 +848,16 @@ impl Encoder {
             }
         }
 
-        for s in &self.block_symbols {
-            match s {
-                Symbol::Literal(b) => {
-                    let bi = *b as usize;
-                    debug_assert!(self.lit_lengths[bi] > 0);
-                    bw.write(lit_rev[bi], self.lit_lengths[bi] as u32, out);
-                }
-                Symbol::Match { length, distance } => {
-                    let (lc, lex, leb) = length_to_code(*length);
-                    let lci = lc as usize;
-                    bw.write(lit_rev[lci], self.lit_lengths[lci] as u32, out);
-                    if leb > 0 {
-                        bw.write(lex, leb as u32, out);
-                    }
-                    let (dc, dex, deb) = distance_to_code(*distance);
-                    let dci = dc as usize;
-                    bw.write(dist_rev[dci], self.dist_lengths[dci] as u32, out);
-                    if deb > 0 {
-                        bw.write(dex, deb as u32, out);
-                    }
-                }
-            }
-        }
-
-        let eob = END_OF_BLOCK as usize;
-        bw.write(lit_rev[eob], self.lit_lengths[eob] as u32, out);
+        emit_symbols(
+            &self.block_symbols,
+            &lit_rev,
+            &self.lit_lengths,
+            &dist_rev,
+            &self.dist_lengths,
+            payload_bits,
+            bw,
+            out,
+        );
 
         if bfinal {
             bw.align(out);
@@ -799,37 +866,21 @@ impl Encoder {
 
     fn compress_and_emit_block(&mut self, end_rel: usize, bfinal: bool) {
         self.block_symbols.clear();
-        self.block_bytes.clear();
+        self.block_start = self.cursor;
+        self.lit_freq.fill(0);
+        self.dist_freq.fill(0);
 
         self.lz77_pass(end_rel);
 
-        for f in self.lit_freq.iter_mut() {
-            *f = 0;
-        }
-        for f in self.dist_freq.iter_mut() {
-            *f = 0;
-        }
-        let mut extra_bits_total: u64 = 0;
-        for s in &self.block_symbols {
-            match s {
-                Symbol::Literal(b) => self.lit_freq[*b as usize] += 1,
-                Symbol::Match { length, distance } => {
-                    let (lc, _, leb) = length_to_code(*length);
-                    self.lit_freq[lc as usize] += 1;
-                    let (dc, _, deb) = distance_to_code(*distance);
-                    self.dist_freq[dc as usize] += 1;
-                    extra_bits_total += leb as u64 + deb as u64;
-                }
-            }
-        }
         self.lit_freq[END_OF_BLOCK as usize] += 1;
+        let extra_bits_total = extra_bits_total(&self.lit_freq, &self.dist_freq);
 
         let (dyn_header_bits, dyn_payload_bits) = self.build_dynamic(extra_bits_total);
         let dynamic_total = dyn_header_bits + dyn_payload_bits;
 
         let fixed_total = self.fixed_cost_bits(extra_bits_total);
 
-        let stored_total = if self.block_bytes.len() <= u16::MAX as usize {
+        let stored_total = if self.cursor - self.block_start <= u16::MAX as usize {
             self.stored_cost_bits()
         } else {
             u64::MAX
@@ -838,9 +889,9 @@ impl Encoder {
         if stored_total <= dynamic_total && stored_total <= fixed_total {
             self.emit_stored_block(bfinal);
         } else if fixed_total <= dynamic_total {
-            self.emit_fixed_block(bfinal);
+            self.emit_fixed_block(bfinal, fixed_total - 3);
         } else {
-            self.emit_dynamic_block(bfinal);
+            self.emit_dynamic_block(bfinal, dyn_payload_bits);
         }
 
         self.maybe_slide();
@@ -961,7 +1012,7 @@ impl RawEncoder for Encoder {
         self.window_start_abs = 0;
         self.match_finder.reset();
         self.block_symbols.clear();
-        self.block_bytes.clear();
+        self.block_start = 0;
         self.bit_writer = BitWriter::new();
         self.out_buffer.clear();
         self.out_pos = 0;
@@ -1038,16 +1089,14 @@ mod tests {
             while c > 0 && LENGTH_BASE[c] > length {
                 c -= 1;
             }
-            let want = (c as u16 + 257, length - LENGTH_BASE[c], LENGTH_EXTRA[c]);
-            assert_eq!(length_to_code(length), want, "length {length}");
+            assert_eq!(length_symbol(length as usize), c + 257, "length {length}");
         }
         for distance in 1..=65536u32 {
             let mut c = 31usize;
             while c > 0 && DIST_BASE[c] > distance {
                 c -= 1;
             }
-            let want = (c as u16, distance - DIST_BASE[c], DIST_EXTRA[c]);
-            assert_eq!(distance_to_code(distance), want, "distance {distance}");
+            assert_eq!(dist_code(distance as usize), c, "distance {distance}");
         }
     }
 }

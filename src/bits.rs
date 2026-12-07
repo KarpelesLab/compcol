@@ -105,8 +105,9 @@ impl BitReader {
 #[cfg(feature = "deflate64")]
 #[derive(Debug, Clone, Default)]
 pub struct BitWriter {
-    acc: u64,
-    nbits: u32,
+    /// Pending bits, LSB first; fewer than 8 between calls.
+    pub(crate) acc: u64,
+    pub(crate) nbits: u32,
 }
 
 #[cfg(feature = "deflate64")]
