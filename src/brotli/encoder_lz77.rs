@@ -105,7 +105,10 @@ impl MatchFinder {
         let ring = 1usize << chain_bits;
         Self {
             head: alloc::vec![NIL; 1 << hash_bits].into_boxed_slice(),
-            prev: alloc::vec![NIL; ring].into_boxed_slice(),
+            // Zeros, not NIL: a link is written before it is followed, and
+            // zeroed memory comes from the allocator untouched (a large
+            // table costs only the pages used).
+            prev: alloc::vec![0; ring].into_boxed_slice(),
             hash_shift: 32 - hash_bits,
             mask: ring - 1,
             max_dist: max_dist.min(ring - 1),
@@ -361,7 +364,9 @@ impl BucketFinder {
     pub(crate) fn new(ways: usize, bits: u32, max_dist: usize) -> Self {
         let ways = ways.clamp(1, 128).next_power_of_two();
         Self {
-            slots: alloc::vec![NIL; ways << bits].into_boxed_slice(),
+            // Only the `count` live slots of a bucket are read; zeroed
+            // memory costs only the pages used.
+            slots: alloc::vec![0; ways << bits].into_boxed_slice(),
             count: alloc::vec![0u32; 1 << bits].into_boxed_slice(),
             ways,
             shift: 32 - bits,
@@ -556,7 +561,9 @@ impl TreeFinder {
     pub(crate) fn new(wbits: u32, head_bits: u32, nice: usize) -> Self {
         Self {
             head: alloc::vec![NIL; 1 << head_bits].into_boxed_slice(),
-            child: alloc::vec![NIL; 2 << wbits].into_boxed_slice(),
+            // A node's children are written when it is inserted, before
+            // they are read; zeroed memory costs only the pages used.
+            child: alloc::vec![0; 2 << wbits].into_boxed_slice(),
             mask: (1 << wbits) - 1,
             head_shift: 32 - head_bits,
             max_dist: max_distance(wbits),
