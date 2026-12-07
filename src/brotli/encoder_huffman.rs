@@ -78,9 +78,25 @@ pub(crate) fn length_limited_huffman(freqs: &[u32], max_length: u8) -> Vec<u8> {
     assert!(n <= 1usize << max_length, "alphabet too big for max_length");
     coins.sort_by_key(|&(f, _)| f);
 
+    // Usually the plain Huffman code already fits in `max_length` bits;
+    // it is then just as cheap as the package-merge result, and far
+    // quicker to build.
+    if huffman_lengths_sorted(&coins, &mut out) <= max_length {
+        return out;
+    }
+    out.fill(0);
+    package_merge(&coins, max_length, &mut out);
+    out
+}
+
+/// Larmore–Hirschberg package-merge over `coins` (`(frequency, symbol)`,
+/// at least two, sorted by frequency): optimal code lengths of at most
+/// `max_length` bits, added into `out[symbol]` (which starts zeroed).
+fn package_merge(coins: &[(u32, u16)], max_length: u8, out: &mut [u8]) {
+    let n = coins.len();
     let mut pool: Vec<PoolElement> = Vec::with_capacity(n * (max_length as usize) * 2 + 8);
     let mut current: Vec<u32> = Vec::with_capacity(2 * n);
-    for &(f, sym) in &coins {
+    for &(f, sym) in coins {
         pool.push(PoolElement {
             cost: f as u64,
             kind: PoolKind::Coin(sym),
@@ -104,7 +120,7 @@ pub(crate) fn length_limited_huffman(freqs: &[u32], max_length: u8) -> Vec<u8> {
         }
 
         let coin_start = pool.len();
-        for &(f, sym) in &coins {
+        for &(f, sym) in coins {
             pool.push(PoolElement {
                 cost: f as u64,
                 kind: PoolKind::Coin(sym),
@@ -143,8 +159,51 @@ pub(crate) fn length_limited_huffman(freqs: &[u32], max_length: u8) -> Vec<u8> {
             }
         }
     }
+}
 
-    out
+/// Unrestricted Huffman code lengths for `coins` (`(frequency, symbol)`,
+/// at least two, sorted by frequency), written to `out[symbol]`; returns
+/// the longest. Two-queue construction: leaves are consumed in sorted
+/// order and internal nodes are created in non-decreasing weight order,
+/// so the two lightest nodes are always at the heads of the two queues.
+fn huffman_lengths_sorted(coins: &[(u32, u16)], out: &mut [u8]) -> u8 {
+    let n = coins.len();
+    debug_assert!(n >= 2);
+    let nodes = 2 * n - 1;
+    let mut weight: Vec<u64> = Vec::with_capacity(nodes);
+    weight.extend(coins.iter().map(|&(f, _)| f as u64));
+    let mut parent = vec![0u32; nodes];
+    let (mut leaf, mut inner) = (0usize, n);
+    for k in n..nodes {
+        let mut pick = || {
+            // Ties go to the leaf, which keeps the code shallower.
+            let i = if leaf < n && (inner >= k || weight[leaf] <= weight[inner]) {
+                leaf += 1;
+                leaf - 1
+            } else {
+                inner += 1;
+                inner - 1
+            };
+            (i, weight[i])
+        };
+        let (a, wa) = pick();
+        let (b, wb) = pick();
+        parent[a] = k as u32;
+        parent[b] = k as u32;
+        weight.push(wa + wb);
+    }
+    // Every node's parent has a higher index, so depths can be filled in
+    // from the root (the last node) downwards.
+    let mut depth = vec![0u8; nodes];
+    let mut max = 0u8;
+    for k in (0..nodes - 1).rev() {
+        depth[k] = depth[parent[k] as usize].saturating_add(1);
+        if k < n {
+            out[coins[k].1 as usize] = depth[k];
+            max = max.max(depth[k]);
+        }
+    }
+    max
 }
 
 /// Compute canonical MSB-first codes per RFC 1951 §3.2.2 (also used
@@ -576,5 +635,61 @@ mod tests {
             "lens with kraft={}",
             kraft_sum(&lens)
         );
+    }
+
+    /// The plain Huffman fast path costs exactly what package-merge does
+    /// whenever its code fits the limit.
+    #[test]
+    fn huffman_fast_path_is_optimal() {
+        let mut s: u32 = 0x1357_9BDF;
+        let mut next = || {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            s >> 8
+        };
+        for round in 0..300 {
+            let n = [2usize, 3, 19, 64, 256, 704][round % 6];
+            let freqs: Vec<u32> = (0..n)
+                .map(|_| match next() % 4 {
+                    0 => 0,
+                    1 => next() % 4,
+                    2 => next() % 100,
+                    _ => next() % 10_000,
+                })
+                .collect();
+            let mut coins: Vec<(u32, u16)> = freqs
+                .iter()
+                .enumerate()
+                .filter(|&(_, &f)| f > 0)
+                .map(|(i, &f)| (f, i as u16))
+                .collect();
+            if coins.len() < 2 {
+                continue;
+            }
+            coins.sort_by_key(|&(f, _)| f);
+            let mut fast = vec![0u8; n];
+            let longest = huffman_lengths_sorted(&coins, &mut fast);
+            let mut pm = vec![0u8; n];
+            package_merge(&coins, 15, &mut pm);
+            let cost = |l: &[u8]| -> u64 {
+                freqs
+                    .iter()
+                    .zip(l)
+                    .map(|(&f, &l)| f as u64 * l as u64)
+                    .sum()
+            };
+            if longest <= 15 {
+                assert_eq!(cost(&fast), cost(&pm), "round {round}");
+            }
+            // Whichever path it takes, the result is a complete code
+            // within the limit.
+            let lens = length_limited_huffman(&freqs, 15);
+            assert!(lens.iter().all(|&l| l <= 15));
+            let kraft: u64 = lens
+                .iter()
+                .filter(|&&l| l > 0)
+                .map(|&l| 1u64 << (15 - l))
+                .sum();
+            assert_eq!(kraft, 1 << 15, "round {round}");
+        }
     }
 }
