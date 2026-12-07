@@ -69,13 +69,6 @@ fn match_len_from(win: &[u8], ci: usize, pi: usize, from: usize, max_len: usize)
     i as u32
 }
 
-/// [`push_match`] out of the tree walk's loop.
-#[cold]
-#[inline(never)]
-fn push_match_cold(out: &mut Vec<(u32, u32)>, len: u32, dist: u32) {
-    push_match(out, len, dist);
-}
-
 /// Push `(len, dist)` onto a match list kept in strictly increasing length
 /// order, where each entry's distance serves every length since the previous
 /// entry. An entry whose distance is no shorter than the new one's is
@@ -382,7 +375,26 @@ pub(crate) struct BinTree {
     nice: u32,
     /// See [`thin_skips`](Self::thin_skips).
     skip_keep: Option<u64>,
+    /// Walks so far; every [`SAMPLE_EVERY`]th is a sampling one.
+    walks: u32,
+    /// Over the sampling walks since the walk kind was last chosen: nodes
+    /// passed, and those passed on the same side as the one before.
+    sample_nodes: u32,
+    sample_same: u32,
+    /// Walk with branches (see [`Self::walk_fast`]).
+    branchy: bool,
 }
+
+/// One walk in this many is a sampling one (see [`BinTree::walk_fast`]).
+const SAMPLE_EVERY: u32 = 64;
+
+/// Nodes the sampling walks pass before the walk kind is chosen again.
+const SAMPLE_NODES: u32 = 4096;
+
+/// [`BinTree::walk_fast`] kinds.
+const WALK_SELECT: u8 = 0;
+const WALK_BRANCHY: u8 = 1;
+const WALK_SAMPLE: u8 = 2;
 
 /// Offsets the tree walk compares at are below `MAX_MATCH_LEN`, so masking
 /// them with this (a power of two above it, less one) changes none of them.
@@ -424,6 +436,10 @@ impl BinTree {
             depth: depth.max(1),
             nice: nice.clamp(MATCH_LEN_MIN + 2, MAX_MATCH_LEN),
             skip_keep: None,
+            walks: 0,
+            sample_nodes: 0,
+            sample_same: 0,
+            branchy: false,
         }
     }
 
@@ -529,7 +545,15 @@ impl BinTree {
         };
         if let Some(cur) = win.get(pi..).and_then(|w| w.first_chunk::<RUN>()) {
             // (A match must be 3 bytes long at least; `best` is 0 or that.)
-            let longest = self.walk_fast::<COLLECT>(win, cur, &walk, best.max(2), out);
+            let best0 = best.max(2);
+            self.walks = self.walks.wrapping_add(1);
+            let longest = if self.walks % SAMPLE_EVERY == 0 {
+                self.walk_fast::<COLLECT, WALK_SAMPLE>(win, cur, &walk, best0, out)
+            } else if self.branchy {
+                self.walk_fast::<COLLECT, WALK_BRANCHY>(win, cur, &walk, best0, out)
+            } else {
+                self.walk_fast::<COLLECT, WALK_SELECT>(win, cur, &walk, best0, out)
+            };
             if longest > 2 {
                 best = longest;
             }
@@ -561,11 +585,20 @@ impl BinTree {
     /// `cur` is the position's string, [`RUN`] bytes of it; every string
     /// compared to it starts earlier in `win`, so has as many. The common
     /// prefix is measured eight bytes at a time, as big-endian words, so
-    /// the first differing word also orders the strings. The side a node
-    /// goes to is a select rather than a branch: on most data it is a coin
-    /// toss.
+    /// the first differing word also orders the strings.
+    ///
+    /// Three kinds of walk, all with the same outcome:
+    /// - [`WALK_SELECT`] applies the side a node goes to with selects: on
+    ///   most data it is a coin toss, which a branch would mispredict, and
+    ///   the stalls on the serialised loads cost less;
+    /// - [`WALK_BRANCHY`] first compares the byte at the bounds' common
+    ///   prefix and branches on the side: on some data (XML, for one) the
+    ///   strings mostly part right there and the side mostly repeats, a
+    ///   branch is mostly right, and the walk runs ahead of its loads;
+    /// - [`WALK_SAMPLE`] is the first one counting how often the side
+    ///   repeats, from which the other walks are chosen between.
     #[inline(never)]
-    fn walk_fast<const COLLECT: bool>(
+    fn walk_fast<const COLLECT: bool, const KIND: u8>(
         &mut self,
         win: &[u8],
         cur: &[u8; RUN],
@@ -584,13 +617,15 @@ impl BinTree {
         let mut len1 = 0usize;
         let mut s = w.root;
         let mut depth = w.depth;
-        loop {
+        // (`WALK_SAMPLE`.)
+        let (mut nodes, mut same, mut last) = (0u32, 0u32, false);
+        let result = loop {
             let d = cur_s.wrapping_sub(s) as usize;
             // `s` empty, or not within `1..=max_dist`, or out of steps.
             if (s == 0) | (d.wrapping_sub(1) >= max_dist) | (depth == 0) {
                 son[ptr0] = 0;
                 son[ptr1] = 0;
-                return best;
+                break best;
             }
             depth -= 1;
             let pair = 2 * (s as usize & cyc_mask);
@@ -600,12 +635,31 @@ impl BinTree {
                 // (Unreachable: the node's string starts before `cur`.)
                 son[ptr0] = 0;
                 son[ptr1] = 0;
-                return best;
+                break best;
             };
             // Both bounds share the first `min` bytes with the node (which
             // lies between them), and both are below `len_limit`: compare
-            // from there, eight bytes at a time.
+            // from there.
             let mut len = len0.min(len1);
+            if KIND == WALK_BRANCHY {
+                let (tb, cb) = (theirs[len & OFFSET_MASK], cur[len & OFFSET_MASK]);
+                if tb != cb {
+                    // Parting right there, the node's prefix is no longer
+                    // than a bound's: no match.
+                    if tb < cb {
+                        son[ptr1] = s;
+                        ptr1 = pair + 1;
+                        len1 = len;
+                        s = hi;
+                    } else {
+                        son[ptr0] = s;
+                        ptr0 = pair;
+                        len0 = len;
+                        s = lo;
+                    }
+                    continue;
+                }
+            }
             let (mut a, mut b);
             loop {
                 (a, b) = (word(theirs, len), word(cur, len));
@@ -622,18 +676,37 @@ impl BinTree {
             len = (len + (k >> 3)).min(len_limit);
             if COLLECT && len > best {
                 best = len;
-                push_match_cold(out, len as u32, (d - 1) as u32);
+                push_match(out, len as u32, (d - 1) as u32);
             }
             if len == len_limit {
                 // Same string as far as we look: the position takes over the
                 // node's place (and subtrees) in the tree.
                 son[ptr1] = lo;
                 son[ptr0] = hi;
-                return best;
+                break best;
             }
             // Hang the node on the side its string is on, and go on into
             // its subtree towards the position's string.
             let lt = a < b;
+            if KIND == WALK_BRANCHY {
+                if lt {
+                    son[ptr1] = s;
+                    ptr1 = pair + 1;
+                    len1 = len;
+                    s = hi;
+                } else {
+                    son[ptr0] = s;
+                    ptr0 = pair;
+                    len0 = len;
+                    s = lo;
+                }
+                continue;
+            }
+            if KIND == WALK_SAMPLE {
+                nodes += 1;
+                same += (lt == last) as u32;
+                last = lt;
+            }
             son[if lt { ptr1 } else { ptr0 }] = s;
             let next = pair + lt as usize;
             ptr1 = if lt { next } else { ptr1 };
@@ -641,6 +714,24 @@ impl BinTree {
             len1 = if lt { len } else { len1 };
             len0 = if lt { len0 } else { len };
             s = if lt { hi } else { lo };
+        };
+        if KIND == WALK_SAMPLE {
+            self.sample(nodes, same);
+        }
+        result
+    }
+
+    /// Count a sampling walk's nodes, and once enough are in, choose the
+    /// walk: branches when the side repeats often enough to be guessed.
+    #[cold]
+    fn sample(&mut self, nodes: u32, same: u32) {
+        self.sample_nodes += nodes;
+        self.sample_same += same;
+        if self.sample_nodes >= SAMPLE_NODES {
+            // (Around 0.8 on XML; 0.5-0.65 on code, text and binaries.)
+            self.branchy = self.sample_same as u64 * 4 > self.sample_nodes as u64 * 3;
+            self.sample_nodes = 0;
+            self.sample_same = 0;
         }
     }
 
