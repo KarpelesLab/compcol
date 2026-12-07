@@ -935,6 +935,10 @@ fn lz77_to_commands(
     // last distance — short code 0 does not push); dictionary refs never
     // push. This must stay in lockstep with `plan_commands`.
     let mut ring = ring_start;
+    // Copies longer than this only insert `LONG_COPY_EDGE` positions at
+    // each end into the match finder; see below.
+    const LONG_COPY_INSERT_ALL: usize = 256;
+    const LONG_COPY_EDGE: usize = 32;
     // Searches in a row that found nothing; see the end of the loop.
     const SKIP_AFTER_MISSES: usize = 128;
     let skip_misses = bucket.is_some();
@@ -1074,15 +1078,20 @@ fn lz77_to_commands(
         }
 
         if best_kind != 0 {
-            // Splice every covered position into the hash chain.
-            for j in 1..best_len {
-                let p = pos + j;
-                if p + MIN_MATCH <= payload_len {
-                    match bucket.as_deref_mut() {
-                        Some(b) => b.insert(payload, p),
-                        None => mf.insert(payload, p),
+            // Splice the covered positions into the hash chains. Inside
+            // a long copy (runs, repeated blocks) the bucket finder keeps
+            // only its first and last positions: the ones in between would
+            // mostly evict each other from the buckets anyway.
+            let end = (pos + best_len).min(payload_len.saturating_sub(MIN_MATCH - 1));
+            match bucket.as_deref_mut() {
+                Some(b) if best_len > LONG_COPY_INSERT_ALL => {
+                    let tail = (end - LONG_COPY_EDGE).max(pos + LONG_COPY_EDGE);
+                    for p in (pos + 1..pos + LONG_COPY_EDGE).chain(tail..end) {
+                        b.insert(payload, p);
                     }
                 }
+                Some(b) => (pos + 1..end).for_each(|p| b.insert(payload, p)),
+                None => (pos + 1..end).for_each(|p| mf.insert(payload, p)),
             }
             // Flush pending literals + this copy as a single Command.
             // Swap a fresh empty insert Vec in via the pool to keep
