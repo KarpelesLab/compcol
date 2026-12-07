@@ -534,13 +534,36 @@ fn forward_dp(
             // every length from MIN_MATCH up to the match length so the DP
             // can break a long copy when a better-aligned match starts a
             // few bytes in (the key zopfli win over greedy).
+            //
+            // A copy of a given length costs the IC symbol (the same for
+            // every candidate) plus its distance part, so a candidate whose
+            // distance part is no cheaper than that of an earlier-relaxed
+            // one can only tie or lose at the lengths that one covers;
+            // those lengths are skipped (ties keep the earlier arrival
+            // anyway). Repeat codes go cheapest first, lowest code on ties
+            // — the order in which they would win.
             let (ins_code, _, _) = insert_to_code(insert_len);
-            for (k, &maxl) in rep_len.iter().enumerate() {
-                if maxl < MIN_MATCH {
+            let rep_dist_cost: [f32; 4] = core::array::from_fn(|k| model.dist.get(k));
+            let mut order = [0usize, 1, 2, 3];
+            order.sort_by(|&a, &b| rep_dist_cost[a].total_cmp(&rep_dist_cost[b]));
+            // Longest length covered by repeat candidates whose distance
+            // part costs at most `c`.
+            let rep_cover = |c: f32| -> usize {
+                (0..4)
+                    .filter(|&k| rep_dist_cost[k] <= c)
+                    .map(|k| rep_len[k])
+                    .max()
+                    .unwrap_or(0)
+            };
+            let mut covered = MIN_MATCH - 1;
+            for &k in &order {
+                let maxl = rep_len[k];
+                if maxl < MIN_MATCH || maxl <= covered {
                     continue;
                 }
                 let d = ring_get(k);
-                let first = if long { maxl } else { MIN_MATCH };
+                let first = if long { maxl } else { covered + 1 };
+                covered = maxl;
                 for_each_copy_code(first, maxl, |code, lo, hi| {
                     let cost =
                         copy_start_cost + repeat_command_cost(model, ins_code, code, k as u32);
@@ -565,7 +588,20 @@ fn forward_dp(
                     continue;
                 }
                 let short = ring_short_code(&ring4, &seed, cdist);
-                let first = if long { maxl } else { prev_len + 1 };
+                let mut dist_part = model.dist.get(dcode as usize);
+                if let Some(sc) = short {
+                    dist_part = dist_part.min(model.dist.get(sc as usize));
+                }
+                let dominated = rep_cover(dist_part);
+                let first = if long {
+                    maxl
+                } else {
+                    (prev_len + 1).max(dominated + 1)
+                };
+                prev_len = maxl;
+                if maxl <= dominated {
+                    continue;
+                }
                 for_each_copy_code(first, maxl, |code, lo, hi| {
                     let full = command_cost(model, ins_code, code, dcode, ndb);
                     let cost = match short {
@@ -577,7 +613,6 @@ fn forward_dp(
                     };
                     relax_band(nodes, p, lo, hi, cost, insert_len, cdist);
                 });
-                prev_len = maxl;
             }
         }
 
