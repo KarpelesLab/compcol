@@ -663,7 +663,9 @@ fn run_batch<const MIXED_REPEATS: bool>(
     // Locals for everything the loop updates, so that it stays in registers
     // rather than going back to memory at every step. The states are
     // indices into `t`, whose fields are read where they are used.
-    let [mut ll_s, mut of_s, mut ml_s] = *es;
+    // The states are kept masked to the tables' size, which the compiler
+    // then knows indexes them in bounds.
+    let [mut ll_s, mut of_s, mut ml_s] = es.map(|s| s & (TABLES_LEN - 1));
     let data = br_out.data;
     let mut bpos = br_out.pos as u32;
     let mut used = br_out.used;
@@ -692,9 +694,9 @@ fn run_batch<const MIXED_REPEATS: bool>(
             // length (16), which end by bit 54. A slide moves the window by at
             // most 8 bytes, then 6.
             slide(data, &mut bpos, &mut used, &mut window);
-            let of = &t[of_s & (TABLES_LEN - 1)];
-            let mle = &t[ml_s & (TABLES_LEN - 1)];
-            let lle = &t[ll_s & (TABLES_LEN - 1)];
+            let of = &t[of_s];
+            let mle = &t[ml_s];
+            let lle = &t[ll_s];
             // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
             // match length, then literal length.
             let offset_value = of
@@ -710,9 +712,11 @@ fn run_batch<const MIXED_REPEATS: bool>(
             // for them short.
             let (nl, nm, no) = (u32::from(lle.nb), u32::from(mle.nb), u32::from(of.nb));
             let rot = |r: u32, n: u8| window.rotate_left(r) as u32 & mask(t, n);
-            ll_s = usize::from(lle.next) + rot(used + nl, lle.nb) as usize;
-            ml_s = usize::from(mle.next) + rot(used + (nl + nm), mle.nb) as usize;
-            of_s = usize::from(of.next) + rot(used + (nl + nm + no), of.nb) as usize;
+            let state =
+                |next: u16, bits: u32| (usize::from(next) + bits as usize) & (TABLES_LEN - 1);
+            ll_s = state(lle.next, rot(used + nl, lle.nb));
+            ml_s = state(mle.next, rot(used + (nl + nm), mle.nb));
+            of_s = state(of.next, rot(used + (nl + nm + no), of.nb));
             used += nl + nm + no;
 
             // Repeat offsets (see `apply_offset`). Repeat codes select from
