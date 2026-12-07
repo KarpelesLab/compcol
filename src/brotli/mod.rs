@@ -21,8 +21,9 @@
 //!   also picks a greedy or an iterative optimal parse; insert-and-copy
 //!   commands use the full 704-symbol IC alphabet. **Static-dictionary
 //!   references** are emitted via the private `encoder_dict::DictIndex`
-//!   when a dictionary word (with one of the Identity or
-//!   UppercaseFirst-ASCII transforms) sits at the current input position
+//!   when a dictionary word (with one of the identity or
+//!   upper-case-first transforms; at quality 11 also upper-cased whole or
+//!   with its last bytes left out) sits at the current input position
 //!   and would beat the in-window LZ77 match. See [`Encoder`] for memory
 //!   use.
 //!
@@ -62,8 +63,9 @@
 //!
 //! - The large-window flag (WBITS first bit = 1, next 3 bits = 0,
 //!   next 3 bits = 1) is rejected as `Unsupported`.
-//! - Encoder-side static-dictionary transforms beyond `Identity` /
-//!   `UppercaseFirst` (ASCII). The decoder handles all 121 transforms.
+//! - Encoder-side static-dictionary transforms that leave out the first
+//!   bytes of a word, and upper-casing beyond ASCII letters. The decoder
+//!   handles all 121 transforms.
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -152,6 +154,9 @@ struct LevelParams {
     near_reps: bool,
     /// Copies the optimal parse takes whole from this length.
     take_whole: usize,
+    /// Command starts the optimal parse tries copies at ring distances
+    /// from (see `encoder_optimal::ParseOptions::starts`).
+    starts: usize,
 }
 
 impl LevelParams {
@@ -185,7 +190,7 @@ impl LevelParams {
             9 => (32, 384, true, true),
             10 => (64, 768, true, true),
             // 11 (and clamp-from-above)
-            _ => (1024, 1024, true, true),
+            _ => (512, 1024, true, true),
         };
         // Middle tiers find matches in small hash buckets rather than
         // hash chains (0 = chains).
@@ -220,11 +225,12 @@ impl LevelParams {
                 4..=8 => Some(encoder_mb::MbEffort { split_iters: 0 }),
                 9 => Some(encoder_mb::MbEffort { split_iters: 2 }),
                 10 => Some(encoder_mb::MbEffort { split_iters: 3 }),
-                11 => Some(encoder_mb::MbEffort { split_iters: 6 }),
+                11 => Some(encoder_mb::MbEffort { split_iters: 4 }),
                 _ => None,
             },
             near_reps: q >= 11,
             take_whole: if q <= 9 { 160 } else { 256 },
+            starts: if q >= 11 { 3 } else { 1 },
         }
     }
 }
@@ -405,10 +411,10 @@ enum EncStage {
 /// | 9–11    | binary tree over the window                    | `8·W` + 256–512 KiB             |
 ///
 /// Qualities 9–11 also hold the optimal parse's tables for one meta-block:
-/// 36 bytes per byte of the block plus 8 per match candidate (at most 16
-/// a byte) and 16 per dictionary-word candidate, i.e. 9 MiB and up, some
-/// 12 MiB on text. Measured at the default window (`W` = 4 MiB), on
-/// text: about 7 MiB in all at quality 1, 21 MiB at quality 6 and 63 MiB
+/// 52 bytes per byte of the block (60 at quality 11) plus 8 per match
+/// candidate (at most 16 a byte) and 16 per dictionary-word candidate,
+/// i.e. 13 MiB and up, some 18 MiB on text. Measured at the default window (`W` = 4 MiB), on
+/// text: about 7 MiB in all at quality 1, 21 MiB at quality 6 and 68 MiB
 /// at quality 11 (plus the encoded output not yet handed out). The
 /// encoder never needs more of the input than that: it compresses a block
 /// at a time as input comes (at quality 4 and above, and below it for
@@ -1416,103 +1422,106 @@ fn lz77_to_commands(
     // distance, the finder's match, or a dictionary word. Matches up to
     // `floor` bytes long are not looked for (but repeats are), nor
     // dictionary words unless `dict`.
-    let best_at =
-        |finder: &GreedyFinder<'_>, pos: usize, ring: &DistRing, floor: usize, lookahead: bool| {
-            let mut best = Candidate::NONE;
-            if pos + MIN_MATCH > payload_len {
-                return best;
+    let best_at = |finder: &GreedyFinder<'_>,
+                   pos: usize,
+                   ring: &DistRing,
+                   floor: usize,
+                   lookahead: bool| {
+        let mut best = Candidate::NONE;
+        if pos + MIN_MATCH > payload_len {
+            return best;
+        }
+        let last1 = ring.nth_last(1);
+        // 1) Repeat distances. A match reachable at one of the four
+        //    most-recent distances encodes its distance as a cheap short
+        //    code (≈4 bits, no extra) instead of a full symbol plus up to
+        //    24 extra bits, so even a shorter repeat-distance match
+        //    usually wins on total bits (see [`Candidate::gain`]).
+        for n in 1u32..=4 {
+            let rd = ring.nth_last(n);
+            if rd <= 0 {
+                continue;
             }
-            let last1 = ring.nth_last(1);
-            // 1) Repeat distances. A match reachable at one of the four
-            //    most-recent distances encodes its distance as a cheap short
-            //    code (≈4 bits, no extra) instead of a full symbol plus up to
-            //    24 extra bits, so even a shorter repeat-distance match
-            //    usually wins on total bits (see [`Candidate::gain`]).
-            for n in 1u32..=4 {
-                let rd = ring.nth_last(n);
-                if rd <= 0 {
-                    continue;
-                }
-                let rd = rd as usize;
-                if rd > pos || rd > max_dist {
-                    continue;
-                }
-                let rl = encoder_lz77::match_len_at(data, pos, rd);
-                if rl < MIN_MATCH {
-                    continue;
-                }
-                let c = Candidate::backref(rl, rd as u32, last1, true);
+            let rd = rd as usize;
+            if rd > pos || rd > max_dist {
+                continue;
+            }
+            let rl = encoder_lz77::match_len_at(data, pos, rd);
+            if rl < MIN_MATCH {
+                continue;
+            }
+            let c = Candidate::backref(rl, rd as u32, last1, true);
+            if c.gain > best.gain {
+                best = c;
+            }
+        }
+
+        // 1b) In-window LZ77 match. At higher qualities we use the
+        //     cost-aware finder, which prefers closer (cheaper-distance)
+        //     matches over marginally longer far ones. A match no longer
+        //     than the best repeat could not beat it: its distance costs
+        //     more.
+        let floor = floor.max(best.len);
+        let found = match finder {
+            GreedyFinder::Buckets(b) => {
+                let cands = if lookahead {
+                    LAZY_CANDIDATES
+                } else {
+                    bucket_cands
+                };
+                b.find_match_cost(data, pos, finder_params, floor, cands)
+            }
+            GreedyFinder::Chains(m) if finder_params.cost_match => {
+                m.find_match_cost(data, pos, finder_params)
+            }
+            GreedyFinder::Chains(m) => m.find_match(data, pos, finder_params),
+        };
+        if let Some((len, dist)) = found {
+            let len = len.min(MAX_MATCH).min(payload_len - pos);
+            if len >= MIN_MATCH {
+                let c = Candidate::backref(len, dist as u32, last1, false);
                 if c.gain > best.gain {
                     best = c;
                 }
             }
+        }
 
-            // 1b) In-window LZ77 match. At higher qualities we use the
-            //     cost-aware finder, which prefers closer (cheaper-distance)
-            //     matches over marginally longer far ones. A match no longer
-            //     than the best repeat could not beat it: its distance costs
-            //     more.
-            let floor = floor.max(best.len);
-            let found = match finder {
-                GreedyFinder::Buckets(b) => {
-                    let cands = if lookahead {
-                        LAZY_CANDIDATES
-                    } else {
-                        bucket_cands
-                    };
-                    b.find_match_cost(data, pos, finder_params, floor, cands)
-                }
-                GreedyFinder::Chains(m) if finder_params.cost_match => {
-                    m.find_match_cost(data, pos, finder_params)
-                }
-                GreedyFinder::Chains(m) => m.find_match(data, pos, finder_params),
+        // 2) Static-dictionary reference. Heuristic: only consider dict
+        //    refs when emitted length is long enough to amortise the
+        //    distance-code cost (≥ 6 bytes with no LZ77 alternative,
+        //    ≥ best_len + 3 when LZ77 found something).
+        if use_dict && !lookahead {
+            let longest = floor.max(best.len);
+            let dict_min_emit = if longest >= 4 {
+                (longest + 3) as u32
+            } else {
+                6u32
             };
-            if let Some((len, dist)) = found {
-                let len = len.min(MAX_MATCH).min(payload_len - pos);
-                if len >= MIN_MATCH {
-                    let c = Candidate::backref(len, dist as u32, last1, false);
-                    if c.gain > best.gain {
-                        best = c;
-                    }
+            if let Some(dm) =
+                encoder_dict::find_dict_match(dict_index.unwrap(), data, pos, dict_min_emit, false)
+            {
+                let total_out_at_pos: u64 = prev_total_out + (pos - start) as u64;
+                let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
+                let len = dm.word_len as usize;
+                let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[len] as u32;
+                let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
+                let distance = max_dist + 1 + off;
+                if distance <= u32::MAX as u64 && (dm.emit_len as usize) > best.len {
+                    best = Candidate {
+                        len: dm.emit_len as usize,
+                        copy_len: dm.word_len as u32,
+                        kind: CopyKind::Dict {
+                            word_idx: dm.word_idx,
+                            transform_id: dm.transform_id,
+                            emit_len: dm.emit_len,
+                        },
+                        gain: Candidate::gain(dm.emit_len as usize, distance as u32, 0, false),
+                    };
                 }
             }
-
-            // 2) Static-dictionary reference. Heuristic: only consider dict
-            //    refs when emitted length is long enough to amortise the
-            //    distance-code cost (≥ 6 bytes with no LZ77 alternative,
-            //    ≥ best_len + 3 when LZ77 found something).
-            if use_dict && !lookahead {
-                let longest = floor.max(best.len);
-                let dict_min_emit = if longest >= 4 {
-                    (longest + 3) as u32
-                } else {
-                    6u32
-                };
-                if let Some(dm) =
-                    encoder_dict::find_dict_match(dict_index.unwrap(), data, pos, dict_min_emit)
-                {
-                    let total_out_at_pos: u64 = prev_total_out + (pos - start) as u64;
-                    let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
-                    let len = dm.word_len as usize;
-                    let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[len] as u32;
-                    let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
-                    let distance = max_dist + 1 + off;
-                    if distance <= u32::MAX as u64 && (dm.emit_len as usize) > best.len {
-                        best = Candidate {
-                            len: dm.emit_len as usize,
-                            copy_len: dm.word_len as u32,
-                            kind: CopyKind::Dict {
-                                word_idx: dm.word_idx,
-                                transform_id: dm.transform_id,
-                                emit_len: dm.emit_len,
-                            },
-                            gain: Candidate::gain(dm.emit_len as usize, distance as u32, 0, false),
-                        };
-                    }
-                }
-            }
-            best
-        };
+        }
+        best
+    };
 
     // A match found at the position after a previous one, which won (see
     // below): taken up at that position without searching it again.
@@ -2420,6 +2429,9 @@ fn parse_commands(
             encoder_optimal::ParseOptions {
                 near_reps: level.near_reps,
                 take_whole: level.take_whole,
+                starts: level.starts,
+                full_dict: level.opt_passes >= 3,
+                short_back: if level.opt_passes >= 3 { 64 } else { 0 },
             },
             cmds,
             insert_pool,

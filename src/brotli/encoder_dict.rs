@@ -1,14 +1,16 @@
 //! Encoder-side static dictionary matcher (RFC 7932 §8).
 //!
 //! Builds a hash index from the 13,504-word static dictionary and uses
-//! it to find dictionary references at each input position. We only
-//! consider transforms of `Tr::Identity` kind — those just wrap the
-//! word with a fixed prefix/suffix, which is straightforward to verify
-//! against the input. The Uppercase* and Shift* transforms would
-//! require trial-decoding into a scratch buffer per candidate; the
-//! identity transforms already cover the most-frequent natural-text
-//! patterns (`"word"`, `"word "`, `" word "`, `". word"`, etc.) and
-//! that's enough to put a sizable dent in the encoded size.
+//! it to find dictionary references at each input position: the word
+//! with a fixed prefix and suffix (the identity transforms, which cover
+//! the most frequent natural-text patterns: `"word"`, `"word "`,
+//! `" word "`, `". word"`, ...), with its first letter upper-cased, and
+//! for the top qualities ([`find_dict_match`]'s `full`) all of it
+//! upper-cased or its last one to nine bytes left out. Upper-casing is
+//! done for ASCII letters only (a word with a byte from `0xC0` up, the
+//! start of a multi-byte UTF-8 sequence, is not looked for upper-cased);
+//! the transforms that leave out the first bytes of a word are not used
+//! (they hardly ever pay).
 //!
 //! The hash table is built lazily and reused across meta-blocks.
 //! Memory cost is ~13,504 entries plus a 16-bit hash bucket array
@@ -57,6 +59,9 @@ struct WordRef {
     next4: u32,
     idx: u16,
     len: u8,
+    /// Whether no byte of the word starts a multi-byte UTF-8 sequence, so
+    /// that the upper-casing transforms change its ASCII letters only.
+    ascii_upper: bool,
 }
 
 /// Bytes `at..at + 4` of `b` as a little-endian `u32`, zero past its end.
@@ -93,6 +98,9 @@ struct KeySlot {
 struct TransformGroup {
     prefix: &'static [u8],
     body: BodyKind,
+    /// Whether the group is only looked at with `full` (see
+    /// [`find_dict_match`]).
+    full_only: bool,
     /// Index of the group's first transform in `DictIndex::transforms`
     /// (members are contiguous, in increasing transform id).
     first: usize,
@@ -120,7 +128,18 @@ pub(crate) struct DictIndex {
     /// `groups_by_first[b]` bit `i`: group `i` could match input starting
     /// with byte `b` (its prefix is empty or starts with `b`).
     groups_by_first: [u32; 256],
+    /// Bit `i`: group `i` is looked at without `full` too.
+    basic_groups: u32,
+    /// The transforms that leave out the last `n` bytes of the word and
+    /// add nothing (`omit_last[n]`, `n` in 1..=9), and the one that leaves
+    /// out the last byte and adds [`OMIT_LAST1_SUFFIX`].
+    omit_last: [u8; 10],
+    omit_last1_suffixed: u8,
 }
+
+/// Suffix of the transform that leaves out the last byte of the word and
+/// adds a suffix (`"ing "`'s index in the prefix/suffix table is 26).
+const OMIT_LAST1_SUFFIX: u8 = 26;
 
 impl core::fmt::Debug for DictIndex {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -168,6 +187,7 @@ impl DictIndex {
                         next4: le_u32_padded(w, 4),
                         idx: idx as u16,
                         len: len as u8,
+                        ascii_upper: w.iter().all(|&b| b < 0xC0),
                     },
                 ));
             }
@@ -218,6 +238,7 @@ impl DictIndex {
             let mut g = TransformGroup {
                 prefix: t0.prefix,
                 body: t0.body,
+                full_only: t0.body == BodyKind::UppercaseAllAscii,
                 first,
                 empty_suffix: 0,
                 max_suffix: 0,
@@ -236,12 +257,40 @@ impl DictIndex {
 
         assert!(groups.len() <= 32, "transform groups must fit a u32 mask");
         let mut groups_by_first = [0u32; 256];
+        let mut basic_groups = 0u32;
         for (i, g) in groups.iter().enumerate() {
             match g.prefix.first() {
                 None => groups_by_first.iter_mut().for_each(|m| *m |= 1 << i),
                 Some(&b) => groups_by_first[b as usize] |= 1 << i,
             }
+            if !g.full_only {
+                basic_groups |= 1 << i;
+            }
         }
+        let mut omit_last = [0u8; 10];
+        let mut omit_last1_suffixed = 0;
+        for (id, &(pre, kind, suf)) in TRANSFORMS.iter().enumerate() {
+            let n = match kind {
+                Tr::OmitLast1 => 1,
+                Tr::OmitLast2 => 2,
+                Tr::OmitLast3 => 3,
+                Tr::OmitLast4 => 4,
+                Tr::OmitLast5 => 5,
+                Tr::OmitLast6 => 6,
+                Tr::OmitLast7 => 7,
+                Tr::OmitLast8 => 8,
+                Tr::OmitLast9 => 9,
+                _ => continue,
+            };
+            assert!(PREFIX_SUFFIX[pre as usize].is_empty());
+            if PREFIX_SUFFIX[suf as usize].is_empty() {
+                omit_last[n] = id as u8;
+            } else {
+                assert_eq!((n, suf), (1, OMIT_LAST1_SUFFIX));
+                omit_last1_suffixed = id as u8;
+            }
+        }
+        assert!(omit_last[1..].iter().all(|&id| id != 0) && omit_last1_suffixed != 0);
 
         Self {
             filter,
@@ -250,6 +299,9 @@ impl DictIndex {
             transforms,
             groups,
             groups_by_first,
+            basic_groups,
+            omit_last,
+            omit_last1_suffixed,
         }
     }
 
@@ -282,11 +334,8 @@ pub(crate) enum BodyKind {
     Identity,
     /// First ASCII letter of the word is upper-cased.
     UppercaseFirstAscii,
-    /// The last `N` bytes of the word are dropped before emission. `N`
-    /// is in 1..=9. Supported by [`find_dict_match`] but the default
-    /// transform table omits these (see `identity_transforms`).
-    #[allow(dead_code)]
-    OmitLast(u8),
+    /// Every ASCII letter of the word is upper-cased.
+    UppercaseAllAscii,
 }
 
 /// Identity / UppercaseFirst-transform table cache. We pre-extract the
@@ -315,12 +364,10 @@ impl IdTransform {
     }
 }
 
-/// Build the list of identity- and (ASCII) UppercaseFirst-style
-/// transforms. Other transform kinds (`OmitFirst/Last`, `UppercaseAll`,
-/// shift) are skipped — they're either rare or non-trivial to invert
-/// from a raw input byte. The two kinds we keep cover the most
-/// frequent natural-text patterns (verbatim word and capitalised
-/// sentence-start word).
+/// Build the list of the identity and (ASCII) upper-casing transforms,
+/// which wrap the whole word in a prefix and a suffix. (The transforms
+/// that leave out the last bytes of a word are looked for along with the
+/// identity ones; see [`find_dict_match`].)
 ///
 /// The list is grouped: transforms sharing a prefix and body kind are
 /// contiguous (in increasing `id` within a group), so
@@ -333,12 +380,7 @@ pub(crate) fn identity_transforms() -> Vec<IdTransform> {
         let body = match kind {
             Tr::Identity => BodyKind::Identity,
             Tr::UppercaseFirst => BodyKind::UppercaseFirstAscii,
-            // OmitLastN transforms are technically supported (see
-            // `find_dict_match`) but in practice didn't pay for the
-            // extra distance-tree cost on the benchmark corpus, so we
-            // skip them by default. Re-enable by uncommenting:
-            //     Tr::OmitLast1 => BodyKind::OmitLast(1),
-            //     ...
+            Tr::UppercaseAll => BodyKind::UppercaseAllAscii,
             _ => continue,
         };
         v.push(IdTransform {
@@ -355,7 +397,7 @@ pub(crate) fn identity_transforms() -> Vec<IdTransform> {
         let body = match t.body {
             BodyKind::Identity => 0u16,
             BodyKind::UppercaseFirstAscii => 1,
-            BodyKind::OmitLast(n) => 2 + n as u16,
+            BodyKind::UppercaseAllAscii => 2,
         };
         (t.prefix_id, body)
     });
@@ -398,13 +440,26 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y)
 }
 
+/// `b`'s ASCII letters upper-cased, four bytes at a time.
+#[inline(always)]
+fn ascii_upper4(b: u32) -> u32 {
+    let mut out = 0u32;
+    for i in 0..4 {
+        let x = (b >> (8 * i)) as u8;
+        out |= (x.to_ascii_uppercase() as u32) << (8 * i);
+    }
+    out
+}
+
 /// Search for a dictionary reference at `input[pos..]`. Returns the
 /// longest emit_len found; among equally long matches the lowest
 /// transform id wins, then the longest word with that 4-byte prefix.
 ///
 /// Each run of transforms sharing a prefix and body kind shares one key
 /// lookup and one body comparison per word; the suffixes worth checking
-/// are picked by their first byte.
+/// are picked by their first byte. With `full`, words are also looked for
+/// upper-cased whole, and without their last 1 to 9 bytes (when the input
+/// stops matching the word there; at least 4 of its bytes are left).
 ///
 /// Constraints: word_len must be in `[MIN_DICTIONARY_WORD_LENGTH,
 /// MAX_DICTIONARY_WORD_LENGTH]` AND the dictionary class for that length
@@ -414,6 +469,7 @@ pub(crate) fn find_dict_match(
     input: &[u8],
     pos: usize,
     min_emit_len: u32,
+    full: bool,
 ) -> Option<DictMatch> {
     if pos >= input.len() {
         return None;
@@ -422,8 +478,28 @@ pub(crate) fn find_dict_match(
 
     let mut best: Option<DictMatch> = None;
     let mut best_len: u32 = min_emit_len.saturating_sub(1);
+    // Strictly longer wins; an equal length only from a lower transform
+    // id (within one transform the words are walked in order, so the
+    // earlier word keeps a tie).
+    let consider =
+        |best: &mut Option<DictMatch>, best_len: &mut u32, emit_len: u32, w: WordRef, id: u8| {
+            if emit_len > *best_len
+                || (emit_len == *best_len && best.is_some_and(|b| id < b.transform_id))
+            {
+                *best_len = emit_len;
+                *best = Some(DictMatch {
+                    word_len: w.len,
+                    word_idx: w.idx as u32,
+                    transform_id: id,
+                    emit_len,
+                });
+            }
+        };
 
     let mut group_mask = index.groups_by_first[tail[0] as usize];
+    if !full {
+        group_mask &= index.basic_groups;
+    }
     while group_mask != 0 {
         let group = &index.groups[group_mask.trailing_zeros() as usize];
         group_mask &= group_mask - 1;
@@ -448,21 +524,25 @@ pub(crate) fn find_dict_match(
         // word[0] is an ASCII lowercase letter and the emitted byte is
         // word[0] ^ 32. So the input byte must be an ASCII uppercase
         // letter; we lowercase it to recover the dictionary's first byte.
-        //
-        // For OmitLast(N), the emitted body is `word[..wl - N]`; its
-        // first 4 bytes are the word's only when `wl - N >= 4`, so
-        // shorter bodies are skipped.
+        // For UppercaseAll, every ASCII letter of the input must be upper
+        // case, and the word is looked up by the lower-cased input.
         let body_kind = group.body;
-        let key_first = match body_kind {
-            BodyKind::Identity | BodyKind::OmitLast(_) => after_pre[0],
+        let head = [after_pre[0], after_pre[1], after_pre[2], after_pre[3]];
+        let key = match body_kind {
+            BodyKind::Identity => u32::from_le_bytes(head),
             BodyKind::UppercaseFirstAscii => {
-                if !after_pre[0].is_ascii_uppercase() {
+                if !head[0].is_ascii_uppercase() {
                     continue;
                 }
-                after_pre[0] | 0x20
+                u32::from_le_bytes([head[0] | 0x20, head[1], head[2], head[3]])
+            }
+            BodyKind::UppercaseAllAscii => {
+                if !head[0].is_ascii_uppercase() || head.iter().any(u8::is_ascii_lowercase) {
+                    continue;
+                }
+                u32::from_le_bytes(head.map(|b| b.to_ascii_lowercase()))
             }
         };
-        let key = u32::from_le_bytes([key_first, after_pre[1], after_pre[2], after_pre[3]]);
 
         // Every candidate's first four bytes equal the (case-folded)
         // input, so the body comparison starts at byte 4.
@@ -471,6 +551,8 @@ pub(crate) fn find_dict_match(
             continue;
         }
         let in_next4 = le_u32_padded(after_pre, 4);
+        // Leaving out the last bytes of a word: plain words only.
+        let omit = full && body_kind == BodyKind::Identity && pre.is_empty();
         for &w in words {
             let wl = w.len as usize;
             // Words come longest first: once even the longest suffix
@@ -480,31 +562,88 @@ pub(crate) fn find_dict_match(
             if pre.len() + wl + group.max_suffix < best_len as usize {
                 break;
             }
-            let body_len = match body_kind {
-                BodyKind::Identity | BodyKind::UppercaseFirstAscii => wl,
-                BodyKind::OmitLast(n) => {
-                    let n = n as usize;
-                    if wl <= n + 3 {
+            // How many bytes of the word the input matches (at most
+            // `wl`; all of them for the upper-cased whole word, else it
+            // is skipped).
+            let matched = if body_kind == BodyKind::UppercaseAllAscii {
+                if !w.ascii_upper || after_pre.len() < wl {
+                    continue;
+                }
+                let mask = if wl >= 8 {
+                    u32::MAX
+                } else {
+                    (1u32 << (8 * (wl - 4))) - 1
+                };
+                if (in_next4 ^ ascii_upper4(w.next4)) & mask != 0
+                    || (wl > 8
+                        && !after_pre[8..wl]
+                            .iter()
+                            .zip(&w.bytes()[8..])
+                            .all(|(&x, &y)| x == y.to_ascii_uppercase()))
+                {
+                    continue;
+                }
+                wl
+            } else {
+                let avail = after_pre.len().min(wl);
+                if avail < wl && !omit {
+                    continue;
+                }
+                // Bytes 4..8 of the body in one go, then the rest.
+                let n4 = avail.min(8) - 4;
+                let mask = if n4 == 4 {
+                    u32::MAX
+                } else {
+                    (1u32 << (8 * n4)) - 1
+                };
+                let diff = (in_next4 ^ w.next4) & mask;
+                if diff != 0 {
+                    4 + (diff.trailing_zeros() / 8) as usize
+                } else if avail > 8 {
+                    let rest = &after_pre[8..avail];
+                    if omit {
+                        8 + rest
+                            .iter()
+                            .zip(&w.bytes()[8..])
+                            .take_while(|(x, y)| x == y)
+                            .count()
+                    } else if bytes_eq(rest, &w.bytes()[8..wl]) {
+                        wl
+                    } else {
                         continue;
                     }
-                    wl - n
+                } else {
+                    avail
                 }
             };
-            if after_pre.len() < body_len {
+            if matched < wl {
+                // The word without its last `wl - matched` bytes.
+                let cut = wl - matched;
+                if !omit || cut > 9 {
+                    continue;
+                }
+                consider(
+                    &mut best,
+                    &mut best_len,
+                    matched as u32,
+                    w,
+                    index.omit_last[cut],
+                );
+                if cut == 1 {
+                    let suf = PREFIX_SUFFIX[OMIT_LAST1_SUFFIX as usize];
+                    if after_pre[matched..].starts_with(suf) {
+                        consider(
+                            &mut best,
+                            &mut best_len,
+                            (matched + suf.len()) as u32,
+                            w,
+                            index.omit_last1_suffixed,
+                        );
+                    }
+                }
                 continue;
             }
-            // Bytes 4..8 of the body in one go, then the rest.
-            let mask = if body_len >= 8 {
-                u32::MAX
-            } else {
-                (1u32 << (8 * (body_len - 4))) - 1
-            };
-            if (in_next4 ^ w.next4) & mask != 0
-                || (body_len > 8 && !bytes_eq(&after_pre[8..body_len], &w.bytes()[8..body_len]))
-            {
-                continue;
-            }
-            let after_body = &after_pre[body_len..];
+            let after_body = &after_pre[wl..];
             let mut members = group.empty_suffix
                 | after_body
                     .first()
@@ -517,21 +656,13 @@ pub(crate) fn find_dict_match(
                 if after_body.len() < suf.len() || !bytes_eq(&after_body[..suf.len()], suf) {
                     continue;
                 }
-                let emit_len = (pre.len() + body_len + suf.len()) as u32;
-                // Strictly longer wins; an equal length only from a lower
-                // transform id (within one transform the words are walked
-                // in order, so the earlier word keeps a tie).
-                let better = emit_len > best_len
-                    || (emit_len == best_len && best.is_some_and(|b| tr.id < b.transform_id));
-                if better {
-                    best_len = emit_len;
-                    best = Some(DictMatch {
-                        word_len: w.len,
-                        word_idx: w.idx as u32,
-                        transform_id: tr.id,
-                        emit_len,
-                    });
-                }
+                consider(
+                    &mut best,
+                    &mut best_len,
+                    (pre.len() + wl + suf.len()) as u32,
+                    w,
+                    tr.id,
+                );
             }
         }
     }
@@ -566,50 +697,70 @@ mod tests {
     }
 
     /// The search done the slow way: one word lookup per transform, in
-    /// transform-id order, strictly-longer wins.
+    /// transform-id order, each candidate word put through the decoder's
+    /// transform and compared with the input, strictly-longer wins.
     fn find_dict_match_per_transform(
         words: &alloc::collections::BTreeMap<[u8; 4], Vec<(u8, u32)>>,
-        transforms: &[IdTransform],
         input: &[u8],
         pos: usize,
         min_emit_len: u32,
+        full: bool,
     ) -> Option<DictMatch> {
+        use super::super::transforms::apply_transform;
         let tail = input.get(pos..).filter(|t| !t.is_empty())?;
-        let mut by_id: Vec<IdTransform> = transforms.to_vec();
-        by_id.sort_by_key(|t| t.id);
         let mut best: Option<DictMatch> = None;
         let mut best_len = min_emit_len.saturating_sub(1);
-        for tr in &by_id {
-            let (pre, suf) = (tr.prefix, tr.suffix);
-            if tail.len() < pre.len() + MIN_DICTIONARY_WORD_LENGTH + suf.len()
-                || !tail.starts_with(pre)
-            {
+        for (id, &(pre_id, kind, _)) in TRANSFORMS.iter().enumerate() {
+            let omit = match kind {
+                Tr::Identity | Tr::UppercaseFirst => 0,
+                Tr::UppercaseAll if full => 0,
+                Tr::OmitLast1 if full => 1,
+                Tr::OmitLast2 if full => 2,
+                Tr::OmitLast3 if full => 3,
+                Tr::OmitLast4 if full => 4,
+                Tr::OmitLast5 if full => 5,
+                Tr::OmitLast6 if full => 6,
+                Tr::OmitLast7 if full => 7,
+                Tr::OmitLast8 if full => 8,
+                Tr::OmitLast9 if full => 9,
+                _ => continue,
+            };
+            let pre = PREFIX_SUFFIX[pre_id as usize];
+            if tail.len() < pre.len() + MIN_DICTIONARY_WORD_LENGTH || !tail.starts_with(pre) {
                 continue;
             }
-            let after_pre = &tail[pre.len()..];
-            let (k0, flip) = match tr.body {
-                BodyKind::UppercaseFirstAscii if !after_pre[0].is_ascii_uppercase() => continue,
-                BodyKind::UppercaseFirstAscii => (after_pre[0] | 0x20, 32u8),
-                _ => (after_pre[0], 0u8),
-            };
-            let key = [k0, after_pre[1], after_pre[2], after_pre[3]];
-            for &(word_len, word_idx) in words.get(&key).map_or(&[][..], |v| v) {
-                let word = dictionary::word(word_len as usize, word_idx).unwrap();
-                let body_len = word_len as usize;
-                if after_pre.len() < body_len + suf.len()
-                    || after_pre[0] ^ flip != word[0]
-                    || after_pre[1..body_len] != word[1..body_len]
-                    || after_pre[body_len..body_len + suf.len()] != *suf
+            let a = &tail[pre.len()..];
+            let key = match kind {
+                Tr::UppercaseFirst if !a[0].is_ascii_uppercase() => continue,
+                Tr::UppercaseFirst => [a[0] | 0x20, a[1], a[2], a[3]],
+                Tr::UppercaseAll
+                    if !a[0].is_ascii_uppercase() || a[..4].iter().any(u8::is_ascii_lowercase) =>
                 {
                     continue;
                 }
-                let emit_len = (pre.len() + body_len + suf.len()) as u32;
+                Tr::UppercaseAll => [a[0], a[1], a[2], a[3]].map(|b| b.to_ascii_lowercase()),
+                _ => [a[0], a[1], a[2], a[3]],
+            };
+            for &(word_len, word_idx) in words.get(&key).map_or(&[][..], |v| v) {
+                let word = dictionary::word(word_len as usize, word_idx).unwrap();
+                if kind == Tr::UppercaseAll && word.iter().any(|&b| b >= 0xC0) {
+                    continue;
+                }
+                if (word_len as usize) < omit + 4 {
+                    continue;
+                }
+                let mut out = Vec::new();
+                apply_transform(&mut out, word, id);
+                if !tail.starts_with(&out) {
+                    continue;
+                }
+                let emit_len = out.len() as u32;
                 if emit_len > best_len {
                     best_len = emit_len;
                     best = Some(DictMatch {
                         word_len,
                         word_idx,
-                        transform_id: tr.id,
+                        transform_id: id as u8,
                         emit_len,
                     });
                 }
@@ -644,8 +795,16 @@ mod tests {
                     let w = dictionary::word(len, next() % (1 << bits)).unwrap();
                     let start = input.len();
                     input.extend_from_slice(w);
-                    if r & 0x100 != 0 {
-                        input[start] = input[start].to_ascii_uppercase();
+                    match (r >> 8) % 8 {
+                        0 | 1 => input[start] = input[start].to_ascii_uppercase(),
+                        2 => input[start..].make_ascii_uppercase(),
+                        3 | 4 => {
+                            // Cut short, and something else instead.
+                            let cut = 1 + next() as usize % 10;
+                            input.truncate(input.len() - cut.min(len - 1));
+                            input.push(next() as u8);
+                        }
+                        _ => {}
                     }
                 }
                 4 | 5 => input.extend_from_slice(PREFIX_SUFFIX[next() as usize % 50]),
@@ -653,22 +812,31 @@ mod tests {
                 _ => input.push(next() as u8),
             }
         }
-        let mut found = 0usize;
+        let mut found = [0usize; 2];
+        let mut kinds = [0usize; 3];
         for pos in 0..input.len() {
             for min in [4u32, 6, 9] {
-                let got = find_dict_match(&index, &input, pos, min);
-                let want =
-                    find_dict_match_per_transform(&words, &index.transforms, &input, pos, min);
-                let key = |m: Option<DictMatch>| {
-                    m.map(|m| (m.word_len, m.word_idx, m.transform_id, m.emit_len))
-                };
-                assert_eq!(key(got), key(want), "pos {pos} min {min}");
-                found += got.is_some() as usize;
+                for full in [false, true] {
+                    let got = find_dict_match(&index, &input, pos, min, full);
+                    let want = find_dict_match_per_transform(&words, &input, pos, min, full);
+                    let key = |m: Option<DictMatch>| {
+                        m.map(|m| (m.word_len, m.word_idx, m.transform_id, m.emit_len))
+                    };
+                    assert_eq!(key(got), key(want), "pos {pos} min {min} full {full}");
+                    found[full as usize] += got.is_some() as usize;
+                    if let Some(m) = got.filter(|_| full) {
+                        kinds[match TRANSFORMS[m.transform_id as usize].1 {
+                            Tr::UppercaseAll => 0,
+                            Tr::Identity | Tr::UppercaseFirst => 1,
+                            _ => 2,
+                        }] += 1;
+                    }
+                }
             }
         }
         assert!(
-            found > 10_000,
-            "only {found} matches: test input too sparse"
+            found[0] > 10_000 && kinds.iter().all(|&k| k > 1000),
+            "only {found:?} matches ({kinds:?}): test input too sparse"
         );
     }
 
@@ -678,7 +846,7 @@ mod tests {
         // Transform 0 is `(49, Identity, 49)` — i.e. pure identity.
         let index = DictIndex::build();
         let input = b"time";
-        let m = find_dict_match(&index, input, 0, 4).expect("should find 'time'");
+        let m = find_dict_match(&index, input, 0, 4, false).expect("should find 'time'");
         assert_eq!(m.word_len, 4);
         assert_eq!(m.word_idx, 0);
         assert_eq!(m.emit_len, 4);
@@ -689,7 +857,7 @@ mod tests {
         // "time " — should pick transform 1 (= 49, Identity, 0 = "" + word + " ").
         let index = DictIndex::build();
         let input = b"time ";
-        let m = find_dict_match(&index, input, 0, 4).expect("should find 'time '");
+        let m = find_dict_match(&index, input, 0, 4, false).expect("should find 'time '");
         assert!(m.emit_len >= 4);
     }
 }

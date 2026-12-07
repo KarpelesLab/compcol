@@ -339,112 +339,174 @@ struct RleSymbol {
     extra_bits: u32,
 }
 
-/// RLE-encode a code-length sequence per §3.5. Uses code 16 for runs
-/// of the same nonzero length and code 17 for runs of zeros, separating
-/// repeats with explicit literals so the chain rules (which OVERWRITE
-/// the previous count) never fire. This costs a few extra bits but
-/// keeps the encoder simple and unambiguous.
+/// RLE-encode a code-length sequence per §3.5: code 17 for runs of
+/// zeros, code 16 for runs of the previous non-zero length, both chained
+/// for long runs (a code repeated right after itself extends the run: by
+/// `8 * (run - 2)` zeros plus its own, `4 * (run - 2)` lengths for code
+/// 16). Trailing zeros are not sent.
 fn rle_encode_lengths(lengths: &[u8]) -> Vec<RleSymbol> {
+    let end = lengths.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1);
+    let lengths = &lengths[..end];
     let mut out: Vec<RleSymbol> = Vec::new();
+    // The decoder's "previous non-zero code length" starts at 8.
+    let mut prev = 8u8;
     let mut i = 0usize;
     while i < lengths.len() {
         let cur = lengths[i];
-        // Count consecutive identical entries.
-        let mut run = 1usize;
-        while i + run < lengths.len() && lengths[i + run] == cur {
-            run += 1;
-        }
-
+        let run = lengths[i..].iter().take_while(|&&l| l == cur).count();
         if cur == 0 {
-            // Zero run: use code 17 (3..=10 zeros) for >=3, literal 0 otherwise.
-            let mut left = run;
-            let mut just_17 = false;
-            while left >= 3 {
-                if just_17 {
-                    // Break the 17-17 chain rule by inserting a literal 0.
-                    out.push(RleSymbol {
-                        sym: 0,
-                        extra_value: 0,
-                        extra_bits: 0,
-                    });
-                    left -= 1;
-                    just_17 = false;
-                    if left < 3 {
-                        break;
-                    }
-                }
-                let chunk = left.min(10);
-                out.push(RleSymbol {
-                    sym: 17,
-                    extra_value: (chunk - 3) as u32,
-                    extra_bits: 3,
-                });
-                left -= chunk;
-                just_17 = true;
-            }
-            let _ = just_17;
-            for _ in 0..left {
-                out.push(RleSymbol {
-                    sym: 0,
-                    extra_value: 0,
-                    extra_bits: 0,
-                });
-            }
+            push_run(&mut out, 0, run, 17, 3);
         } else {
-            // First occurrence is a literal length. Subsequent uses 16.
-            out.push(RleSymbol {
-                sym: cur,
-                extra_value: 0,
-                extra_bits: 0,
-            });
-            let mut left = run - 1;
-            let mut just_16 = false;
-            while left >= 3 {
-                if just_16 {
-                    // Break the 16-16 chain by inserting a literal `cur`.
-                    out.push(RleSymbol {
-                        sym: cur,
-                        extra_value: 0,
-                        extra_bits: 0,
-                    });
-                    left -= 1;
-                    just_16 = false;
-                    if left < 3 {
-                        break;
-                    }
-                }
-                let chunk = left.min(6);
-                out.push(RleSymbol {
-                    sym: 16,
-                    extra_value: (chunk - 3) as u32,
-                    extra_bits: 2,
-                });
-                left -= chunk;
-                just_16 = true;
+            let mut left = run;
+            if prev != cur {
+                out.push(RleSymbol::literal(cur));
+                left -= 1;
             }
-            let _ = just_16;
-            for _ in 0..left {
-                out.push(RleSymbol {
-                    sym: cur,
-                    extra_value: 0,
-                    extra_bits: 0,
-                });
-            }
+            push_run(&mut out, cur, left, 16, 2);
+            prev = cur;
         }
-
         i += run;
     }
+    out
+}
 
-    // Strip trailing 0 / 17 entries — the last emitted symbol must be in 1..=16.
-    while let Some(last) = out.last() {
-        if last.sym == 0 || last.sym == 17 {
-            out.pop();
-        } else {
+/// Append `run` more of the length `len` (the previous non-zero one, or
+/// zero) as literals or a chain of the repeat code `code`, whose extra
+/// field has `bits` bits.
+fn push_run(out: &mut Vec<RleSymbol>, len: u8, mut run: usize, code: u8, bits: u32) {
+    // A count one past what a single code reaches takes two codes either
+    // way; a literal and one code read more simply.
+    if run == (1 << bits) + 3 {
+        out.push(RleSymbol::literal(len));
+        run -= 1;
+    }
+    if run < 3 {
+        out.extend((0..run).map(|_| RleSymbol::literal(len)));
+        return;
+    }
+    // The chain's extra fields are the digits (base `1 << bits`) of
+    // `run - 3`, each step taking one off what the next ones count; most
+    // significant first.
+    let start = out.len();
+    let mut rest = run - 3;
+    loop {
+        out.push(RleSymbol {
+            sym: code,
+            extra_value: (rest & ((1 << bits) - 1)) as u32,
+            extra_bits: bits,
+        });
+        rest >>= bits;
+        if rest == 0 {
             break;
+        }
+        rest -= 1;
+    }
+    out[start..].reverse();
+}
+
+impl RleSymbol {
+    fn literal(len: u8) -> Self {
+        RleSymbol {
+            sym: len,
+            extra_value: 0,
+            extra_bits: 0,
+        }
+    }
+}
+
+/// How a complex prefix code goes out: its code lengths run-length
+/// coded, the code-length code over those symbols, and how many of the
+/// code-length code's lengths are sent.
+struct CodePlan {
+    rle: Vec<RleSymbol>,
+    cl_lengths: [u8; 18],
+    emit_up_to: usize,
+}
+
+impl CodePlan {
+    fn new(lengths: &[u8]) -> Self {
+        let rle = rle_encode_lengths(lengths);
+        // Frequencies of the code-length symbols, then a length-limited
+        // Huffman code over them (at most 5 bits). When the run-length
+        // coding uses a single symbol (every length the initial 8, sent
+        // as repeats), another one gets a length too so that the
+        // code-length code is complete.
+        let mut cl_freq = [0u32; 18];
+        for s in &rle {
+            cl_freq[s.sym as usize] += 1;
+        }
+        if cl_freq.iter().filter(|&&f| f != 0).count() < 2 {
+            let other = if cl_freq[0] == 0 { 0 } else { 1 };
+            cl_freq[other] = 1;
+        }
+        let mut cl_lengths = [0u8; 18];
+        for (c, &l) in cl_lengths
+            .iter_mut()
+            .zip(&length_limited_huffman(&cl_freq, 5))
+        {
+            *c = l;
+        }
+        debug_assert!(
+            cl_lengths
+                .iter()
+                .filter(|&&l| l > 0)
+                .map(|&l| 32u32 >> l)
+                .sum::<u32>()
+                == 32
+        );
+        // The lengths go out in CODE_LENGTH_ORDER, up to the last non-zero
+        // one (the decoder stops once the Kraft sum is reached).
+        let mut space: i32 = 32;
+        let mut last_nonzero = 0;
+        for (idx, &sym_pos) in CODE_LENGTH_ORDER.iter().enumerate() {
+            let v = cl_lengths[sym_pos];
+            if v != 0 {
+                space -= 32 >> (v as i32);
+                last_nonzero = idx;
+                if space <= 0 {
+                    break;
+                }
+            }
+        }
+        debug_assert_eq!(space, 0, "cl-cl Kraft sum (lengths={cl_lengths:?})");
+        Self {
+            rle,
+            cl_lengths,
+            emit_up_to: last_nonzero + 1,
         }
     }
 
-    out
+    /// Bits the code takes to send.
+    fn bits(&self) -> u64 {
+        let head: u32 = CODE_LENGTH_ORDER[..self.emit_up_to]
+            .iter()
+            .map(|&sym_pos| CL_CL_CODES[self.cl_lengths[sym_pos] as usize].0)
+            .sum();
+        let body: u32 = self
+            .rle
+            .iter()
+            .map(|s| self.cl_lengths[s.sym as usize] as u32 + s.extra_bits)
+            .sum();
+        2 + head as u64 + body as u64
+    }
+
+    fn emit(&self, bw: &mut BitWriter, out: &mut Vec<u8>) {
+        // 2-bit prefix-code-type = HSKIP = 0 (complex code, no skip).
+        bw.write(0, 2, out);
+        for &sym_pos in &CODE_LENGTH_ORDER[..self.emit_up_to] {
+            let (n, code) = CL_CL_CODES[self.cl_lengths[sym_pos] as usize];
+            bw.write(code, n, out);
+        }
+        let cl_codes = canonical_codes_from_lengths(&self.cl_lengths);
+        for s in &self.rle {
+            let len = self.cl_lengths[s.sym as usize] as u32;
+            debug_assert!(len > 0, "RLE symbol {} has no code", s.sym);
+            bw.write(reverse_bits(cl_codes[s.sym as usize] as u32, len), len, out);
+            if s.extra_bits > 0 {
+                bw.write(s.extra_value, s.extra_bits, out);
+            }
+        }
+    }
 }
 
 /// Emit a complex prefix code from a per-symbol code-length list and
@@ -459,106 +521,96 @@ pub(crate) fn emit_complex_prefix_code(
     out: &mut Vec<u8>,
     lengths: &[u8],
 ) -> Vec<u16> {
-    // 1. 2-bit prefix-code-type = HSKIP = 0 (i.e. complex code, no skip).
-    bw.write(0, 2, out);
-
-    // 2. RLE-encode the target lengths.
-    let rle = rle_encode_lengths(lengths);
-
-    // 3. Frequencies of cl-cl symbols, then length-limited Huffman over
-    //    the 18-symbol cl-cl alphabet with max length 5.
-    let mut cl_freq = [0u32; 18];
-    for s in &rle {
-        cl_freq[s.sym as usize] += 1;
-    }
-    let cl_lengths_vec = length_limited_huffman(&cl_freq, 5);
-
-    // Defensive: ensure ≥ 2 distinct nonzero cl-cl lengths so the
-    // cl-cl Kraft sum balances to 32. If only one nonzero entry,
-    // promote it to length 2 and also assign a "phantom" 16 with
-    // length 2 — but no, this changes the meaning. Instead: caller
-    // must arrange lengths so this never happens. The RLE always
-    // emits at least one literal length plus, for any input with ≥ 1
-    // entry, some code-16 or code-17 if there are runs ≥ 3. For
-    // single-symbol target alphabets the caller must pick simple-NSYM=1.
-    let mut cl_lengths = [0u8; 18];
-    for (i, &l) in cl_lengths_vec.iter().enumerate() {
-        cl_lengths[i] = l;
-    }
-
-    // Verify Kraft equality (debug only). With ≥ 2 distinct cl-cl
-    // symbols `length_limited_huffman` guarantees this.
-    debug_assert!({
-        let mut sum: u32 = 0;
-        for &l in cl_lengths.iter() {
-            if l > 0 {
-                sum += 32u32 >> (l as u32);
-            }
-        }
-        sum == 32
-    });
-
-    // 4. Emit cl_lengths in CODE_LENGTH_ORDER, trimming once the Kraft
-    //    sum reaches 32 and the last emitted length is nonzero.
-    let mut space: i32 = 32;
-    let mut last_nonzero_idx: i32 = -1;
-    for (idx, &sym_pos) in CODE_LENGTH_ORDER.iter().enumerate() {
-        let v = cl_lengths[sym_pos];
-        if v != 0 {
-            space -= 32 >> (v as i32);
-            last_nonzero_idx = idx as i32;
-            if space <= 0 {
-                break;
-            }
-        }
-    }
-    debug_assert!(
-        last_nonzero_idx >= 0 && space == 0,
-        "cl-cl Kraft sum {} did not reach 32 (lengths={:?})",
-        32 - space,
-        cl_lengths
-    );
-    let emit_up_to = (last_nonzero_idx + 1) as usize;
-    for &sym_pos in CODE_LENGTH_ORDER.iter().take(emit_up_to) {
-        let v = cl_lengths[sym_pos];
-        let (n, code) = CL_CL_CODES[v as usize];
-        bw.write(code, n, out);
-    }
-
-    // 5. Build cl-cl Huffman codes; emit the RLE sequence.
-    let cl_codes = canonical_codes_from_lengths(&cl_lengths);
-    for s in &rle {
-        let len_b = cl_lengths[s.sym as usize] as u32;
-        debug_assert!(
-            len_b > 0,
-            "RLE symbol {} has no cl-cl code (cl_lengths={:?})",
-            s.sym,
-            cl_lengths
-        );
-        let code = cl_codes[s.sym as usize];
-        let rev = reverse_bits(code as u32, len_b);
-        bw.write(rev, len_b, out);
-        if s.extra_bits > 0 {
-            bw.write(s.extra_value, s.extra_bits, out);
-        }
-    }
-
-    // 6. Compute canonical (MSB-first) codes for the target alphabet
-    //    and return them. Callers bit-reverse before writing data symbols.
+    CodePlan::new(lengths).emit(bw, out);
     canonical_codes_from_lengths(lengths)
 }
 
 /// Build a code-length array of size `alphabet_size` from frequencies
 /// (limited to 15 bits per code). Returns all-zero when no symbol has
 /// nonzero frequency.
+///
+/// The code lengths themselves are sent run-length coded, so a code
+/// whose lengths repeat more can cost less in all though it codes the
+/// symbols a little worse: the code of the frequencies as they are is
+/// weighed against those of the frequencies evened out over stretches of
+/// neighbouring symbols that occur about as often ([`even_out`]), and the
+/// cheapest, header and symbols together, is taken.
 pub(crate) fn build_huffman_lengths(freqs: &[u32], alphabet_size: usize) -> Vec<u8> {
     debug_assert!(freqs.len() <= alphabet_size);
-    let lens = length_limited_huffman(freqs, 15);
-    let mut out = alloc::vec![0u8; alphabet_size];
-    for (i, &l) in lens.iter().enumerate() {
-        out[i] = l;
+    let with = |f: &[u32]| {
+        let lens = length_limited_huffman(f, 15);
+        let mut out = alloc::vec![0u8; alphabet_size];
+        out[..lens.len()].copy_from_slice(&lens);
+        out
+    };
+    let mut best = with(freqs);
+    let used = freqs.iter().filter(|&&f| f != 0).count();
+    if used < 8 {
+        return best;
     }
-    out
+    let cost = |lens: &[u8]| -> u64 {
+        let data: u64 = freqs
+            .iter()
+            .zip(lens)
+            .map(|(&f, &l)| f as u64 * l as u64)
+            .sum();
+        data + CodePlan::new(lens).bits()
+    };
+    let mut best_cost = cost(&best);
+    let mut evened = freqs.to_vec();
+    for tolerance in [2u32, 4, 8] {
+        evened.copy_from_slice(freqs);
+        if !even_out(&mut evened, tolerance) {
+            continue;
+        }
+        let lens = with(&evened);
+        let c = cost(&lens);
+        if c < best_cost {
+            best_cost = c;
+            best = lens;
+        }
+    }
+    best
+}
+
+/// Even out the non-zero frequencies of `f` over stretches of neighbouring
+/// symbols that are within about `1 / tolerance` of the stretch's mean (or
+/// a few counts of it, for rare symbols), so that they get the same code
+/// length; zero frequencies stay zero (and non-zero ones non-zero).
+/// Returns whether anything changed.
+fn even_out(f: &mut [u32], tolerance: u32) -> bool {
+    let mut changed = false;
+    let mut i = 0;
+    while i < f.len() {
+        if f[i] == 0 {
+            i += 1;
+            continue;
+        }
+        // The longest stretch from `i` whose counts stay near its mean.
+        let (mut sum, mut j) = (0u64, i);
+        while j < f.len() && f[j] != 0 {
+            let n = (j - i) as u64;
+            let c = f[j] as u64;
+            if n > 0 {
+                let slack = sum / (n * tolerance as u64) + 2;
+                if c * n + slack * n < sum || c * n > sum + slack * n {
+                    break;
+                }
+            }
+            sum += c;
+            j += 1;
+        }
+        let n = j - i;
+        if n >= 4 {
+            let mean = ((sum + n as u64 / 2) / n as u64).max(1) as u32;
+            for x in &mut f[i..j] {
+                changed |= *x != mean;
+                *x = mean;
+            }
+        }
+        i = j.max(i + 1);
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -583,17 +635,80 @@ mod tests {
         assert!(last.sym != 0 && last.sym != 17);
     }
 
+    /// The code lengths an RLE sequence stands for, read as RFC 7932
+    /// §3.5 says.
+    fn rle_decode(rle: &[RleSymbol]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut prev_len = 8u8;
+        // (repeat code, its run so far) of the last symbol, if a repeat.
+        let mut last: Option<(u8, usize)> = None;
+        for s in rle {
+            match s.sym {
+                16 | 17 => {
+                    let (len, mul) = if s.sym == 16 { (prev_len, 4) } else { (0, 8) };
+                    let old = match last {
+                        Some((c, r)) if c == s.sym => r,
+                        _ => 0,
+                    };
+                    let new =
+                        if old > 0 { mul * (old - 2) } else { 0 } + 3 + s.extra_value as usize;
+                    out.extend(core::iter::repeat_n(len, new - old));
+                    last = Some((s.sym, new));
+                }
+                l => {
+                    out.push(l);
+                    if l != 0 {
+                        prev_len = l;
+                    }
+                    last = None;
+                }
+            }
+        }
+        out
+    }
+
     #[test]
-    fn rle_long_zero_run() {
-        // 30 zeros → multiple 17s separated by literal 0.
-        let lens = [3u8]
+    fn code_length_code_is_complete_when_all_lengths_repeat() {
+        // 256 lengths of 8: all of them repeats of the initial previous
+        // length, so the run-length coding uses code 16 alone.
+        let plan = CodePlan::new(&[8u8; 256]);
+        assert!(plan.rle.iter().all(|s| s.sym == 16));
+        let kraft: u32 = plan
+            .cl_lengths
             .iter()
-            .chain([0u8; 30].iter())
-            .copied()
-            .collect::<Vec<_>>();
-        let rle = rle_encode_lengths(&lens);
-        // Trailing zeros stripped.
-        assert_eq!(rle.last().unwrap().sym, 3);
+            .filter(|&&l| l > 0)
+            .map(|&l| 32 >> l)
+            .sum();
+        assert_eq!(kraft, 32);
+        assert!(plan.cl_lengths.iter().filter(|&&l| l > 0).count() >= 2);
+    }
+
+    #[test]
+    fn rle_round_trips_and_chains_long_runs() {
+        let mut cases: Vec<Vec<u8>> = Vec::new();
+        for run in 0..300 {
+            for v in [0u8, 5, 8] {
+                let mut l = vec![3u8, 7];
+                l.extend(core::iter::repeat_n(v, run));
+                l.push(2);
+                cases.push(l.clone());
+                // A run of the length before a run of zeros.
+                l.extend(core::iter::repeat_n(0, run / 3));
+                l.extend(core::iter::repeat_n(2, run));
+                l.push(9);
+                cases.push(l);
+            }
+        }
+        for lens in &cases {
+            let rle = rle_encode_lengths(lens);
+            let end = lens.iter().rposition(|&l| l != 0).map_or(0, |i| i + 1);
+            assert_eq!(rle_decode(&rle), lens[..end], "{lens:?}");
+        }
+        // 300 zeros: three chained codes 17, not thirty.
+        let mut lens = vec![4u8];
+        lens.extend([0u8; 300]);
+        lens.push(4);
+        assert!(rle_encode_lengths(&lens).len() <= 5);
     }
 
     fn kraft_sum(lens: &[u8]) -> u64 {

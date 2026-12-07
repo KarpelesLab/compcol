@@ -10,6 +10,12 @@
 //! distance-reuse feedback loop that gives reference brotli q10/q11 its
 //! edge over a single greedy pass.
 //!
+//! At the top quality a copy at a distance of the ring is also tried after
+//! literals from other recent command ends than the cheapest way to the
+//! position (whose rings differ): see `StartQueue`. On machine code, where
+//! a copy often resumes from where one a few bytes back left off, this
+//! finds many more copies at the last distances.
+//!
 //! The output is a `Vec<Command>` in exactly the same shape the greedy
 //! `lz77_to_commands` produces, so `plan_commands`, the ring-buffer
 //! tracking, and the meta-block emitter are all unchanged and the stream
@@ -291,11 +297,24 @@ fn command_cost(
 /// the next so that their memory is reused.
 #[derive(Default)]
 pub(crate) struct ParseTables {
-    /// `n + 1` DP nodes.
+    /// `n + 1` DP nodes: the cheapest way to each position.
     nodes: Vec<Node>,
-    /// The four last distances (most recent first) of the path to each
-    /// node, as the decoder would have them there.
+    /// `n + 1` DP nodes: the cheapest way to each position whose last
+    /// command ends there (with a copy), which a command may start from
+    /// even where going on with literals costs less.
+    cnodes: Vec<Node>,
+    /// The four last distances (most recent first) after the command of
+    /// each position's `cnodes` node, as the decoder would have them
+    /// there (the first: those at the start of the block).
     rings: Vec<[i32; 4]>,
+    /// The cost of the block's literals before each position (`n + 1`,
+    /// for [`ParseOptions::starts`] above 1).
+    lit_prefix: Vec<f64>,
+    /// The last position of each two-byte string and (by a hash) of
+    /// three-byte strings, for the copies of 2 and 3 bytes
+    /// ([`ParseOptions::short_back`]).
+    short2: Vec<u32>,
+    short3: Vec<u32>,
     /// The explicit match candidates of every position, in position order.
     cand: Vec<Cand>,
     /// `cand[cand_off[p]..cand_off[p + 1]]` are position `p`'s.
@@ -328,6 +347,95 @@ pub(crate) struct ParseOptions {
     /// no copy starts inside one, and shorter lengths of the same
     /// candidates are not priced.
     pub(crate) take_whole: usize,
+    /// Command starts a copy at the distances of the ring is tried from
+    /// (see [`StartQueue`]): 1 tries only the cheapest way here.
+    pub(crate) starts: usize,
+    /// Whether dictionary words are also looked for upper-cased whole or
+    /// cut short (see [`encoder_dict::find_dict_match`]).
+    pub(crate) full_dict: bool,
+    /// How far back copies of 2 and 3 bytes are looked for (0: not at
+    /// all).
+    pub(crate) short_back: usize,
+}
+
+/// Bits more than the cheapest way here a command start may cost for
+/// copies to be tried from it (see [`StartQueue`]).
+const ALT_START_SLACK: f32 = 16.0;
+
+/// Most command starts [`ParseOptions::starts`] asks for.
+pub(crate) const MAX_STARTS: usize = 8;
+
+/// The cheapest positions to start a command from, by what reaching them
+/// saves on coding everything before as literals (as the reference
+/// encoder's top quality does): a copy from a position is tried at the
+/// distances of the ring of each of these, after literals from there,
+/// rather than only at those of the cheapest way to the position.
+struct StartQueue {
+    /// `(cost - lit_prefix, position)`, cheapest first.
+    q: [(f64, u32); MAX_STARTS],
+    len: usize,
+    cap: usize,
+}
+
+impl StartQueue {
+    fn new(cap: usize) -> Self {
+        Self {
+            q: [(0.0, 0); MAX_STARTS],
+            len: 0,
+            cap: cap.clamp(1, MAX_STARTS),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, costdiff: f64, pos: u32) {
+        if self.len < self.cap || costdiff < self.q[self.cap - 1].0 {
+            self.insert(costdiff, pos);
+        }
+    }
+
+    #[inline(never)]
+    fn insert(&mut self, costdiff: f64, pos: u32) {
+        let mut i = self.len.min(self.cap - 1);
+        while i > 0 && self.q[i - 1].0 > costdiff {
+            self.q[i] = self.q[i - 1];
+            i -= 1;
+        }
+        self.q[i] = (costdiff, pos);
+        self.len = (self.len + 1).min(self.cap);
+    }
+}
+
+/// Bits per byte of order-0 entropy above which a block's parse looks for
+/// copies of 2 and 3 bytes (see [`ParseOptions::short_back`]) and no
+/// dictionary words: text has 4 to 5.5, machine code 6 and more.
+const BINARY_MIN_BITS: f32 = 5.75;
+
+/// log2 of the slots of [`ParseTables::short3`].
+const SHORT3_BITS: u32 = 16;
+
+/// The keys of the two- and three-byte strings at `q` in
+/// [`ParseTables::short2`] and [`ParseTables::short3`].
+#[inline(always)]
+fn short_keys(data: &[u8], q: usize) -> (usize, usize) {
+    let k2 = data[q] as usize | (data[q + 1] as usize) << 8;
+    let k3 =
+        (k2 as u32 | (data[q + 2] as u32) << 16).wrapping_mul(0x9E37_79B1) >> (32 - SHORT3_BITS);
+    (k2, k3 as usize)
+}
+
+/// The order-0 entropy of `b`, in bits per byte.
+fn order0_bits(b: &[u8]) -> f32 {
+    let mut h = [0u32; 256];
+    for &x in b {
+        h[x as usize] += 1;
+    }
+    let n = b.len().max(1) as f32;
+    let log_n = log2f(n);
+    h.iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| c as f32 * (log_n - log2f(c as f32)))
+        .sum::<f32>()
+        / n
 }
 
 /// An explicit match candidate.
@@ -406,13 +514,19 @@ pub(crate) fn optimal_parse(
         prev_total_out,
         max_dist,
         finder,
-        opts.take_whole,
+        opts,
     );
 
     tables.nodes.clear();
     tables.nodes.resize(n + 1, Node::INF);
+    tables.cnodes.clear();
+    tables.cnodes.resize(n + 1, Node::INF);
     tables.rings.clear();
     tables.rings.resize(n + 1, [0; 4]);
+    tables.lit_prefix.clear();
+    if opts.starts > 1 {
+        tables.lit_prefix.resize(n + 1, 0.0);
+    }
 
     // The first pass prices commands by the statistics of the previous
     // block's parse when there is one (one pass fewer), else by an
@@ -427,7 +541,13 @@ pub(crate) fn optimal_parse(
             cmds.clear();
             return;
         }
-        let h = histogram_path(payload, &tables.nodes, &tables.dict, ring_start);
+        let h = histogram_path(
+            payload,
+            &tables.nodes,
+            &tables.cnodes,
+            &tables.dict,
+            ring_start,
+        );
         if iter + 1 == passes {
             tables.prev_hist = Some(Box::new(h));
             break;
@@ -435,7 +555,14 @@ pub(crate) fn optimal_parse(
         model = CostModel::from_hist(&h.0, &h.1, &h.2);
     }
 
-    emit_path(payload, &tables.nodes, &tables.dict, cmds, insert_pool);
+    emit_path(
+        payload,
+        &tables.nodes,
+        &tables.cnodes,
+        &tables.dict,
+        cmds,
+        insert_pool,
+    );
 }
 
 impl ParseTables {
@@ -450,9 +577,24 @@ impl ParseTables {
         prev_total_out: u64,
         max_dist: usize,
         finder: FinderParams,
-        take_whole: usize,
+        opts: ParseOptions,
     ) {
+        let take_whole = opts.take_whole;
         let payload = &data[start..];
+        // Short copies pay on data whose bytes cost much as literals
+        // (machine code, binary data); on text they hardly do, and they
+        // throw the cost model off.
+        let binary = order0_bits(payload) > BINARY_MIN_BITS;
+        let short_back = if binary { opts.short_back } else { 0 };
+        // Nor do dictionary words get far there.
+        let dict_index = dict_index.filter(|_| !binary);
+        if short_back > 0 {
+            // Positions are of the buffer, which moves between blocks.
+            self.short2.clear();
+            self.short2.resize(1 << 16, u32::MAX);
+            self.short3.clear();
+            self.short3.resize(1 << SHORT3_BITS, u32::MAX);
+        }
         let n = payload.len();
         self.cand.clear();
         self.cand_off.clear();
@@ -477,6 +619,11 @@ impl ParseTables {
         for p in 0..n {
             self.cand_off.push(self.cand.len() as u32);
             if p < skip_until && p != open_at {
+                if short_back > 0 && p + 3 < n {
+                    let (k2, k3) = short_keys(data, start + p);
+                    self.short2[k2] = (start + p) as u32;
+                    self.short3[k3] = (start + p) as u32;
+                }
                 if p + LONG_COPY_TAIL >= skip_until || (!periodic && p % LONG_COPY_STRIDE == 0) {
                     tree.insert_and_find(data, start + p, finder.max_chain, &mut []);
                 }
@@ -484,6 +631,38 @@ impl ParseTables {
             }
             let first = self.cand.len();
             let cnt = tree.insert_and_find(data, start + p, finder.max_chain, &mut buf);
+            // Copies of 2 and 3 bytes from close by, which the tree (of
+            // `MIN_MATCH`-byte strings) does not find: the last occurrence
+            // of the next two bytes, and failing three there, that of the
+            // next three.
+            if short_back > 0 && p + 3 < n {
+                let q = start + p;
+                let (k2, k3) = short_keys(data, q);
+                let near = |src: u32| (src as usize) < q && q - src as usize <= short_back;
+                let mut push = |len: u32, src: usize| {
+                    let d = (q - src) as u32;
+                    let (dcode, ndb, _) = distance_to_normal_code(d).expect("short");
+                    self.cand.push(Cand {
+                        meta: len | dcode << 17 | ndb << 24,
+                        dist: d,
+                    });
+                };
+                let s2 = self.short2[k2];
+                if near(s2) && data[s2 as usize..s2 as usize + 2] == data[q..q + 2] {
+                    let s2 = s2 as usize;
+                    if data[s2 + 2] == data[q + 2] {
+                        push(3, s2);
+                    } else {
+                        push(2, s2);
+                        let s3 = self.short3[k3];
+                        if near(s3) && data[s3 as usize..s3 as usize + 3] == data[q..q + 3] {
+                            push(3, s3 as usize);
+                        }
+                    }
+                }
+                self.short2[k2] = q as u32;
+                self.short3[k3] = q as u32;
+            }
             for &(clen, cdist) in &buf[..cnt] {
                 debug_assert!(clen as usize <= MAX_MATCH);
                 if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
@@ -514,6 +693,7 @@ impl ParseTables {
                 max_dist,
                 p,
                 longest,
+                opts.full_dict,
             ));
         }
         self.cand_off.push(self.cand.len() as u32);
@@ -537,13 +717,14 @@ fn dict_candidate(
     max_dist: usize,
     p: usize,
     longer_than: usize,
+    full: bool,
 ) -> Option<DictCand> {
     let n = payload.len();
     if p + 4 > n {
         return None;
     }
     let min_emit = u32::try_from(longer_than + 1).ok()?.max(4);
-    let dm = encoder_dict::find_dict_match(dict_index?, payload, p, min_emit)?;
+    let dm = encoder_dict::find_dict_match(dict_index?, payload, p, min_emit, full)?;
     let total_out_at_pos: u64 = prev_total_out + p as u64;
     let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
     let wl = dm.word_len as usize;
@@ -585,7 +766,9 @@ fn forward_dp(
     let n = payload.len();
     let ParseTables {
         nodes,
+        cnodes,
         rings,
+        lit_prefix,
         cand,
         cand_off,
         dict,
@@ -597,6 +780,18 @@ fn forward_dp(
         cost: 0.0,
         ..Node::INF
     };
+    let cnodes = &mut cnodes[..=n];
+    cnodes.fill(Node::INF);
+    rings[0] = core::array::from_fn(|k| ring_start.nth_last((k + 1) as u32));
+    let mut queue = StartQueue::new(opts.starts);
+    if opts.starts > 1 {
+        let mut acc = 0.0f64;
+        for (lp, &b) in lit_prefix[1..=n].iter_mut().zip(payload) {
+            acc += model.lit.get(b as usize) as f64;
+            *lp = acc;
+        }
+        queue.push(0.0, 0);
+    }
 
     // The distance part of the cost of the repeat codes 0..=3, and those
     // codes cheapest first (lowest code on ties): the order in which they
@@ -614,25 +809,37 @@ fn forward_dp(
     // The first dictionary candidate not at an earlier position.
     let mut next_dict = 0;
     for p in 0..n {
+        // The cheapest way here: a command ending here, or literals.
+        let c = cnodes[p];
+        if c.cost.is_finite() {
+            // The ring after that command: that where it started, with the
+            // distance of its copy pushed (unless it is a dictionary word,
+            // or repeats the last distance: short code 0).
+            let from = p - c.copy_len() as usize - c.insert_len as usize;
+            let r = rings[from];
+            rings[p] = if c.is_dict() || c.dist as i32 == r[0] {
+                r
+            } else {
+                [c.dist as i32, r[0], r[1], r[2]]
+            };
+            if opts.starts > 1 {
+                queue.push(c.cost as f64 - lit_prefix[p], p as u32);
+            }
+            if c.cost <= nodes[p].cost {
+                nodes[p] = c;
+            }
+        }
         let here = nodes[p];
         if !here.cost.is_finite() {
             continue;
         }
-        // The ring here: that where the last command started, with the
-        // distance of its copy pushed (unless it is a dictionary word, or
-        // repeats the last distance: short code 0).
-        let slots = if p == 0 {
-            core::array::from_fn(|k| ring_start.nth_last((k + 1) as u32))
+        // The ring here: that after the last command.
+        let cmd_start = if here.copy == 0 {
+            p - here.insert_len as usize
         } else {
-            let from = p - here.copy_len() as usize - here.insert_len as usize;
-            let r = rings[from];
-            if here.copy == 0 || here.is_dict() || here.dist as i32 == r[0] {
-                r
-            } else {
-                [here.dist as i32, r[0], r[1], r[2]]
-            }
+            p
         };
-        rings[p] = slots;
+        let slots = rings[cmd_start];
 
         // The running literal-run length entering position `p` is the
         // accumulated insert for the *next* command. A copy-end node
@@ -735,7 +942,52 @@ fn forward_dp(
                 } else {
                     (copy_start_cost + rep_dist_cost[k], len_cost)
                 };
-                relax_lens(nodes, p, first, maxl, base, lc, insert_len, slots[k] as u32);
+                relax_lens(
+                    cnodes,
+                    p,
+                    first,
+                    maxl,
+                    base,
+                    lc,
+                    insert_len,
+                    slots[k] as u32,
+                );
+            }
+
+            // Copies at the distances of the rings of other command starts.
+            for &(costdiff, from) in &queue.q[..queue.len] {
+                let from = from as usize;
+                let r = rings[from];
+                if from == cmd_start || r == slots {
+                    continue;
+                }
+                let base = (costdiff + lit_prefix[p]) as f32;
+                if base > copy_start_cost + ALT_START_SLACK {
+                    continue;
+                }
+                let ins = (p - from) as u32;
+                let (ic, _, _) = insert_to_code(ins);
+                for (k, &d) in r.iter().enumerate() {
+                    if d <= 0 || d as usize > start + p || d as usize > max_dist {
+                        continue;
+                    }
+                    if slots.contains(&d) {
+                        continue;
+                    }
+                    let len = match_len_at(data, start + p, d as usize)
+                        .min(MAX_MATCH)
+                        .min(n - p);
+                    if len < MIN_REP {
+                        continue;
+                    }
+                    let first = if len >= opts.take_whole { len } else { MIN_REP };
+                    let (b, lc) = if k == 0 && ic < 8 {
+                        (base, model.len_cost_last(ic))
+                    } else {
+                        (base + rep_dist_cost[k], model.len_cost(ic))
+                    };
+                    relax_lens(cnodes, p, first, len, b, lc, ins, d as u32);
+                }
             }
 
             // Distances next to the last two (short codes 4..=15), at the
@@ -763,7 +1015,7 @@ fn forward_dp(
                             continue;
                         }
                         relax_lens(
-                            nodes,
+                            cnodes,
                             p,
                             first,
                             len,
@@ -786,7 +1038,11 @@ fn forward_dp(
             // distance it can be coded as a cheap short code instead of a
             // full distance symbol + extra bits — price it as the cheaper
             // of the two so the DP prefers ring-reusing matches.
-            let mut prev_len = MIN_MATCH - 1;
+            let mut prev_len = if cands.first().is_some_and(|c| c.len() < MIN_MATCH) {
+                MIN_REP - 1
+            } else {
+                MIN_MATCH - 1
+            };
             for &c in cands {
                 let maxl = c.len().min(MAX_MATCH).min(n - p);
                 if maxl <= prev_len {
@@ -815,7 +1071,7 @@ fn forward_dp(
                     dist_cost = dist_cost.min(model.dist.get(sc as usize));
                 }
                 let base = copy_start_cost + dist_cost;
-                relax_lens(nodes, p, first, maxl, base, len_cost, insert_len, c.dist);
+                relax_lens(cnodes, p, first, maxl, base, len_cost, insert_len, c.dist);
             }
         }
 
@@ -834,7 +1090,7 @@ fn forward_dp(
                     dc.dcode as u32,
                     dc.dextra_bits as u32,
                 );
-            let nd = &mut nodes[dest];
+            let nd = &mut cnodes[dest];
             if cost < nd.cost {
                 *nd = Node {
                     cost,
@@ -844,6 +1100,9 @@ fn forward_dp(
                 };
             }
         }
+    }
+    if cnodes[n].cost <= nodes[n].cost {
+        nodes[n] = cnodes[n];
     }
 }
 
@@ -947,7 +1206,11 @@ fn relax_one(nodes: &mut [Node], p: usize, len: usize, cost: f32, insert_len: u3
 
 /// Walk the DP back-pointers to recover command boundaries: a list of
 /// `(start, end, node)` in forward order.
-fn collect_path(payload: &[u8], nodes: &[Node]) -> Option<Vec<(usize, usize, Node)>> {
+fn collect_path(
+    payload: &[u8],
+    nodes: &[Node],
+    cnodes: &[Node],
+) -> Option<Vec<(usize, usize, Node)>> {
     let n = payload.len();
     let mut bounds: Vec<(usize, usize, Node)> = Vec::new();
     let mut pos = n;
@@ -957,7 +1220,8 @@ fn collect_path(payload: &[u8], nodes: &[Node]) -> Option<Vec<(usize, usize, Nod
         if guard > n + 4 {
             return None;
         }
-        let node = nodes[pos];
+        // The command before a command ends with a copy.
+        let node = if pos == n { nodes[pos] } else { cnodes[pos] };
         if !node.cost.is_finite() {
             return None;
         }
@@ -978,6 +1242,7 @@ fn collect_path(payload: &[u8], nodes: &[Node]) -> Option<Vec<(usize, usize, Nod
 fn histogram_path(
     payload: &[u8],
     nodes: &[Node],
+    cnodes: &[Node],
     dict: &[DictCand],
     ring_start: DistRing,
 ) -> Hists {
@@ -985,7 +1250,7 @@ fn histogram_path(
     let mut cmd_hist = [0u32; 704];
     let mut dist_hist = [0u32; 64];
 
-    let bounds = match collect_path(payload, nodes) {
+    let bounds = match collect_path(payload, nodes, cnodes) {
         Some(b) => b,
         None => return (lit_hist, cmd_hist, dist_hist),
     };
@@ -1040,11 +1305,12 @@ fn histogram_path(
 fn emit_path(
     payload: &[u8],
     nodes: &[Node],
+    cnodes: &[Node],
     dict: &[DictCand],
     cmds: &mut Vec<Command>,
     insert_pool: &mut Vec<Vec<u8>>,
 ) {
-    let bounds = match collect_path(payload, nodes) {
+    let bounds = match collect_path(payload, nodes, cnodes) {
         Some(b) => b,
         None => {
             cmds.clear();
