@@ -606,6 +606,19 @@ impl Decoder {
         core::cmp::min(self.window_size, MAX_BLOCK_SIZE)
     }
 
+    /// Room a Compressed_Block needs in the caller's buffer to be decoded
+    /// straight into it in contiguous mode: `Block_Maximum_Size`, or what
+    /// is left of `Frame_Content_Size` if that is less, since a block that
+    /// would go past it is corrupt whatever the room. (With an output
+    /// buffer of exactly the content size, the frame's last block would
+    /// otherwise take the slower validate-then-write path.)
+    fn direct_room(&self) -> usize {
+        let left = self
+            .frame_content_size
+            .map_or(u64::MAX, |fcs| fcs.saturating_sub(self.decoded_size));
+        core::cmp::min(self.block_max_size(), left) as usize
+    }
+
     /// Account for a block that regenerates `regen` bytes and validate the
     /// running total against `Frame_Content_Size` when the header declared
     /// one: the content may never exceed it, and must equal it exactly once
@@ -888,10 +901,10 @@ impl Decoder {
                         } else {
                             &buffered[..]
                         };
-                        if contiguous && output.len() - written >= self.block_max_size() as usize {
-                            // Room for any block: decode it straight into
-                            // the caller's buffer. Nothing counts as written
-                            // until it is all decoded and validated.
+                        if contiguous && output.len() - written >= self.direct_room() {
+                            // Room for any valid block: decode it straight
+                            // into the caller's buffer. Nothing counts as
+                            // written until it is all decoded and validated.
                             let res = self.decode_compressed_block_into(block, output, written);
                             self.restore_comp_buf(buffered);
                             let end = match res {
