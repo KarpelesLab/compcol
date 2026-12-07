@@ -163,6 +163,9 @@ fn mask_union(a: &SymMask, b: &SymMask) -> SymMask {
 /// the two stay consistent.
 const HEADER_COST_BITS: u64 = 140 * 256;
 
+/// Contexts with fewer literals than this are pooled before clustering.
+const SMALL_CONTEXT: u32 = 32;
+
 /// `log2(1 + i / 256)` in Q16 for `i` in `0..=256`.
 static LOG2_MANTISSA: [u32; 257] = {
     let mut t = [0u32; 257];
@@ -331,6 +334,31 @@ pub(crate) fn cluster(
         if totals[c] == 0 {
             cluster_of[c] = first_active as i32;
         }
+    }
+
+    // Contexts with only a handful of literals cannot pay for a tree of
+    // their own, and the pairwise search below costs O(active²): pool
+    // them into one cluster up front.
+    let small: Vec<usize> = active
+        .iter()
+        .copied()
+        .filter(|&c| totals[c] < SMALL_CONTEXT)
+        .collect();
+    if small.len() >= 2 {
+        let keep = small[0];
+        for &c in &small[1..] {
+            let src = histograms[c];
+            for (dst, s) in histograms[keep].iter_mut().zip(src.iter()) {
+                *dst += *s;
+            }
+            totals[keep] += totals[c];
+            for slot in cluster_of.iter_mut() {
+                if *slot == c as i32 {
+                    *slot = keep as i32;
+                }
+            }
+        }
+        active.retain(|&c| c == keep || totals[c] >= SMALL_CONTEXT);
     }
 
     // Agglomerative clustering. The naive form recomputes every pair's merge
