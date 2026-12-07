@@ -147,7 +147,26 @@ impl Huffman {
 
     /// Decode one symbol from `br`, consuming as many bits as the code
     /// length requires.
+    #[inline(always)]
     pub fn decode(&self, br: &mut BitBuf) -> Result<u16, Error> {
+        // Fast path: top PRIMARY_BITS of peek16 index the LUT. Codes ≤
+        // PRIMARY_BITS resolve here (an empty table has none) as long as
+        // the block holds that many more bits — always true away from its
+        // last few bytes.
+        let look = br.peek16() as u32;
+        let entry = self.lut[(look >> (16 - PRIMARY_BITS)) as usize];
+        let len = (entry >> LUT_LEN_SHIFT) as u32;
+        if len > 0 && br.has_bits(len) {
+            br.skip(len);
+            return Ok(entry & LUT_SYM_MASK);
+        }
+        self.decode_slow(br)
+    }
+
+    /// [`decode`](Self::decode) for long codes, an empty table, or a code
+    /// near the end of the block.
+    #[inline(never)]
+    fn decode_slow(&self, br: &mut BitBuf) -> Result<u16, Error> {
         if self.max_length == 0 {
             return Err(Error::InvalidHuffmanTree);
         }
@@ -156,11 +175,7 @@ impl Huffman {
         // after we've identified the matching length so that a corrupted
         // table can't silently consume bits we don't have.
         let look = br.peek16() as u32;
-
-        // Fast path: top PRIMARY_BITS of peek16 index the LUT. Codes ≤
-        // PRIMARY_BITS resolve here; longer codes fall through.
-        let idx = (look >> (16 - PRIMARY_BITS)) as usize;
-        let entry = self.lut[idx];
+        let entry = self.lut[(look >> (16 - PRIMARY_BITS)) as usize];
         let len = (entry >> LUT_LEN_SHIFT) as u32;
         if len > 0 {
             if br.bits_remaining() < len {

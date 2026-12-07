@@ -75,6 +75,14 @@ impl BitBuf {
         end_bit.saturating_sub(cur_bit) as u32
     }
 
+    /// At least `n <= 16` bits remain in the block. Cheap away from the
+    /// block's last three bytes, where at least 17 always remain.
+    #[inline(always)]
+    pub fn has_bits(&self, n: u32) -> bool {
+        debug_assert!(n <= 16);
+        self.byte_pos + 3 <= self.last_byte || self.bits_remaining() >= n
+    }
+
     /// Peek up to 16 bits MSB-first, right-justified. If fewer than 16 bits
     /// remain in the buffer the missing low bits read as zero.
     #[inline]
@@ -120,6 +128,7 @@ impl BitBuf {
 
     /// Advance the cursor by `n` bits without bounds-checking the end of the
     /// declared block.
+    #[inline]
     pub fn skip(&mut self, n: u32) {
         let total = self.bit_pos as u32 + n;
         self.byte_pos += (total >> 3) as usize;
@@ -131,7 +140,7 @@ impl BitBuf {
     #[inline]
     pub fn read(&mut self, n: u32) -> Result<u32, Error> {
         debug_assert!(n <= 16);
-        if self.bits_remaining() < n {
+        if !self.has_bits(n) {
             return Err(Error::UnexpectedEnd);
         }
         let v = self.peek_bits(n);

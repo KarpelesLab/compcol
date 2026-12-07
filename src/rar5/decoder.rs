@@ -77,6 +77,8 @@ pub(crate) const HUFF_TABLE_SIZE: usize = HUFF_NC + HUFF_DC + HUFF_LDC + HUFF_RC
 const MIN_WINDOW_SIZE: usize = 0x20000; // 128 KiB
 const MAX_WINDOW_SIZE: usize = 0x4000_0000; // 1 GiB
 const DEFAULT_WINDOW_SIZE: usize = 0x10_0000; // 1 MiB
+/// Smallest step the window grows by (see `Decoder::window`).
+const WINDOW_MIN_GROWTH: usize = 64 * 1024;
 
 /// Finished output buffered in `ready` before block decoding pauses to let
 /// the caller drain it.
@@ -105,7 +107,14 @@ pub struct Decoder {
     /// Cached `window_size - 1`. `window_size` is always a power of two
     /// so wrap-around is a single AND.
     window_mask: usize,
-    /// LZ77 sliding window. Indexed via `window_mask`.
+    /// LZ77 sliding window: a ring of `window_size` bytes, indexed via
+    /// `window_mask`, that starts out all zeros (a match may reach before
+    /// the start of the stream and copies zeros from there). Only a prefix
+    /// is materialised: the Vec grows (zero-filled) ahead of the write
+    /// position, so a small stream in a large window neither allocates
+    /// nor clears all of it, and a reset only has to forget what was
+    /// written. Bytes at or past `window.len()` are zeros never written;
+    /// the ring only wraps once the Vec has reached `window_size`.
     window: Vec<u8>,
     window_pos: usize,
     /// 4-deep distance LRU. Entry 0 is the most recent.
@@ -190,7 +199,7 @@ impl Decoder {
             unpack_so_far: 0,
             window_size: ws,
             window_mask: ws - 1,
-            window: vec![0u8; ws],
+            window: Vec::new(),
             window_pos: 0,
             dist_cache: [0; 4],
             last_len: 0,
@@ -350,7 +359,9 @@ impl RawDecoder for Decoder {
         // block; carrying that over would silently truncate the next stream.
         self.unpack_total = self.declared_unpack;
         self.unpack_so_far = 0;
-        self.window.fill(0);
+        // Back to all zeros: what was written is dropped, and regrowing
+        // zero-fills only as far as the next stream writes.
+        self.window.clear();
         self.window_pos = 0;
         self.dist_cache = [0; 4];
         self.last_len = 0;
@@ -547,10 +558,29 @@ impl Decoder {
         }
     }
 
+    #[inline]
     fn emit_literal(&mut self, b: u8) {
+        if self.window_pos >= self.window.len() {
+            self.grow_window(self.window_pos + 1);
+        }
         self.window[self.window_pos] = b;
         self.window_pos = (self.window_pos + 1) & self.window_mask;
         self.out_queue.push_back(b);
+    }
+
+    /// Materialise at least `need` bytes of the window (capped at the ring
+    /// size), at least doubling it so the zero-fill stays proportional to
+    /// the output.
+    #[cold]
+    #[inline(never)]
+    fn grow_window(&mut self, need: usize) {
+        let len = need
+            .max(self.window.len().saturating_mul(2))
+            .max(WINDOW_MIN_GROWTH)
+            .min(self.window_size);
+        if len > self.window.len() {
+            self.window.resize(len, 0);
+        }
     }
 
     fn emit_match(&mut self, length: u32, dist: u32) -> Result<(), Error> {
@@ -568,6 +598,20 @@ impl Decoder {
         let produced = self.unpack_so_far + self.out_queue.len() as u64;
         let remaining = self.unpack_total.saturating_sub(produced);
         let length_n = (length as u64).min(remaining) as usize;
+        if self.window.len() < ws {
+            // Not wrapped yet: everything written is in front of
+            // `window_pos`. A match from there needs the window up to the
+            // end of its copy; one reaching before the start of the stream
+            // reads the unwritten tail of the ring, so materialise all of it.
+            let need = if off > self.window_pos {
+                ws
+            } else {
+                self.window_pos + length_n
+            };
+            if need > self.window.len() {
+                self.grow_window(need);
+            }
+        }
         let mut src = (self.window_pos + ws - off) & wmask;
 
         if off == 1 {
@@ -600,6 +644,19 @@ impl Decoder {
                 self.window_pos = (self.window_pos + run) & wmask;
                 done += run;
             }
+        } else if src < self.window_pos && self.window_pos + length_n <= ws {
+            // Overlapping match clear of the ring's end: the bytes from
+            // `src` repeat with period `off`, so copy forward a doubling
+            // span at a time, each from bytes already final.
+            let start = self.window_pos;
+            let mut done = 0usize;
+            while done < length_n {
+                let k = (off + done).min(length_n - done);
+                self.window.copy_within(src..src + k, start + done);
+                done += k;
+            }
+            self.window_pos = (start + length_n) & wmask;
+            self.out_queue.extend(&self.window[start..start + length_n]);
         } else {
             // Overlapping match: each written byte feeds a later read.
             let start = self.window_pos;
@@ -1030,6 +1087,43 @@ fn read_filter_uint(bits: &mut BitBuf) -> Result<u32, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn queued(d: &Decoder) -> Vec<u8> {
+        d.out_queue.iter().copied().collect()
+    }
+
+    /// The window is materialised lazily, but reads as an all-zero ring:
+    /// a match reaching before the start of the stream copies zeros, and a
+    /// reset forgets everything written.
+    #[test]
+    fn window_reads_zeros_before_first_write_and_grows_lazily() {
+        let ws = 4 << 20;
+        let mut d = Decoder::with_window_size(ws);
+        assert!(d.window.is_empty());
+        d.emit_literal(7);
+        for i in 0..200_000u32 {
+            d.emit_literal(i as u8 | 1);
+        }
+        // Overlapping, from inside the stream.
+        d.emit_match(5, 3).unwrap();
+        assert!(d.window.len() < ws);
+        let back = d.window_pos + 10;
+        d.emit_match(12, back as u32).unwrap();
+        let q = queued(&d);
+        let n = q.len();
+        assert_eq!(q[n - 12..n - 2], [0; 10]);
+        assert_eq!(q[n - 2..], [7, 1]);
+        assert_eq!(d.window.len(), ws);
+
+        d.raw_reset();
+        assert!(d.window.is_empty());
+        d.emit_literal(7);
+        d.emit_match(4, 3).unwrap();
+        d.emit_match(5, 2).unwrap();
+        // 7, then 0 0 7 0 (two zeros before the start), then 0 7 0 0 7
+        // (period 2, from the bytes just written).
+        assert_eq!(queued(&d), [7, 0, 0, 7, 0, 7, 0, 7, 0, 7]);
+    }
 
     #[test]
     fn length_decoding_small_codes() {
