@@ -102,9 +102,11 @@ const MAX_PENDING_FILTERS: usize = 8192;
 pub struct Decoder {
     state: State,
     poisoned: bool,
-    /// Reusable input buffer. We append every byte of `input` here and
-    /// process blocks lazily.
-    input: VecDeque<u8>,
+    /// Bytes of a block header split across `raw_decode` calls: the first
+    /// `hdr_len` of `hdr`. Block bodies go straight from the caller's input
+    /// into `bits`, so this is the only input the decoder keeps aside.
+    hdr: [u8; 5],
+    hdr_len: usize,
     unpack_total: u64,
     /// The unpack size the decoder was constructed with (`u64::MAX` when
     /// unknown). `unpack_total` is overwritten with the real size once an
@@ -178,6 +180,13 @@ struct Tables {
 enum State {
     /// Awaiting the next block header.
     BlockHeader,
+    /// Collecting a block's body into `Decoder::bits`: `remaining` bytes
+    /// are still to come.
+    BlockBody {
+        remaining: usize,
+        last_block: bool,
+        table_present: bool,
+    },
     /// Inside a block. The block has been fully buffered into
     /// `Decoder::bits`.
     InBlock { last_block: bool },
@@ -216,7 +225,8 @@ impl Decoder {
         Self {
             state: State::BlockHeader,
             poisoned: false,
-            input: VecDeque::new(),
+            hdr: [0; 5],
+            hdr_len: 0,
             unpack_total: unpack,
             declared_unpack: unpack,
             window_size: ws,
@@ -288,9 +298,10 @@ impl RawDecoder for Decoder {
         if self.poisoned {
             return Err(Error::Corrupt);
         }
-        // We accept all of `input` and buffer it. (RAR5 block sizes are
-        // self-described in the header so we need random access to bytes
-        // within a single block.)
+        // Input is taken one block at a time, straight into the bit
+        // reader (RAR5 block sizes are self-described in the header, and
+        // decoding needs random access to the bytes of a block); input past
+        // the current block is left to the caller until it is needed.
         let mut consumed = 0usize;
         let mut written = 0usize;
 
@@ -323,17 +334,23 @@ impl RawDecoder for Decoder {
                 });
             }
 
-            // Accept more bytes from the caller.
-            self.input.extend(&input[consumed..]);
-            consumed = input.len();
-
             // Try to make progress, decoding about as much as the caller
             // still has room for.
-            let progressed = match self.step(output.len() - written) {
-                Ok(p) => p,
+            let progressed = match self.step(&input[consumed..], output.len() - written) {
+                Ok((n, p)) => {
+                    consumed += n;
+                    p
+                }
                 Err(e) => return Err(self.poison(e)),
             };
             if !progressed {
+                // A block that can go no further while input remains has
+                // reached the unpack size with a filter still short of its
+                // range: nothing more can come out, and what follows is
+                // surplus. Take it, so a caller loop always sees progress.
+                if matches!(self.state, State::InBlock { .. }) {
+                    consumed = input.len();
+                }
                 return Ok(RawProgress {
                     consumed,
                     written,
@@ -356,7 +373,7 @@ impl RawDecoder for Decoder {
                 written,
                 done: true,
             }),
-            State::BlockHeader if self.input.is_empty() && self.unpack_total == 0 => {
+            State::BlockHeader if self.hdr_len == 0 && self.unpack_total == 0 => {
                 self.state = State::Done;
                 Ok(RawProgress {
                     consumed: 0,
@@ -381,7 +398,7 @@ impl RawDecoder for Decoder {
     fn raw_reset(&mut self) {
         self.state = State::BlockHeader;
         self.poisoned = false;
-        self.input.clear();
+        self.hdr_len = 0;
         // An unsized decoder learns its total from the first stream's last
         // block; carrying that over would silently truncate the next stream.
         self.unpack_total = self.declared_unpack;
@@ -405,38 +422,40 @@ impl RawDecoder for Decoder {
 }
 
 impl Decoder {
-    /// Single attempt to advance the state machine. Returns true if we made
-    /// progress (consumed input, produced output, or transitioned state).
+    /// Single attempt to advance the state machine, taking what it needs
+    /// from `input`. Returns the bytes of `input` consumed and whether we
+    /// made progress (consumed input, produced output, or transitioned
+    /// state).
     ///
     /// `room` is how much the caller can still take; block decoding stops
     /// after roughly that much output (within `MIN_STEP..=READY_HIGH_WATER`).
-    fn step(&mut self, room: usize) -> Result<bool, Error> {
+    fn step(&mut self, input: &[u8], room: usize) -> Result<(usize, bool), Error> {
         match &mut self.state {
-            State::Done => Ok(false),
+            State::Done => Ok((0, false)),
             State::BlockHeader => {
-                if self.input.len() < 2 {
-                    return Ok(false);
-                }
-                // We need block_flags + cksum + size field. Peek the flags
-                // to learn byte_count and refuse to consume anything until
-                // the whole header has arrived.
-                let flags = self.input[0];
+                // block_flags + cksum + a 1..=3 byte size field, collected
+                // in `hdr` when it arrives split across calls.
+                let Some(&flags) = self.hdr[..self.hdr_len].first().or(input.first()) else {
+                    return Ok((0, false));
+                };
                 let byte_count = ((flags >> 3) & 7) as usize;
                 if byte_count > 2 {
                     return Err(Error::Corrupt);
                 }
                 let header_len = 2 + byte_count + 1;
-                if self.input.len() < header_len {
-                    return Ok(false);
+                let take = (header_len - self.hdr_len).min(input.len());
+                self.hdr[self.hdr_len..self.hdr_len + take].copy_from_slice(&input[..take]);
+                self.hdr_len += take;
+                if self.hdr_len < header_len {
+                    return Ok((take, take > 0));
                 }
+                self.hdr_len = 0;
                 let bit_size = (flags & 7) + 1; // valid bits in last byte
                 let last_block = (flags & 0x40) != 0;
                 let table_present = (flags & 0x80) != 0;
-                let cksum_byte = self.input[1];
+                let cksum_byte = self.hdr[1];
                 let mut size_bytes = [0u8; 3];
-                for (i, sb) in size_bytes.iter_mut().enumerate().take(byte_count + 1) {
-                    *sb = self.input[2 + i];
-                }
+                size_bytes[..=byte_count].copy_from_slice(&self.hdr[2..header_len]);
                 let computed_cksum = 0x5A ^ flags ^ size_bytes[0] ^ size_bytes[1] ^ size_bytes[2];
                 if computed_cksum != cksum_byte {
                     return Err(Error::BadHeader);
@@ -446,17 +465,33 @@ impl Decoder {
                 if block_size == 0 {
                     return Err(Error::Corrupt);
                 }
-                if self.input.len() < header_len + block_size {
-                    return Ok(false);
-                }
-                // We have a whole block. Consume the header bytes…
-                self.input.drain(..header_len);
-                // …and copy the block body into the bit reader.
-                let (a, b) = self.input.as_slices();
-                let na = block_size.min(a.len());
+                // Reserve only for what has arrived: the size field alone
+                // must not make the decoder allocate.
                 self.bits
-                    .reset_parts(&a[..na], &b[..block_size - na], bit_size);
-                self.input.drain(..block_size);
+                    .begin(block_size.min(input.len() - take), bit_size);
+                self.state = State::BlockBody {
+                    remaining: block_size,
+                    last_block,
+                    table_present,
+                };
+                Ok((take, true))
+            }
+            State::BlockBody {
+                remaining,
+                last_block,
+                table_present,
+            } => {
+                let take = (*remaining).min(input.len());
+                if take == 0 {
+                    return Ok((0, false));
+                }
+                self.bits.push(&input[..take]);
+                *remaining -= take;
+                if *remaining > 0 {
+                    return Ok((take, true));
+                }
+                let (last_block, table_present) = (*last_block, *table_present);
+                self.bits.end_fill();
                 if table_present {
                     let mut bits = core::mem::take(&mut self.bits);
                     let tables = self.read_tables(&mut bits);
@@ -468,7 +503,7 @@ impl Decoder {
                     return Err(Error::Corrupt);
                 }
                 self.state = State::InBlock { last_block };
-                Ok(true)
+                Ok((take, true))
             }
             State::InBlock { last_block } => {
                 let last_block = *last_block;
@@ -496,9 +531,9 @@ impl Decoder {
                     }
                     // Apply filters completed by finishing the block.
                     self.flush_ready_through_filters(false)?;
-                    return Ok(true);
+                    return Ok((0, true));
                 }
-                Ok(made_progress)
+                Ok((0, made_progress))
             }
         }
     }

@@ -47,20 +47,32 @@ impl BitBuf {
     /// after the final valid bit in the final byte, per RAR5's block header.
     #[cfg(test)]
     pub fn reset(&mut self, bytes: &[u8], last_bit: u8) {
-        self.reset_parts(bytes, &[], last_bit);
+        self.begin(bytes.len(), last_bit);
+        self.push(bytes);
+        self.end_fill();
     }
 
-    /// `reset` with the block given as two consecutive
-    /// pieces (`a` then `b`), as a ring buffer hands it out.
-    pub fn reset_parts(&mut self, a: &[u8], b: &[u8], last_bit: u8) {
+    /// Start collecting a new block: empty the buffer, ready for its bytes
+    /// to be [`push`](Self::push)ed, and reserve room for `hint` of them.
+    /// `last_bit` is the bit position (1..=8) after the final valid bit in
+    /// the final byte, per RAR5's block header.
+    pub fn begin(&mut self, hint: usize, last_bit: u8) {
         self.buf.clear();
-        self.buf.reserve(a.len() + b.len());
-        self.buf.extend_from_slice(a);
-        self.buf.extend_from_slice(b);
+        self.buf.reserve(hint);
         self.byte_pos = 0;
         self.bit_pos = 0;
-        self.last_byte = self.buf.len().saturating_sub(1);
+        self.last_byte = 0;
         self.last_bit = last_bit;
+    }
+
+    /// Append more of the block's bytes.
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Mark the block complete, ready to read.
+    pub fn end_fill(&mut self) {
+        self.last_byte = self.buf.len().saturating_sub(1);
     }
 
     /// True once the cursor has reached or passed the declared end of block.
