@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use crate::error::Error;
 
-use super::lanes::{LANE_ROWS, lanes};
+use super::lanes::{LANE_ROWS, LaneBufs, lanes, lanes_wide, tagged_mark};
 
 /// Forward BWT of a single non-empty block.
 ///
@@ -72,13 +72,37 @@ fn sort_rotations(block: &[u8]) -> Vec<u32> {
     }
 }
 
+/// Working memory for [`inverse`], kept from block to block: fresh
+/// multi-megabyte buffers would be zero-filled (and page-faulted in)
+/// again on every block.
+#[derive(Debug, Default)]
+pub(super) struct InverseBufs {
+    links: Vec<u32>,
+    lanes: LaneBufs,
+}
+
+/// `v[..n]`, growing `v` if needed. The contents are left as they are:
+/// the callers write every entry before reading it.
+fn at_least(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
+    if v.len() < n {
+        v.resize(n, 0);
+    }
+    &mut v[..n]
+}
+
 /// Inverse BWT: reconstruct the original block from its last column and
-/// primary index, appending the result to `out`.
+/// primary index, appending the result to `out`, with `bufs` as working
+/// memory.
 ///
 /// `last_col.len()` is the block length `n`; `primary < n` is guaranteed by
 /// the caller (the framing layer validates it). Uses the standard LF-mapping
 /// walk.
-pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Result<(), Error> {
+pub(super) fn inverse(
+    last_col: &[u8],
+    primary: usize,
+    out: &mut Vec<u8>,
+    bufs: &mut InverseBufs,
+) -> Result<(), Error> {
     let n = last_col.len();
     // Defensive: the framing layer already checks these, but the transform
     // must be safe in isolation and never panic on bad arguments.
@@ -99,58 +123,56 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
         acc += counts[c];
     }
 
-    // `next[r]` links row `r` to the row of the rotation one byte further
-    // into the block (`psi`, the inverse of the LF mapping). Walking it
-    // from the primary row yields the block in order.
-    //
-    // When rows fit in 24 bits, each link carries the byte to emit in its
-    // top 8 bits, so that a step of the walk is one random memory access,
-    // and the walk runs as two independent chains for twice the memory
-    // parallelism: `psi` forwards from the first byte and LF backwards
-    // from the last, half the block each. Not worth it for a column of a
-    // few runs (a block of one repeated byte, say): a single plain walk
-    // then goes through memory in order, the hardware prefetches both
-    // arrays, and the critical path is shorter without the mask.
-    let many = (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(last_col);
-    let two_way = !many && n <= 1 << 24 && !few_runs(last_col);
+    // The walk is a chain of dependent random loads, a cache miss each
+    // on a large block, so it runs as several independent chains for the
+    // memory parallelism: as many as `lanes` keeps going for most blocks,
+    // two (`psi` forwards from the first byte and LF backwards from the
+    // last) for small ones. Not worth it for a column of a few runs (a
+    // block of one repeated byte, say): a single plain walk then goes
+    // through memory in order, the hardware prefetches both arrays, and
+    // the critical path is shorter without the bookkeeping.
+    let runs = !few_runs(last_col);
+    let many = n >= LANES_MIN && runs;
+    let two_way = !many && runs;
     let base = out.len();
+    out.resize(base + n, 0);
+    let out = &mut out[base..];
+    // Keep the current byte's cursor in a register through a run of it,
+    // instead of each step waiting on the previous one's store.
+    let mut cursor = start;
+    let mut cur_b = last_col[0];
+    let mut cur = cursor[cur_b as usize];
     if many {
-        // As many chains at once as `lanes` keeps going, which lays the
-        // block out just as the two-way walk does, corrupt or not.
-        let mut cursor = start;
-        let mut cur_b = last_col[0];
-        let mut cur = cursor[cur_b as usize];
-        let mut links = vec![0u32; n];
+        // `links[i]` is `LF(i)`, with `l[i]` in its top byte when the
+        // rows leave room for it.
+        let tagged = n <= LANE_ROWS;
+        let links = at_least(&mut bufs.links, n);
         for (t, &b) in links.iter_mut().zip(last_col) {
             if b != cur_b {
                 cursor[cur_b as usize] = cur;
                 cur_b = b;
                 cur = cursor[b as usize];
             }
-            *t = cur as u32 | (b as u32) << 24;
+            *t = if tagged {
+                cur as u32 | (b as u32) << 24
+            } else {
+                cur as u32
+            };
             cur += 1;
         }
-        out.resize(base + n, 0);
-        let (mut bytes, mut segments) = (Vec::new(), Vec::new());
-        lanes(
-            &mut links,
-            primary,
-            &mut bytes,
-            &mut segments,
-            &mut out[base..],
-        );
+        if tagged {
+            let mark = tagged_mark(counts[0], n);
+            lanes(links, mark, primary, &mut bufs.lanes, out);
+        } else {
+            lanes_wide(links, last_col, primary, &mut bufs.lanes, out);
+        }
         return Ok(());
     }
-    let mut next = vec![0u32; n];
-    // Keep the current byte's cursor in a register through a run of it,
-    // instead of each step waiting on the previous one's store.
-    let mut cursor = start;
-    let mut cur_b = last_col[0];
-    let mut cur = cursor[cur_b as usize];
-    out.resize(base + n, 0);
-    let out = &mut out[base..];
     if two_way {
+        // Short blocks only (`n < LANES_MIN`): each link carries the
+        // byte to emit in its top 8 bits.
         const M: u32 = 0x00FF_FFFF;
+        let mut next = vec![0u32; n];
         let mut lf = vec![0u32; n];
         for (i, (t, &b)) in lf.iter_mut().zip(last_col).enumerate() {
             if b != cur_b {
@@ -179,6 +201,10 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
             back[0] = (lf[r as usize] >> 24) as u8;
         }
     } else {
+        // `next[r]` links row `r` to the row of the rotation one byte
+        // further into the block (`psi`, the inverse of the LF mapping).
+        // Walking it from the primary row yields the block in order.
+        let next = at_least(&mut bufs.links, n);
         for (i, &b) in last_col.iter().enumerate() {
             if b != cur_b {
                 cursor[cur_b as usize] = cur;
@@ -197,8 +223,8 @@ pub(super) fn inverse(last_col: &[u8], primary: usize, out: &mut Vec<u8>) -> Res
     Ok(())
 }
 
-/// Blocks at least this long take the [`lanes`] walk (if they fit it),
-/// unless their column has only a few runs.
+/// Blocks at least this long take the [`lanes`] walk, unless their
+/// column has only a few runs.
 const LANES_MIN: usize = 4096;
 
 /// Whether `col` has at most 16 runs of equal bytes (stops early).
@@ -266,7 +292,7 @@ mod transform_tests {
         let (l, p) = forward(block);
         assert_eq!(l.len(), block.len());
         let mut out = Vec::new();
-        inverse(&l, p, &mut out).unwrap();
+        inverse(&l, p, &mut out, &mut InverseBufs::default()).unwrap();
         assert_eq!(out, block, "roundtrip mismatch for {block:?}");
     }
 
@@ -339,11 +365,140 @@ mod transform_tests {
         roundtrip(&varied);
     }
 
+    /// The links of `lanes` (tagged) and `lanes_wide` for column `l`.
+    fn both_links(l: &[u8]) -> (Vec<u32>, Vec<u32>) {
+        let mut count = [0u32; 256];
+        for &b in l {
+            count[b as usize] += 1;
+        }
+        let mut cursor = [0u32; 256];
+        let mut acc = 0;
+        for (slot, &c) in cursor.iter_mut().zip(&count) {
+            *slot = acc;
+            acc += c;
+        }
+        let mut tagged = Vec::new();
+        let mut wide = Vec::new();
+        for &b in l {
+            let r = cursor[b as usize];
+            cursor[b as usize] += 1;
+            tagged.push(r | (b as u32) << 24);
+            wide.push(r);
+        }
+        (tagged, wide)
+    }
+
+    /// The wide walk gives what the tagged one gives, on genuine columns
+    /// and on arbitrary (corrupt) ones of several cycles, with the
+    /// buffers reused from call to call and chains that fill several
+    /// chunks of the lane buffer.
+    #[test]
+    fn wide_lanes_match_tagged() {
+        use super::super::lanes::{LaneBufs, lanes, lanes_wide, tagged_mark};
+        let mut x = 0x2545_F491u32;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x
+        };
+        let (mut b1, mut b2) = (LaneBufs::default(), LaneBufs::default());
+        let mut columns: Vec<(Vec<u8>, usize, Option<Vec<u8>>)> = Vec::new();
+        for (len, alpha) in [
+            (4096usize, 256u32),
+            (5000, 2),
+            (5000, 1),
+            (70_001, 40),
+            (200_000, 256),
+        ] {
+            let l: Vec<u8> = (0..len).map(|_| (rnd() % alpha) as u8).collect();
+            let origin = rnd() as usize % len;
+            columns.push((l, origin, None));
+        }
+        let data: Vec<u8> = (0..100_000u32)
+            .map(|i| (i % 251 * (i % 251) % 251) as u8)
+            .collect();
+        let (l, p) = forward(&data);
+        columns.push((l, p, Some(data)));
+        for (l, origin, want) in &columns {
+            let (mut tagged, mut wide) = both_links(l);
+            let mut o1 = vec![0u8; l.len()];
+            let mut o2 = vec![1u8; l.len()];
+            let zeros = l.iter().filter(|&&b| b == 0).count();
+            lanes(
+                &mut tagged,
+                tagged_mark(zeros, l.len()),
+                *origin,
+                &mut b1,
+                &mut o1,
+            );
+            lanes_wide(&mut wide, l, *origin, &mut b2, &mut o2);
+            assert_eq!(o1, o2, "len {}", l.len());
+            if let Some(w) = want {
+                assert_eq!(&o1, w);
+            }
+        }
+    }
+
+    /// A block too long for the tagged links goes through the wide walk.
+    #[test]
+    fn inverse_wide_block() {
+        let n = LANE_ROWS + 4097;
+        let mut s = 7u32;
+        let block: Vec<u8> = (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 24) as u8
+            })
+            .collect();
+        // Not the block's BWT, but any column has an inverse; check it
+        // against the plain single walk.
+        let primary = n / 3;
+        let mut got = vec![9u8];
+        inverse(&block, primary, &mut got, &mut InverseBufs::default()).unwrap();
+        let mut want = vec![9u8];
+        want.resize(n + 1, 0);
+        let (_, wide) = both_links(&block);
+        // A random column's LF has several cycles: lay out the cycle
+        // through `primary` the way `lanes` does.
+        let mut cycle = Vec::new();
+        let mut r = primary;
+        loop {
+            cycle.push(block[r]);
+            r = wide[r] as usize;
+            if r == primary {
+                break;
+            }
+        }
+        let len = cycle.len();
+        let out = &mut want[1..];
+        if len == n {
+            for (o, &b) in out.iter_mut().rev().zip(&cycle) {
+                *o = b;
+            }
+        } else {
+            let half = n / 2;
+            for (k, o) in out[half..].iter_mut().rev().enumerate() {
+                *o = cycle[k % len];
+            }
+            for (k, o) in out[..half].iter_mut().enumerate() {
+                *o = cycle[len - 1 - k % len];
+            }
+        }
+        assert!(got == want);
+    }
+
     #[test]
     fn inverse_rejects_bad_primary() {
         let mut out = Vec::new();
-        assert_eq!(inverse(b"abc", 3, &mut out), Err(Error::Corrupt));
-        assert_eq!(inverse(b"", 0, &mut out), Err(Error::Corrupt));
+        assert_eq!(
+            inverse(b"abc", 3, &mut out, &mut InverseBufs::default()),
+            Err(Error::Corrupt)
+        );
+        assert_eq!(
+            inverse(b"", 0, &mut out, &mut InverseBufs::default()),
+            Err(Error::Corrupt)
+        );
     }
 
     #[test]

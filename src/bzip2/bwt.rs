@@ -47,7 +47,7 @@ extern crate alloc;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::lanes::{LANE_ROWS, Segment, lanes};
+use super::lanes::{LANE_ROWS, LaneBufs, lanes, tagged_mark};
 
 /// Compute the forward Burrows–Wheeler transform.
 ///
@@ -883,8 +883,7 @@ pub(crate) fn bwt_inverse(l: &[u8], origin: u32) -> Vec<u8> {
 #[derive(Default)]
 pub(crate) struct InverseBufs {
     links: Vec<u32>,
-    lane_bytes: Vec<u8>,
-    segments: Vec<Segment>,
+    lanes: LaneBufs,
 }
 
 /// `v[..n]`, growing `v` if needed. The contents are left as they are:
@@ -946,13 +945,8 @@ pub(crate) fn bwt_inverse_into(l: &[u8], origin: u32, bufs: &mut InverseBufs, ou
         cur += 1;
     }
     if (LANES_MIN..=LANE_ROWS).contains(&n) && !few_runs(l) {
-        lanes(
-            tt,
-            origin as usize,
-            &mut bufs.lane_bytes,
-            &mut bufs.segments,
-            out,
-        );
+        let mark = tagged_mark(count[0] as usize, n);
+        lanes(tt, mark, origin as usize, &mut bufs.lanes, out);
         return;
     }
     // Step 4: walk. The LF-mapping walk from `origin` yields the

@@ -56,11 +56,11 @@
 //! Standard LF-mapping reconstruction: counting-sort the last column to get
 //! each symbol's starting offset in the first column, build the `next` vector
 //! that links each row to its predecessor in the original order, then walk
-//! `len` steps from the primary index, emitting one byte per step. Large
-//! blocks walk from both ends at once (the LF mapping backwards and its
-//! inverse forwards), two independent chains of memory accesses; blocks of
-//! up to 2^20 bytes run twelve LF chains from arbitrary rows and stitch the
-//! pieces together from the primary row's.
+//! `len` steps from the primary index, emitting one byte per step. Blocks
+//! of 4 KiB or more run twelve independent LF chains from arbitrary rows
+//! (for the memory parallelism) and stitch the pieces together from the
+//! primary row's; shorter ones walk from both ends at once (the LF mapping
+//! backwards and its inverse forwards).
 //!
 //! ## Edge cases
 //!
@@ -274,6 +274,8 @@ pub struct Decoder {
     /// The stream declares more than `output_limit`; every call fails
     /// until `reset`.
     over_limit: bool,
+    /// Working memory of the inverse transform, kept from block to block.
+    bufs: transform::InverseBufs,
 }
 
 impl Default for Decoder {
@@ -295,6 +297,7 @@ impl Decoder {
             scan_total: 0,
             scan_stopped: false,
             over_limit: false,
+            bufs: transform::InverseBufs::default(),
         }
     }
 
@@ -394,7 +397,7 @@ impl Decoder {
             let last_col = &buf[pos..pos + len];
             pos += len;
 
-            transform::inverse(last_col, primary, &mut self.output)?;
+            transform::inverse(last_col, primary, &mut self.output, &mut self.bufs)?;
         }
         self.decoded = true;
         Ok(())
