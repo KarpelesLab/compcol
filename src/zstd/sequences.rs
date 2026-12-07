@@ -546,6 +546,11 @@ fn run_batch(
     let lim = (x.limit - lo) as u32 as usize;
     let max_offset = x.max_offset;
     let lit_end = x.literals_len as u32 as usize;
+    // The block's literals and the slack after them, which chunked copies
+    // may read (the caller guarantees it is there).
+    let Some(literals) = literals.get(..lit_end + WILDCOPY_SLACK) else {
+        return Err(Error::Corrupt);
+    };
     // Locals for everything the loop updates, so that it stays in registers
     // rather than going back to memory at every step. The states are
     // indices into `t`, whose fields are read where they are used.
@@ -554,7 +559,10 @@ fn run_batch(
     let mut bpos = br_out.pos as u32;
     let mut used = br_out.used;
     let mut window = br_out.window;
-    let mut r = *reps;
+    // The repeat offsets: the first apart, the other two packed in one
+    // word (second in the low half), which frees a register.
+    let mut r0 = reps[0];
+    let mut r12 = u64::from(reps[1]) | u64::from(reps[2]) << 32;
     let mut pos = (x.pos - lo) as u32;
     let mut lit_pos = x.lit_pos as u32;
     let mut res = Ok(());
@@ -591,9 +599,9 @@ fn run_batch(
 
         // Repeat offsets (see `apply_offset`).
         let offset = if offset_value > 3 {
-            let o = offset_value - 3;
-            r = [o, r[0], r[1]];
-            o
+            r12 = r12 << 32 | u64::from(r0);
+            r0 = offset_value - 3;
+            r0
         } else {
             // Repeat codes select from `[r0, r1, r2, r0 - 1]`, one slot
             // further along with no literals; the chosen offset moves to
@@ -601,13 +609,23 @@ fn run_batch(
             // `1 << code`.)
             let idx = offset_value
                 .wrapping_sub(1)
-                .wrapping_add(u32::from(ll == 0)) as usize;
-            let ext = [r[0], r[1], r[2], r[0].wrapping_sub(1)];
-            let o = ext[idx & 3];
+                .wrapping_add(u32::from(ll == 0));
             if idx != 0 {
-                r = [o, r[0], if idx == 1 { r[2] } else { r[1] }];
+                let o = match idx {
+                    1 => r12 as u32,
+                    2 => (r12 >> 32) as u32,
+                    _ => r0.wrapping_sub(1),
+                };
+                // The second slot moves to the front with the third left
+                // alone; anything else pushes.
+                r12 = if idx == 1 {
+                    r12 & !0xFFFF_FFFF | u64::from(r0)
+                } else {
+                    r12 << 32 | u64::from(r0)
+                };
+                r0 = o;
             }
-            o
+            r0
         };
 
         // Checks, as in `Exec::sequence`; positions are relative to the
@@ -619,13 +637,18 @@ fn run_batch(
         let lit_next = lp + ll;
         let mstart = p + ll;
         let end = mstart + ml;
-        if lit_next > lit_end || offset == 0 || offset > max_offset || offset > mstart {
+        // `offset - 1 < min(max_offset, mstart)`: in the window, after the
+        // view's start, and not 0.
+        if lit_next > lit_end || offset.wrapping_sub(1) >= max_offset.min(mstart) {
             res = Err(Error::Corrupt);
             break;
         }
         if end <= wide {
-            // Literals: 16 bytes, or 32, through fixed-size views taken
-            // with one bounds check each.
+            // Literals: 16 bytes, or 32, through fixed-size views. With
+            // `wide + 32 <= view.len()`, `p <= end <= wide` and
+            // `lp <= lit_next <= lit_end`, the compiler drops most of their
+            // bounds checks.
+            let view = &mut view[..wide + WILDCOPY_SLACK];
             let d = &mut view[p..p + 32];
             let l = &literals[lp..lp + 32];
             d[..16].copy_from_slice(&l[..16]);
@@ -659,12 +682,14 @@ fn run_batch(
         pos = end as u32;
     }
     *es = [ll_s, of_s, ml_s];
-    *reps = r;
+    *reps = [r0, r12 as u32, (r12 >> 32) as u32];
     x.pos = lo + pos as usize;
     x.lit_pos = lit_pos as usize;
     br_out.pos = bpos as usize;
     br_out.used = used;
-    br_out.window = window;
+    // The window is the word at `bpos`, reloaded rather than kept live
+    // through the loop.
+    br_out.window = load_window(data, bpos as usize);
     res
 }
 
