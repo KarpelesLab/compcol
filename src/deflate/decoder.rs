@@ -98,12 +98,15 @@ const WINDOW_SLACK: usize = 32;
 /// Room after the history for a call's output to be decoded in place, as a
 /// multiple of the window size (so 64 KiB for the full 32 KiB window, and
 /// proportionally less for a smaller one). A call whose output buffer fits
-/// there decodes into the history buffer, where every match source lies in
-/// one contiguous slice, and copies the result out; a larger buffer is
+/// there decodes ahead into the history buffer, where every match source
+/// lies in one contiguous slice, and copies the result out; a larger buffer is
 /// decoded into directly (most of its matches then lie in the buffer
 /// itself), with the history consulted only for matches that reach back
 /// before the call.
 const DECODE_AREA_WINDOWS: usize = 2;
+/// Decoding ahead slides the window first unless at least this much of the
+/// decode area (or all of it, for a small window) is free.
+const AHEAD_MIN: usize = 4 * FAST_OUT_MARGIN;
 
 // ─── per-block work buffers ──────────────────────────────────────────────
 
@@ -198,8 +201,10 @@ pub struct Decoder {
     /// dictionary), oldest first. When it would overflow, its last
     /// `win_cap` bytes slide down to the front.
     ///
-    /// A call with a small output buffer decodes straight after
-    /// `hist_end` and copies the new bytes out; a call with a large one
+    /// A call with a small output buffer decodes ahead, straight after
+    /// `hist_end` into as much of the decode area as is free, hands out
+    /// what fits and keeps the rest (`pending`) for the next calls; a call
+    /// with a large one
     /// decodes into the caller's buffer, reads matches that reach before
     /// the call from here, and appends its output as it returns.
     window: Box<[u8]>,
@@ -210,6 +215,15 @@ pub struct Decoder {
     area: usize,
     /// End of the valid bytes in `window`.
     hist_end: usize,
+    /// How many of the bytes just before `hist_end` were decoded ahead of
+    /// the caller and not handed out yet. They are handed out before
+    /// anything else is decoded, and the window only slides while this is
+    /// zero.
+    pending: usize,
+    /// An error met while decoding ahead, reported once the output decoded
+    /// before it has all been handed out (the decoder is poisoned
+    /// meanwhile).
+    deferred: Option<Error>,
     /// For the call in progress: how many bytes of history lie outside the
     /// output slice being decoded into, just before `hist_end`. Zero when
     /// the call decodes inside `window`, where the history is the start of
@@ -231,11 +245,11 @@ pub struct Decoder {
 
 impl Decoder {
     /// True iff the decoder has consumed a complete deflate stream (the
-    /// last BFINAL=1 block ended in EOB) and is in the absorbing `Done` state.
-    /// Used by the zlib / gzip wrappers to know when to start consuming the
+    /// last BFINAL=1 block ended in EOB) and is in the absorbing `Done` state,
+    /// with all of its output handed out. Used by the zlib / gzip wrappers to know when to start consuming the
     /// container's trailer.
     pub fn is_complete(&self) -> bool {
-        matches!(self.state, DecState::Done)
+        matches!(self.state, DecState::Done) && self.pending == 0 && !self.poisoned
     }
 
     /// Align the bit reader to a byte boundary and return any whole bytes
@@ -286,9 +300,10 @@ impl Decoder {
     }
 
     /// True when the next thing to read is a block header: before the
-    /// first block, or between two blocks.
+    /// first block, or between two blocks, with all the output so far
+    /// handed out.
     pub fn at_block_boundary(&self) -> bool {
-        matches!(self.state, DecState::BlockHeader)
+        matches!(self.state, DecState::BlockHeader) && self.pending == 0
     }
 
     /// True once the header of the final block (`BFINAL = 1`) has been
@@ -319,6 +334,8 @@ impl Decoder {
             win_cap: cap,
             area,
             hist_end: 0,
+            pending: 0,
+            deferred: None,
             window_size: 0,
             tables: Box::new(Tables {
                 lit: Table::new(),
@@ -355,6 +372,7 @@ impl Decoder {
     /// Replaces any prior window contents.
     pub(crate) fn load_dictionary(&mut self, dict: &[u8]) {
         self.hist_end = 0;
+        self.pending = 0;
         self.push_history(dict);
     }
 
@@ -373,6 +391,9 @@ impl Decoder {
     /// preset dictionary, if any).
     pub fn reset_keep_window(&mut self) {
         self.bit_reader.reset();
+        // Output decoded ahead but not taken is dropped with the stream.
+        self.pending = 0;
+        self.deferred = None;
         self.state = DecState::BlockHeader;
         self.last_block = false;
         self.poisoned = false;
@@ -590,11 +611,57 @@ impl Default for Decoder {
 
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
-        if self.poisoned {
-            return Err(Error::Corrupt);
+        // Output decoded ahead by an earlier call goes out first.
+        let mut written = 0;
+        if self.pending != 0 {
+            written = self.pending.min(output.len());
+            let from = self.hist_end - self.pending;
+            output[..written].copy_from_slice(&self.window[from..from + written]);
+            self.pending -= written;
+            if self.pending != 0 || written == output.len() || self.poisoned {
+                return Ok(self.progress(0, written));
+            }
         }
+        if self.poisoned {
+            return Err(self.deferred.take().unwrap_or(Error::Corrupt));
+        }
+        let output = &mut output[written..];
         let n = output.len();
         let limit = self.win_cap + self.area;
+        if n != 0 && n <= self.area && !self.stop_at_block {
+            // Decode ahead: right after the history, into as much of the
+            // decode area as is free, so that every match source is in the
+            // slice decoded into and the fast loop has room to run to near
+            // its end; hand out what fits and keep the rest for the next
+            // calls. Small output buffers then cost a copy each, not a
+            // decoder round trip with most of the output decoded symbol by
+            // symbol near the buffer's end.
+            if limit - self.hist_end < n.max(AHEAD_MIN.min(self.area)) {
+                self.slide(self.win_cap);
+            }
+            let start = self.hist_end;
+            self.window_size = 0;
+            let mut buf = core::mem::take(&mut self.window);
+            let r = self.decode_into(input, &mut buf[..limit], start);
+            self.window = buf;
+            let (consumed, end) = match r {
+                Ok(v) => v,
+                // Hand out what was decoded before the error first; the
+                // error is reported after it.
+                Err((e, end)) if end > start => {
+                    self.poisoned = true;
+                    self.deferred = Some(e);
+                    (0, end)
+                }
+                Err((e, _)) => return Err(e),
+            };
+            let got = end - start;
+            let take = got.min(n);
+            output[..take].copy_from_slice(&self.window[start..start + take]);
+            self.hist_end = end;
+            self.pending = got - take;
+            return Ok(self.progress(consumed, written + take));
+        }
         if n != 0 && n <= self.area && self.hist_end + n > limit {
             // Slide the window down to make room — but only once at least
             // a window's worth of output has piled up since the last slide,
@@ -608,24 +675,24 @@ impl RawDecoder for Decoder {
             // Straight into the caller's buffer; the history is consulted
             // for matches that reach back before this call.
             self.window_size = self.hist_end.min(self.win_cap);
-            let (consumed, written) = self.decode_into(input, output, 0)?;
-            self.push_history(&output[..written]);
-            return Ok(self.progress(consumed, written));
+            let (consumed, w) = self.decode_into(input, output, 0).map_err(|(e, _)| e)?;
+            self.push_history(&output[..w]);
+            return Ok(self.progress(consumed, written + w));
         }
-        // Decode right after the history, so that every match source is in
-        // the slice decoded into, then copy out. The decoder sees exactly
-        // as much room as `output` has, so it stops where it would have
-        // stopped decoding into `output` directly.
+        // Under `decode_block`: decode right after the history, as above,
+        // but with exactly as much room as `output` has, so that the
+        // decoder stops where it would have stopped decoding into `output`
+        // directly.
         let start = self.hist_end;
         self.window_size = 0;
         let mut buf = core::mem::take(&mut self.window);
         let r = self.decode_into(input, &mut buf[..start + n], start);
         self.window = buf;
-        let (consumed, end) = r?;
-        let written = end - start;
-        output[..written].copy_from_slice(&self.window[start..end]);
+        let (consumed, end) = r.map_err(|(e, _)| e)?;
+        let w = end - start;
+        output[..w].copy_from_slice(&self.window[start..end]);
         self.hist_end = end;
-        Ok(self.progress(consumed, written))
+        Ok(self.progress(consumed, written + w))
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
@@ -640,17 +707,18 @@ impl RawDecoder for Decoder {
         // A match or a literal waiting for room is output still owed, not a
         // truncated stream, even if this call had no room to take any of it:
         // the caller comes back with a buffer.
-        let owes_output = matches!(
-            self.state,
-            DecState::HuffmanBlock(
-                HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
-            )
-        );
+        let owes_output = self.pending != 0
+            || matches!(
+                self.state,
+                DecState::HuffmanBlock(
+                    HuffmanPhase::EmittingMatch { .. } | HuffmanPhase::PendingLiteral(_)
+                )
+            );
         if matches!(self.state, DecState::Done) || p.written > 0 || owes_output {
             return Ok(RawProgress {
                 consumed: 0,
                 written: p.written,
-                done: matches!(self.state, DecState::Done),
+                done: p.done,
             });
         }
         Err(self.poison(Error::UnexpectedEnd))
@@ -666,6 +734,7 @@ impl RawDecoder for Decoder {
         self.state = DecState::BlockHeader;
         self.last_block = false;
         self.poisoned = false;
+        self.deferred = None;
         self.block_ended = false;
     }
 }
@@ -679,7 +748,7 @@ impl Decoder {
             // nothing consumed and nothing written, and a caller that loops
             // until StreamEnd (e.g. `vec::decompress_to_vec`) then spins
             // forever on unchanged state.
-            done: matches!(self.state, DecState::Done),
+            done: self.is_complete(),
             consumed,
             written,
         }
@@ -688,13 +757,13 @@ impl Decoder {
     /// Decode from `input` into `output[written..]`, where `output[..written]`
     /// and the `window_size` bytes of history before `hist_end` are what
     /// matches may reach. Returns the bytes consumed and the new end of the
-    /// output.
+    /// output. An error comes with the end of the output decoded before it.
     fn decode_into(
         &mut self,
         input: &[u8],
         output: &mut [u8],
         mut written: usize,
-    ) -> Result<(usize, usize), Error> {
+    ) -> Result<(usize, usize), (Error, usize)> {
         let mut consumed = 0usize;
         self.block_ended = false;
         let mut stopped = false;
@@ -709,7 +778,10 @@ impl Decoder {
             let initial_written = written;
             self.refill(input, &mut consumed);
 
-            let made_progress = self.step(input, &mut consumed, output, &mut written)?;
+            let made_progress = match self.step(input, &mut consumed, output, &mut written) {
+                Ok(p) => p,
+                Err(e) => return Err((e, written)),
+            };
 
             if self.block_ended && self.stop_at_block {
                 stopped = true;
@@ -852,6 +924,7 @@ impl Decoder {
             }
         }
         if let Some(e) = err {
+            *written = op;
             return Err(self.poison(e));
         }
         self.bit_reader.set_parts(acc, nbits);
@@ -971,6 +1044,7 @@ impl Decoder {
             }
         }
         if let Some(e) = err {
+            *written = op;
             return Err(self.poison(e));
         }
         self.bit_reader.set_parts(acc, nbits);

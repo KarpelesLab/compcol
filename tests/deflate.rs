@@ -1230,3 +1230,60 @@ fn small_window_and_dictionary_with_any_output_buffer_size() {
         }
     }
 }
+
+/// A fixed-Huffman stream: the literals `abc`, then a match reaching 7
+/// bytes back, before the start of the output.
+#[cfg(not(feature = "embed"))]
+fn abc_then_bad_distance() -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut acc, mut n) = (0u32, 0u32);
+    // Huffman codes go most significant bit first.
+    let mut code = |c: u32, bits: u32, out: &mut Vec<u8>| {
+        acc |= (c.reverse_bits() >> (32 - bits)) << n;
+        n += bits;
+        while n >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            n -= 8;
+        }
+    };
+    code(0b1, 1, &mut out); // BFINAL
+    code(0b10, 2, &mut out); // fixed Huffman (BTYPE 01, LSB first)
+    for b in b"abc" {
+        code(0x30 + u32::from(*b), 8, &mut out);
+    }
+    code(0b000_0001, 7, &mut out); // length code 257: 3 bytes
+    code(0b00101, 5, &mut out); // distance code 5: 7..=8
+    code(0, 1, &mut out); // its extra bit: distance 7
+    code(0, 7, &mut out); // end of block, and padding
+    code(0, 8, &mut out);
+    out
+}
+
+/// Output the decoder produced before hitting an error is handed out
+/// before the error, whatever the size of the output buffers.
+#[cfg(not(feature = "embed"))]
+#[test]
+fn small_buffers_get_the_output_before_an_error_then_the_error() {
+    let stream = abc_then_bad_distance();
+    for size in [1usize, 2, 3, 4, 1024] {
+        let mut dec = Decoder::new();
+        let mut buf = vec![0u8; size];
+        let mut got = Vec::new();
+        let mut consumed = 0;
+        let err = loop {
+            match dec.decode(&stream[consumed..], &mut buf) {
+                Ok((p, _)) => {
+                    assert!(p.consumed + p.written > 0, "stalled at size {size}");
+                    consumed += p.consumed;
+                    got.extend_from_slice(&buf[..p.written]);
+                }
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err, Error::InvalidDistance, "size {size}");
+        assert_eq!(got, b"abc", "size {size}");
+        // Poisoned from then on.
+        assert!(dec.decode(&[], &mut buf).is_err());
+    }
+}
