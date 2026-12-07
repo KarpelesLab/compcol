@@ -89,8 +89,9 @@ const FAST_OUT_MARGIN: usize = 3 + 258 + 16;
 /// ... and at least this much input: two 8-byte refills per iteration.
 const FAST_IN_MARGIN: usize = 16;
 /// Bytes past the end of the history ring, there only so that the fast
-/// loop's 16-byte chunked copies out of the window may over-read.
-const WINDOW_SLACK: usize = 16;
+/// loop's chunked copies out of the window (two 16-byte chunks at least)
+/// may over-read.
+const WINDOW_SLACK: usize = 32;
 
 // ─── per-block work buffers ──────────────────────────────────────────────
 
@@ -166,12 +167,15 @@ enum DecState {
     Done,
 }
 
-/// How the fast loop stopped.
+/// How the fast loop (or the tail loop) stopped.
 enum FastExit {
     /// Too little input or output room left; carry on symbol by symbol.
     Margin,
     /// The block's end-of-block code was decoded.
     EndOfBlock,
+    /// The tail loop ran out of output room in the middle of a symbol: a
+    /// decoded literal or the rest of a match waits for the next call.
+    Stopped(HuffmanPhase),
 }
 
 pub struct Decoder {
@@ -796,6 +800,114 @@ impl Decoder {
         Ok(exit)
     }
 
+    /// Decode the last stretch of output room, under [`FAST_OUT_MARGIN`],
+    /// while at least [`FAST_IN_MARGIN`] input bytes remain: a symbol at a
+    /// time like the fast loop, with every field of a match decoded in one
+    /// go, but writing nothing past the end of `output`. A literal or match
+    /// that finds the output full stops the loop exactly where the
+    /// symbol-by-symbol path would have: the literal pending, or the match
+    /// partly copied.
+    #[inline(never)]
+    fn tail_huffman(
+        &mut self,
+        input: &[u8],
+        consumed: &mut usize,
+        output: &mut [u8],
+        written: &mut usize,
+    ) -> Result<FastExit, Error> {
+        let (mut acc, mut nbits) = self.bit_reader.parts();
+        let mut ip = *consumed;
+        let mut op = *written;
+        let mut exit = FastExit::Margin;
+        let mut err = None;
+        if input.len() - ip < FAST_IN_MARGIN {
+            return Ok(exit);
+        }
+        let in_end = input.len() - FAST_IN_MARGIN;
+        let lit = &self.tables.lit;
+        let dist_t = &self.tables.dist;
+        let history = self.window_size;
+        let win_cap = self.win_cap;
+        macro_rules! consume {
+            ($n:expr) => {{
+                let n = $n;
+                acc >>= n;
+                nbits -= n;
+            }};
+        }
+        while ip <= in_end {
+            // At least 56 bits: a literal/length field (20 bits at most)
+            // and a distance field (28) fit without another refill.
+            if nbits < 56 {
+                let w = u64::from_le_bytes(input[ip..ip + 8].try_into().unwrap());
+                acc |= w << nbits;
+                ip += ((63 - nbits) >> 3) as usize;
+                nbits |= 56;
+            }
+            let e = lit.lookup(acc);
+            if e & LIT != 0 {
+                consume!(inftable::total_len(e));
+                let byte = inftable::value(e) as u8;
+                if op == output.len() {
+                    exit = FastExit::Stopped(HuffmanPhase::PendingLiteral(byte));
+                    break;
+                }
+                output[op] = byte;
+                op += 1;
+                continue;
+            }
+            if e & EXC != 0 {
+                let k = inftable::kind(e);
+                if k == K_EOB {
+                    consume!(inftable::total_len(e));
+                    exit = FastExit::EndOfBlock;
+                } else if k == K_BAD {
+                    err = Some(Error::Corrupt);
+                } else {
+                    err = Some(Error::InvalidHuffmanTree);
+                }
+                break;
+            }
+            let saved = acc;
+            consume!(inftable::total_len(e));
+            let length = (inftable::value(e) + inftable::extra_value(e, saved)) as usize;
+            let de = dist_t.lookup(acc);
+            if de & EXC != 0 {
+                err = Some(if inftable::kind(de) == K_BAD {
+                    Error::Corrupt
+                } else {
+                    Error::InvalidHuffmanTree
+                });
+                break;
+            }
+            let saved = acc;
+            consume!(inftable::total_len(de));
+            let distance = (inftable::value(de) + inftable::extra_value(de, saved)) as usize;
+            if distance > history + op || distance > win_cap {
+                err = Some(Error::InvalidDistance);
+                break;
+            }
+            let n = self.copy_match(output, &mut op, distance, length);
+            if n < length {
+                exit = FastExit::Stopped(HuffmanPhase::EmittingMatch {
+                    distance: distance as u16,
+                    remaining: (length - n) as u16,
+                });
+                break;
+            }
+        }
+        if let Some(e) = err {
+            return Err(self.poison(e));
+        }
+        self.bit_reader.set_parts(acc, nbits);
+        *consumed = ip;
+        *written = op;
+        if let FastExit::EndOfBlock = exit {
+            self.transition_after_block();
+        }
+        Ok(exit)
+    }
+
     /// The fast loop's copy of a match that starts in the window (the
     /// output of earlier calls), out of line to keep the loop tight.
     /// Returns the new output position.
@@ -817,17 +929,25 @@ impl Decoder {
         };
         if length <= back && src + length <= win_cap {
             // Wholly inside the window and not wrapping: chunked,
-            // over-reading into the window's slack.
-            let mut s = src;
-            let mut d = op;
+            // over-reading into the window's slack. Two chunks whatever the
+            // length, as in `copy_match_fast`, then a loop for long ones.
+            let w = &self.window;
             let end = op + length;
-            loop {
-                let chunk: [u8; 16] = self.window[s..s + 16].try_into().unwrap();
-                output[d..d + 16].copy_from_slice(&chunk);
-                s += 16;
-                d += 16;
-                if d >= end {
-                    break;
+            let chunk: [u8; 16] = w[src..src + 16].try_into().unwrap();
+            output[op..op + 16].copy_from_slice(&chunk);
+            let chunk: [u8; 16] = w[src + 16..src + 32].try_into().unwrap();
+            output[op + 16..op + 32].copy_from_slice(&chunk);
+            if length > 32 {
+                let mut s = src + 32;
+                let mut d = op + 32;
+                loop {
+                    let chunk: [u8; 16] = w[s..s + 16].try_into().unwrap();
+                    output[d..d + 16].copy_from_slice(&chunk);
+                    s += 16;
+                    d += 16;
+                    if d >= end {
+                        break;
+                    }
                 }
             }
             end
@@ -1127,16 +1247,25 @@ impl Decoder {
                 loop {
                     match phase {
                         HuffmanPhase::NextSymbol => {
-                            if input.len() - *consumed >= FAST_IN_MARGIN
-                                && output.len() - *written >= FAST_OUT_MARGIN
-                            {
+                            if input.len() - *consumed >= FAST_IN_MARGIN {
                                 let before = (*consumed, *written, self.bit_reader.parts());
-                                let exit = self.fast_huffman(input, consumed, output, written)?;
+                                let mut exit = FastExit::Margin;
+                                if output.len() - *written >= FAST_OUT_MARGIN {
+                                    exit = self.fast_huffman(input, consumed, output, written)?;
+                                }
+                                if let FastExit::Margin = exit {
+                                    exit = self.tail_huffman(input, consumed, output, written)?;
+                                }
                                 if before != (*consumed, *written, self.bit_reader.parts()) {
                                     progress = true;
                                 }
-                                if let FastExit::EndOfBlock = exit {
-                                    return Ok(true);
+                                match exit {
+                                    FastExit::EndOfBlock => return Ok(true),
+                                    FastExit::Stopped(p) => {
+                                        phase = p;
+                                        break;
+                                    }
+                                    FastExit::Margin => {}
                                 }
                             }
                             let (bits, avail) = self.bit_reader.parts();
