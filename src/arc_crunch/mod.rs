@@ -454,6 +454,7 @@ impl Decoder {
         self.prev_code = u32::MAX;
     }
 
+    #[inline(always)]
     fn try_read_code(&mut self, input: &[u8], in_cursor: &mut usize) -> Option<u32> {
         let need = self.nbits as u32;
         while self.bit_count < need as u8 {
@@ -524,6 +525,7 @@ impl Decoder {
     /// character. (The lengths are kept in step with the chains, so the
     /// walk fills `dst` exactly; were they not, it would stop at either end
     /// rather than run past it.)
+    #[inline(always)]
     fn write_string(&self, mut code: u32, dst: &mut [u8]) -> u8 {
         let mut i = dst.len();
         while code >= 256 && i > 1 {
@@ -543,6 +545,7 @@ impl Decoder {
     /// nothing is queued before it, else through `emit_buf`. Sets
     /// `finchar`. Returns the string's absolute output position when it
     /// went straight to the output, else [`NO_POS`].
+    #[inline(always)]
     fn emit_code_string(
         &mut self,
         code: u32,
@@ -586,6 +589,7 @@ impl Decoder {
 
     /// Record a new dictionary entry `(prev_code, finchar)` at `next_code`,
     /// after the string of the current code went out at `here`.
+    #[inline(always)]
     fn add_entry(&mut self, code: u32, here: u64, limit: u32) {
         if self.next_code < limit {
             let nc = self.next_code as usize;

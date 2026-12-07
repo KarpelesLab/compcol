@@ -411,7 +411,20 @@ impl Decoder {
         self.prev_code = u32::MAX;
     }
 
+    #[inline(always)]
     fn try_read_code(&mut self, input: &[u8], in_cursor: &mut usize) -> Option<u32> {
+        // Top up with exactly the bytes this code needs (one or two; the
+        // count follows an 8-code cycle the branch predictor loses track
+        // of between data-dependent branches), without a loop when two
+        // bytes are at hand. Same bytes consumed as the loop below.
+        if let Some(b) = input.get(*in_cursor..*in_cursor + 2) {
+            let need = BITS.saturating_sub(self.bit_count).div_ceil(8);
+            let w = u64::from(u16::from_le_bytes([b[0], b[1]]));
+            let mask = (1u64 << (8 * need)) - 1;
+            self.bit_acc |= (w & mask) << self.bit_count;
+            self.bit_count += 8 * need;
+            *in_cursor += need as usize;
+        }
         while self.bit_count < BITS {
             if *in_cursor >= input.len() {
                 return None;
@@ -470,6 +483,7 @@ impl Decoder {
     /// character. (The lengths are kept in step with the chains, so the
     /// walk fills `dst` exactly; were they not, it would stop at either end
     /// rather than run past it.)
+    #[inline(always)]
     fn write_string(&self, mut code: u32, dst: &mut [u8]) -> u8 {
         let mut i = dst.len();
         while code >= 256 && i > 1 {
@@ -489,6 +503,7 @@ impl Decoder {
     /// nothing is queued before it, else through `emit_buf`. Sets
     /// `finchar`. Returns the string's absolute output position when it
     /// went straight to the output, else [`NO_POS`].
+    #[inline(always)]
     fn emit_code_string(
         &mut self,
         code: u32,
@@ -532,6 +547,7 @@ impl Decoder {
 
     /// Record a new dictionary entry `(prev_code, finchar)` at `next_code`,
     /// after the string of the current code went out at `here`.
+    #[inline(always)]
     fn add_entry(&mut self, code: u32, here: u64, limit: u32) {
         if self.next_code < limit {
             let nc = self.next_code as usize;
