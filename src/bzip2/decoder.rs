@@ -39,7 +39,7 @@ use super::bits::BitReader;
 use super::bwt::bwt_inverse;
 use super::crc::Crc32;
 use super::huffman::{DecodeTable, MAX_CODE_LEN};
-use super::mtf_ops::decode as mtf_decode;
+use super::mtf_ops::DecodeList;
 
 const BLOCK_MAGIC: u64 = 0x3141_5926_5359;
 const STREAM_END_MAGIC: u64 = 0x1772_4538_5090;
@@ -188,7 +188,7 @@ struct BlockDecode {
     /// the MTF undone as the symbols arrive.
     l_column: Vec<u8>,
     /// The MTF list, starting as `alphabet`.
-    mtf: [u8; 256],
+    mtf: DecodeList,
     group_idx: usize,
     symbols_in_group: usize,
     /// The zero-run being accumulated from RUNA/RUNB symbols.
@@ -594,7 +594,7 @@ impl Decoder {
             tables,
             max_len: self.level as usize * 100_000,
             l_column: Vec::new(),
-            mtf,
+            mtf: DecodeList::new(&mtf),
             group_idx: 0,
             symbols_in_group: 0,
             zero_run: 0,
@@ -665,7 +665,7 @@ impl Decoder {
                 if blk.zero_run > 0 {
                     // A run of MTF index 0: the front byte, repeated.
                     let run = blk.zero_run as usize;
-                    blk.l_column.extend(core::iter::repeat_n(blk.mtf[0], run));
+                    blk.l_column.extend(core::iter::repeat_n(blk.mtf.front(), run));
                     blk.zero_run = 0;
                     blk.zero_weight = 1;
                 }
@@ -674,7 +674,7 @@ impl Decoder {
                 if idx >= num_used || blk.l_column.len() >= blk.max_len {
                     return Err(Error::Corrupt);
                 }
-                let b = mtf_decode(&mut blk.mtf, idx as u8);
+                let b = blk.mtf.decode(idx as u8);
                 blk.l_column.push(b);
             }
         };
@@ -686,7 +686,7 @@ impl Decoder {
 
         if blk.zero_run > 0 {
             let run = blk.zero_run as usize;
-            blk.l_column.extend(core::iter::repeat_n(blk.mtf[0], run));
+            blk.l_column.extend(core::iter::repeat_n(blk.mtf.front(), run));
         }
 
         // Invert the BWT, then the randomisation. RLE-1 is undone as

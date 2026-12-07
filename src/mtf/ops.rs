@@ -3,10 +3,6 @@
 //! Shared by the standalone `mtf` codec and bzip2's MTF stages (bzip2
 //! includes this file with `#[path]`, so either can be built alone).
 
-/// Below this rank the decoder slides entries one byte at a time rather
-/// than calling `memmove`.
-const NEAR: usize = 16;
-
 /// Input bytes per encoder chunk; each chunk picks one of the two ways
 /// of keeping the list (see [`Encoder`]).
 const CHUNK: usize = 512;
@@ -123,26 +119,51 @@ impl Encoder {
     }
 }
 
-/// Move `list[r]` to the front, sliding `list[..r]` back one place, and
-/// return it.
-#[inline(always)]
-pub(crate) fn decode(list: &mut [u8; 256], r: u8) -> u8 {
-    let r = r as usize;
-    let b = list[r];
-    if r == 0 {
-        return b;
+/// The decoder's MTF list, front first.
+#[derive(Debug, Clone)]
+pub(crate) struct DecodeList {
+    list: [u8; 256],
+}
+
+impl DecodeList {
+    /// The list `bytes[0], bytes[1], …` (front first).
+    pub(crate) const fn new(bytes: &[u8; 256]) -> Self {
+        Self { list: *bytes }
     }
-    if r < NEAR {
-        let mut k = r;
-        while k > 0 {
-            list[k] = list[k - 1];
-            k -= 1;
+
+    /// The list `0, 1, …, 255`.
+    #[allow(dead_code)] // bzip2 starts from the block's alphabet
+    pub(crate) const IDENTITY: Self = Self::new(&Encoder::IDENTITY.list);
+
+    /// The entry at rank 0.
+    #[allow(dead_code)] // the standalone codec does not need it
+    #[inline(always)]
+    pub(crate) fn front(&self) -> u8 {
+        self.list[0]
+    }
+
+    /// Move the entry at rank `r` to the front and return it.
+    ///
+    /// Below rank 16 the first 16 entries are shifted as one `u128`: a
+    /// load and a store at the list's start, which the next call's load
+    /// can take straight from the store buffer. A `memmove` instead
+    /// writes them one place further on, so the next call's loads,
+    /// straddling those stores, wait for them to reach the cache.
+    #[inline(always)]
+    pub(crate) fn decode(&mut self, r: u8) -> u8 {
+        let r = r as usize;
+        let b = self.list[r];
+        if r < 16 {
+            let (head, _) = self.list.split_first_chunk_mut::<16>().unwrap();
+            let x = u128::from_le_bytes(*head);
+            let low = ((1u128 << (8 * r)) << 8).wrapping_sub(1);
+            *head = ((x & !low) | (((x << 8) | u128::from(b)) & low)).to_le_bytes();
+        } else {
+            self.list.copy_within(0..r, 1);
+            self.list[0] = b;
         }
-    } else {
-        list.copy_within(0..r, 1);
+        b
     }
-    list[0] = b;
-    b
 }
 
 #[cfg(test)]
@@ -161,7 +182,7 @@ mod tests {
         enc.encode(&rev, &mut scratch);
         let mut naive = enc.list;
         assert_eq!(naive[..5], front);
-        let mut dec = naive;
+        let mut dec = DecodeList::new(&naive);
         let mut s = 7u32;
         // Stretches of small and of large ranks, so both forms and the
         // switches between them are exercised.
@@ -193,8 +214,9 @@ mod tests {
         }
         assert_eq!(got, want);
         for (&r, &b) in want.iter().zip(&input) {
-            assert_eq!(decode(&mut dec, r), b);
+            assert_eq!(dec.decode(r), b);
+            assert_eq!(dec.front(), b);
         }
-        assert_eq!(dec, naive);
+        assert_eq!(dec.list, naive);
     }
 }

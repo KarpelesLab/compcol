@@ -77,43 +77,6 @@ impl Algorithm for Mtf {
     }
 }
 
-/// The 256-entry move-to-front table.
-///
-/// `table[k]` is the symbol currently at rank `k`; rank 0 is the front.
-/// Starts as the identity permutation, which both directions share so they
-/// stay in lock-step across the whole stream.
-#[derive(Debug, Clone)]
-struct Table {
-    table: [u8; 256],
-}
-
-impl Table {
-    const fn new() -> Self {
-        // `0, 1, …, 255` — built in a const-friendly loop.
-        let mut table = [0u8; 256];
-        let mut i = 0usize;
-        while i < 256 {
-            table[i] = i as u8;
-            i += 1;
-        }
-        Self { table }
-    }
-
-    fn reset(&mut self) {
-        let mut i = 0usize;
-        while i < 256 {
-            self.table[i] = i as u8;
-            i += 1;
-        }
-    }
-
-    /// Decode one byte: return the symbol at `rank` and move it to the front.
-    #[inline(always)]
-    fn decode_byte(&mut self, rank: u8) -> u8 {
-        ops::decode(&mut self.table, rank)
-    }
-}
-
 // ─── encoder ─────────────────────────────────────────────────────────────
 
 /// Streaming MTF-filter encoder.
@@ -168,14 +131,15 @@ impl RawEncoder for Encoder {
 /// Streaming MTF-filter decoder (inverse of [`Encoder`]).
 #[derive(Debug, Clone)]
 pub struct Decoder {
-    table: Table,
+    /// The 256-entry table, starting as the identity; rank 0 is the front.
+    table: ops::DecodeList,
 }
 
 impl Decoder {
     /// Construct a decoder with a fresh identity table.
     pub const fn new() -> Self {
         Self {
-            table: Table::new(),
+            table: ops::DecodeList::IDENTITY,
         }
     }
 }
@@ -189,8 +153,8 @@ impl Default for Decoder {
 impl RawDecoder for Decoder {
     fn raw_decode(&mut self, input: &[u8], output: &mut [u8]) -> Result<RawProgress, Error> {
         let n = input.len().min(output.len());
-        for i in 0..n {
-            output[i] = self.table.decode_byte(input[i]);
+        for (o, &r) in output[..n].iter_mut().zip(&input[..n]) {
+            *o = self.table.decode(r);
         }
         Ok(RawProgress {
             consumed: n,
@@ -208,7 +172,7 @@ impl RawDecoder for Decoder {
     }
 
     fn raw_reset(&mut self) {
-        self.table.reset();
+        self.table = ops::DecodeList::IDENTITY;
     }
 }
 
