@@ -589,18 +589,17 @@ impl Encoder {
 
         while pos < end {
             let abs = (abs_base + pos as u64) as u32;
-            // Splice `pos` into its hash chain; `cand` is the chain head.
-            let cand = if pos + 3 <= wlen {
+            // Record `pos`; `cand` is its chain head, `cand3` the latest
+            // position with the same three-byte hash.
+            let (cand, cand3) = if pos + 3 <= wlen {
                 mf.insert_at(window, pos, abs)
             } else {
-                NIL
+                (NIL, NIL)
             };
 
             let mut cur_len = 0usize;
             let mut cur_dist = 0usize;
-            // A chain head out of reach means the whole chain is, so the
-            // search is skipped outright.
-            if pos + MIN_MATCH <= end && MatchFinder::in_reach(abs, cand) {
+            if pos + MIN_MATCH <= end {
                 // Only a match strictly longer than the pending one helps;
                 // a long-enough pending match quarters the chain budget.
                 let chain = if prev_len > 0 && prev_len >= p.good_match {
@@ -609,7 +608,7 @@ impl Encoder {
                     p.max_chain
                 };
                 (cur_len, cur_dist) =
-                    mf.longest_from(window, pos, abs, cand, prev_len, chain, p.nice_match);
+                    mf.best_match(window, pos, abs, cand, cand3, prev_len, chain, p.nice_match);
             }
 
             if prev_len > 0 {
