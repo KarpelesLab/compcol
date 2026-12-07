@@ -23,15 +23,18 @@
 //! copy.
 
 macro_rules! crc_impl {
-    ($name:ident, $ty:ty, $poly:expr, $fold:ident, $braids:expr) => {
+    ($name:ident, $ty:ty, $poly:expr, $fold:ident, $braid_fold:ident, $width:expr, $braids:expr) => {
         /// Independent lanes of the braided loop (what measured fastest:
         /// the 32-bit fold is lighter, so more lanes keep the loads busy).
         const BRAIDS: usize = $braids;
 
+        /// Bytes of a lane's block in the braided loop.
+        const WIDTH: usize = $width;
+
         /// `t[k][b]`: the register after feeding byte `b`, then `N - 1 - k`
-        /// zero bytes, to a zero register (`k < 8`, `N >= 8`): byte `k` of
-        /// a word carried to `N` bytes past the word's start.
-        const fn slices<const N: usize>() -> [[$ty; 256]; 8] {
+        /// zero bytes, to a zero register (`k < K`, `N >= K`): byte `k` of
+        /// a `K`-byte block carried to `N` bytes past the block's start.
+        const fn slices<const N: usize, const K: usize>() -> [[$ty; 256]; K] {
             let mut byte = [0 as $ty; 256];
             let mut i = 0usize;
             while i < 256 {
@@ -44,12 +47,12 @@ macro_rules! crc_impl {
                 byte[i] = c;
                 i += 1;
             }
-            let mut t = [[0 as $ty; 256]; 8];
+            let mut t = [[0 as $ty; 256]; K];
             // `cur`: the byte table followed by `n` zero bytes.
             let mut cur = byte;
             let mut n = 0usize;
             while n < N {
-                if n + 8 >= N {
+                if n + K >= N {
                     t[N - 1 - n] = cur;
                 }
                 let mut j = 0usize;
@@ -64,10 +67,10 @@ macro_rules! crc_impl {
         }
 
         /// Folds a word into the register (to its end).
-        static STEP: [[$ty; 256]; 8] = slices::<8>();
-        /// Folds a lane's word into the lane's register, carried to the
-        /// lane's next word.
-        static BRAID: [[$ty; 256]; 8] = slices::<{ 8 * BRAIDS }>();
+        static STEP: [[$ty; 256]; 8] = slices::<8, 8>();
+        /// Folds a lane's block into the lane's register, carried to the
+        /// lane's next block.
+        static BRAID: [[$ty; 256]; WIDTH] = slices::<{ WIDTH * BRAIDS }, WIDTH>();
 
         #[derive(Clone, Copy)]
         pub(in crate::xz) struct $name {
@@ -82,22 +85,26 @@ macro_rules! crc_impl {
             pub(in crate::xz) fn update(&mut self, mut data: &[u8]) {
                 let mut s = self.state;
                 // Two rounds at least, so that the braided loop runs.
-                let (rounds, rest) = data.as_chunks::<{ 8 * BRAIDS }>();
+                let (rounds, rest) = data.as_chunks::<{ WIDTH * BRAIDS }>();
                 if rounds.len() >= 2
                     && let Some((last, rounds)) = rounds.split_last()
                 {
                     let mut lanes = [0 as $ty; BRAIDS];
                     lanes[0] = s;
                     for round in rounds {
-                        let (words, _) = round.as_chunks::<8>();
-                        for (lane, word) in lanes.iter_mut().zip(words) {
-                            *lane = $fold(&BRAID, *lane, word);
+                        let (blocks, _) = round.as_chunks::<WIDTH>();
+                        for (lane, block) in lanes.iter_mut().zip(blocks) {
+                            *lane = $braid_fold(&BRAID, *lane, block);
                         }
                     }
                     s = 0;
-                    let (words, _) = last.as_chunks::<8>();
-                    for (lane, word) in lanes.iter().zip(words) {
-                        s = $fold(&STEP, s ^ lane, word);
+                    let (blocks, _) = last.as_chunks::<WIDTH>();
+                    for (lane, block) in lanes.iter().zip(blocks) {
+                        s ^= lane;
+                        let (words, _) = block.as_chunks::<8>();
+                        for w in words {
+                            s = $fold(&STEP, s, w);
+                        }
                     }
                     data = rest;
                 }
@@ -150,14 +157,40 @@ fn fold64(t: &[[u64; 256]; 8], s: u64, c: &[u8; 8]) -> u64 {
         ^ t[7][(x >> 56) as usize]
 }
 
+/// [`fold64`] for a 16-byte block: the register mixes with the first
+/// eight bytes only, the other eight index their tables straight from
+/// memory. That is one lookup per byte either way, but half the bytes need
+/// no extracting from a register, which is what bounds the loop.
+#[inline(always)]
+fn fold64x16(t: &[[u64; 256]; 16], s: u64, c: &[u8; 16]) -> u64 {
+    let hi = (t[8][c[8] as usize] ^ t[9][c[9] as usize])
+        ^ (t[10][c[10] as usize] ^ t[11][c[11] as usize])
+        ^ ((t[12][c[12] as usize] ^ t[13][c[13] as usize])
+            ^ (t[14][c[14] as usize] ^ t[15][c[15] as usize]));
+    let x = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) ^ s;
+    let lo = (t[0][(x & 0xFF) as usize] ^ t[1][((x >> 8) & 0xFF) as usize])
+        ^ (t[2][((x >> 16) & 0xFF) as usize] ^ t[3][((x >> 24) & 0xFF) as usize])
+        ^ ((t[4][((x >> 32) & 0xFF) as usize] ^ t[5][((x >> 40) & 0xFF) as usize])
+            ^ (t[6][((x >> 48) & 0xFF) as usize] ^ t[7][(x >> 56) as usize]));
+    hi ^ lo
+}
+
 mod c32 {
     use super::fold32;
-    crc_impl!(Crc32, u32, 0xEDB8_8320u32, fold32, 6);
+    crc_impl!(Crc32, u32, 0xEDB8_8320u32, fold32, fold32, 8, 6);
 }
 
 mod c64 {
-    use super::fold64;
-    crc_impl!(Crc64, u64, 0xC96C_5795_D787_0F42u64, fold64, 4);
+    use super::{fold64, fold64x16};
+    crc_impl!(
+        Crc64,
+        u64,
+        0xC96C_5795_D787_0F42u64,
+        fold64,
+        fold64x16,
+        16,
+        3
+    );
 }
 
 pub(super) use c32::Crc32;
