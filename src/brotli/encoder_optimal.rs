@@ -301,7 +301,9 @@ pub(crate) struct ParseTables {
     nodes: Vec<Node>,
     /// `n + 1` DP nodes: the cheapest way to each position whose last
     /// command ends there (with a copy), which a command may start from
-    /// even where going on with literals costs less.
+    /// even where going on with literals costs less (only when copies are
+    /// tried from several command starts, [`ParseOptions::starts`]; else
+    /// `nodes` serve).
     cnodes: Vec<Node>,
     /// The four last distances (most recent first) after the command of
     /// each position's `cnodes` node, as the decoder would have them
@@ -519,8 +521,11 @@ pub(crate) fn optimal_parse(
 
     tables.nodes.clear();
     tables.nodes.resize(n + 1, Node::INF);
+    let split = opts.starts > 1;
     tables.cnodes.clear();
-    tables.cnodes.resize(n + 1, Node::INF);
+    if split {
+        tables.cnodes.resize(n + 1, Node::INF);
+    }
     tables.rings.clear();
     tables.rings.resize(n + 1, [0; 4]);
     tables.lit_prefix.clear();
@@ -536,18 +541,17 @@ pub(crate) fn optimal_parse(
         _ => (CostModel::estimate(payload), iterations.max(1)),
     };
     for iter in 0..passes {
-        forward_dp(data, start, max_dist, tables, ring_start, &model, opts);
+        if split {
+            forward_dp::<true>(data, start, max_dist, tables, ring_start, &model, opts);
+        } else {
+            forward_dp::<false>(data, start, max_dist, tables, ring_start, &model, opts);
+        }
         if !tables.nodes[n].cost.is_finite() {
             cmds.clear();
             return;
         }
-        let h = histogram_path(
-            payload,
-            &tables.nodes,
-            &tables.cnodes,
-            &tables.dict,
-            ring_start,
-        );
+        let cnodes = if split { &tables.cnodes } else { &tables.nodes };
+        let h = histogram_path(payload, &tables.nodes, cnodes, &tables.dict, ring_start);
         if iter + 1 == passes {
             tables.prev_hist = Some(Box::new(h));
             break;
@@ -555,10 +559,11 @@ pub(crate) fn optimal_parse(
         model = CostModel::from_hist(&h.0, &h.1, &h.2);
     }
 
+    let cnodes = if split { &tables.cnodes } else { &tables.nodes };
     emit_path(
         payload,
         &tables.nodes,
-        &tables.cnodes,
+        cnodes,
         &tables.dict,
         cmds,
         insert_pool,
@@ -752,8 +757,11 @@ fn dict_candidate(
 }
 
 /// One forward DP pass: fill `nodes[1..=n]` with least-cost arrivals,
-/// using the precomputed candidates.
-fn forward_dp(
+/// using the precomputed candidates; with `SPLIT`, also `cnodes[1..=n]`
+/// with the copy-end ones, and copies are tried from several command
+/// starts (see [`StartQueue`]).
+#[inline(never)]
+fn forward_dp<const SPLIT: bool>(
     data: &[u8],
     start: usize,
     max_dist: usize,
@@ -780,11 +788,22 @@ fn forward_dp(
         cost: 0.0,
         ..Node::INF
     };
-    let cnodes = &mut cnodes[..=n];
-    cnodes.fill(Node::INF);
+    let cnodes: &mut [Node] = if SPLIT {
+        let c = &mut cnodes[..=n];
+        c.fill(Node::INF);
+        c
+    } else {
+        &mut []
+    };
+    // Where copies arrive.
+    macro_rules! copy_ends {
+        () => {
+            if SPLIT { &mut *cnodes } else { &mut *nodes }
+        };
+    }
     rings[0] = core::array::from_fn(|k| ring_start.nth_last((k + 1) as u32));
     let mut queue = StartQueue::new(opts.starts);
-    if opts.starts > 1 {
+    if SPLIT {
         let mut acc = 0.0f64;
         for (lp, &b) in lit_prefix[1..=n].iter_mut().zip(payload) {
             acc += model.lit.get(b as usize) as f64;
@@ -810,23 +829,25 @@ fn forward_dp(
     let mut next_dict = 0;
     for p in 0..n {
         // The cheapest way here: a command ending here, or literals.
-        let c = cnodes[p];
+        let c = if SPLIT { cnodes[p] } else { nodes[p] };
         if c.cost.is_finite() {
             // The ring after that command: that where it started, with the
             // distance of its copy pushed (unless it is a dictionary word,
-            // or repeats the last distance: short code 0).
+            // or repeats the last distance: short code 0). (Without `SPLIT`
+            // the way here may end with literals: the ring is that where
+            // they started.)
             let from = p - c.copy_len() as usize - c.insert_len as usize;
             let r = rings[from];
-            rings[p] = if c.is_dict() || c.dist as i32 == r[0] {
+            rings[p] = if c.copy == 0 || c.is_dict() || c.dist as i32 == r[0] {
                 r
             } else {
                 [c.dist as i32, r[0], r[1], r[2]]
             };
-            if opts.starts > 1 {
+            if SPLIT {
                 queue.push(c.cost as f64 - lit_prefix[p], p as u32);
-            }
-            if c.cost <= nodes[p].cost {
-                nodes[p] = c;
+                if c.cost <= nodes[p].cost {
+                    nodes[p] = c;
+                }
             }
         }
         let here = nodes[p];
@@ -943,7 +964,7 @@ fn forward_dp(
                     (copy_start_cost + rep_dist_cost[k], len_cost)
                 };
                 relax_lens(
-                    cnodes,
+                    copy_ends!(),
                     p,
                     first,
                     maxl,
@@ -955,7 +976,7 @@ fn forward_dp(
             }
 
             // Copies at the distances of the rings of other command starts.
-            for &(costdiff, from) in &queue.q[..queue.len] {
+            for &(costdiff, from) in &queue.q[..if SPLIT { queue.len } else { 0 }] {
                 let from = from as usize;
                 let r = rings[from];
                 if from == cmd_start || r == slots {
@@ -986,7 +1007,7 @@ fn forward_dp(
                     } else {
                         (base + rep_dist_cost[k], model.len_cost(ic))
                     };
-                    relax_lens(cnodes, p, first, len, b, lc, ins, d as u32);
+                    relax_lens(copy_ends!(), p, first, len, b, lc, ins, d as u32);
                 }
             }
 
@@ -1015,7 +1036,7 @@ fn forward_dp(
                             continue;
                         }
                         relax_lens(
-                            cnodes,
+                            copy_ends!(),
                             p,
                             first,
                             len,
@@ -1071,7 +1092,16 @@ fn forward_dp(
                     dist_cost = dist_cost.min(model.dist.get(sc as usize));
                 }
                 let base = copy_start_cost + dist_cost;
-                relax_lens(cnodes, p, first, maxl, base, len_cost, insert_len, c.dist);
+                relax_lens(
+                    copy_ends!(),
+                    p,
+                    first,
+                    maxl,
+                    base,
+                    len_cost,
+                    insert_len,
+                    c.dist,
+                );
             }
         }
 
@@ -1090,7 +1120,7 @@ fn forward_dp(
                     dc.dcode as u32,
                     dc.dextra_bits as u32,
                 );
-            let nd = &mut cnodes[dest];
+            let nd = &mut copy_ends!()[dest];
             if cost < nd.cost {
                 *nd = Node {
                     cost,
@@ -1101,7 +1131,7 @@ fn forward_dp(
             }
         }
     }
-    if cnodes[n].cost <= nodes[n].cost {
+    if SPLIT && cnodes[n].cost <= nodes[n].cost {
         nodes[n] = cnodes[n];
     }
 }
@@ -1154,7 +1184,7 @@ fn ring_short_code(slots: &[i32; 4], dist: u32) -> Option<u32> {
 /// distance `dist`, costing `base` plus the length's part: `len_cost[len]`
 /// ([`CostModel::len_cost`]) below [`LONG_COPY`].
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn relax_lens(
     nodes: &mut [Node],
     p: usize,

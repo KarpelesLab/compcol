@@ -157,6 +157,12 @@ struct LevelParams {
     /// Command starts the optimal parse tries copies at ring distances
     /// from (see `encoder_optimal::ParseOptions::starts`).
     starts: usize,
+    /// Whether the optimal parse looks for dictionary words upper-cased
+    /// whole or cut short too.
+    full_dict: bool,
+    /// How far back the optimal parse looks for copies of 2 and 3 bytes on
+    /// machine code (0: not at all).
+    short_back: usize,
 }
 
 impl LevelParams {
@@ -231,6 +237,8 @@ impl LevelParams {
             near_reps: q >= 11,
             take_whole: if q <= 9 { 160 } else { 256 },
             starts: if q >= 11 { 3 } else { 1 },
+            full_dict: q >= 10,
+            short_back: if q >= 10 { 64 } else { 0 },
         }
     }
 }
@@ -2430,8 +2438,8 @@ fn parse_commands(
                 near_reps: level.near_reps,
                 take_whole: level.take_whole,
                 starts: level.starts,
-                full_dict: level.opt_passes >= 3,
-                short_back: if level.opt_passes >= 3 { 64 } else { 0 },
+                full_dict: level.full_dict,
+                short_back: level.short_back,
             },
             cmds,
             insert_pool,
