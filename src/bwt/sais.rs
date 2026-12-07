@@ -255,6 +255,19 @@ impl Sym for u32 {
     }
 }
 
+/// 64 flag bytes (each 0 or 1) as the bits of a word, byte `k` to bit
+/// `k`. The multiply gathers a group's eight flags into its top byte:
+/// flag `i` (bit `8 i`) times the constant's bit `7 (7 - i)` lands on
+/// bit `56 + i`, and no other product reaches the top byte or carries.
+#[inline(always)]
+fn pack_flags(f: &[u8; 64]) -> u64 {
+    let mut r = 0u64;
+    for (i, c) in f.as_chunks::<8>().0.iter().enumerate() {
+        r |= (u64::from_le_bytes(*c).wrapping_mul(0x0102_0408_1020_4080) >> 56) << (8 * i);
+    }
+    r
+}
+
 /// S/L suffix types, one bit per position (set = S-type).
 struct Types(Vec<u64>);
 
@@ -262,26 +275,55 @@ impl Types {
     /// Types of the suffixes of `t` (`n >= 1`). The last suffix is
     /// L-type (the sentinel follows). Built a word at a time, from the
     /// end.
+    ///
+    /// Suffix `k` is S-type if `t[k] < t[k + 1]`, L-type if `t[k] >
+    /// t[k + 1]`, and of the type of suffix `k + 1` if they are equal:
+    /// a carry chain running down the positions, which "less" sets,
+    /// "equal" passes on and "greater" stops. With the word's bits
+    /// reversed it runs upwards, as an addition's carries do, so one
+    /// add resolves a whole word instead of a dependent step per byte.
     fn new<T: Sym>(t: &[T], mut bits: Vec<u64>) -> Self {
         let n = t.len();
-        // Every word is written below (`bits[0]` last).
         bits.clear();
         bits.resize(n.div_ceil(64), 0);
-        let mut next_s = false;
-        let mut next_c = t[n - 1].ix();
-        let mut i = n - 1;
-        while i > 0 {
-            let w = (i - 1) >> 6;
+        // Type of the first suffix of the word above (the last suffix,
+        // and anything past it, is L-type).
+        let mut carry = 0u64;
+        for (w, word) in bits.iter_mut().enumerate().rev() {
             let lo = w << 6;
-            let mut word = 0u64;
-            for k in (lo..i).rev() {
-                let c = t[k].ix();
-                next_s = c < next_c || (c == next_c && next_s);
-                word |= u64::from(next_s) << (k - lo);
-                next_c = c;
+            let (mut lt, mut eq) = (0u64, 0u64);
+            if lo + 64 < n {
+                // One flag byte per position (a loop the compiler can
+                // vectorise), then packed eight at a time.
+                let s = &t[lo..lo + 65];
+                let (mut ltb, mut eqb) = ([0u8; 64], [0u8; 64]);
+                for k in 0..64 {
+                    let (x, y) = (s[k].ix(), s[k + 1].ix());
+                    ltb[k] = u8::from(x < y);
+                    eqb[k] = u8::from(x == y);
+                }
+                lt = pack_flags(&ltb);
+                eq = pack_flags(&eqb);
+            } else {
+                for k in lo..n - 1 {
+                    let (x, y) = (t[k].ix(), t[k + 1].ix());
+                    lt |= u64::from(x < y) << (k - lo);
+                    eq |= u64::from(x == y) << (k - lo);
+                }
             }
-            bits[w] = word;
-            i = lo;
+            // Reversed, bit `j` is position `lo + 63 - j`: an add of
+            // `lt | eq` and `lt` generates a carry out of each "less"
+            // bit, passes one through each "equal" bit and absorbs it
+            // at each "greater" bit.
+            let (g, p) = (lt.reverse_bits(), eq.reverse_bits());
+            let a = g | p;
+            let (sum, c1) = a.overflowing_add(g);
+            let (sum, c2) = sum.overflowing_add(carry);
+            // Carries into each bit; the type is the carry out of it.
+            let into = sum ^ a ^ g;
+            let s = (into >> 1) | (u64::from(c1 | c2) << 63);
+            *word = s.reverse_bits();
+            carry = *word & 1;
         }
         Types(bits)
     }
@@ -1183,6 +1225,34 @@ mod tests {
                 sais(&w[..n], &mut sa, 256, None);
                 let t2 = t0.elapsed();
                 println!("{f} n={n} direct={t1:?} sais={t2:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn types_match_naive() {
+        let mut s = 0x2545_f491u32;
+        for n in (1..200).chain([255, 256, 257, 1000]) {
+            for alpha in [1u32, 2, 3, 256] {
+                let t: Vec<u8> = (0..n)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        ((s >> 16) % alpha) as u8
+                    })
+                    .collect();
+                let ty = Types::new(&t, vec![7; 3]);
+                let mut want = vec![false; n];
+                for k in (0..n.saturating_sub(1)).rev() {
+                    want[k] = t[k] < t[k + 1] || (t[k] == t[k + 1] && want[k + 1]);
+                }
+                assert!((0..n).all(|k| ty.s(k) == want[k]), "types of {t:?}");
+                // Nothing past the end.
+                assert_eq!(ty.0.len(), n.div_ceil(64));
+                if n % 64 != 0 {
+                    assert_eq!(ty.0[n / 64] >> (n % 64), 0);
+                }
+                let t32: Vec<u32> = t.iter().map(|&b| u32::from(b) * 1000).collect();
+                assert!(Types::new(&t32, Vec::new()).0 == ty.0);
             }
         }
     }
