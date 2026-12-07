@@ -231,42 +231,15 @@ fn for_each_copy_code(lo: usize, hi: usize, mut f: impl FnMut(u32, usize, usize)
     }
 }
 
-/// Recover the four most-recent distances reaching `pos` (decoder ring
-/// order; `out[0]` most recent) by following the chosen back-pointers.
-/// Dictionary refs and literal-only steps do not push the ring.
-fn dist_ring_at(nodes: &[Node], mut pos: usize, out: &mut [u32; 4]) {
-    *out = [0; 4];
-    let mut filled = 0usize;
-    let mut guard = 0;
-    while pos > 0 && filled < 4 && guard < 256 {
-        let n = nodes[pos];
-        let copy_len = n.copy_len();
-        if copy_len == 0 && n.insert_len == 0 {
-            break;
-        }
-        let back = copy_len as usize + n.insert_len as usize;
-        if !n.is_dict() && copy_len != 0 && n.dist != 0 {
-            // Skip duplicates of the most recent (code-0 reuse does not
-            // push a fresh ring entry).
-            if filled == 0 || out[filled - 1] != n.dist {
-                out[filled] = n.dist;
-                filled += 1;
-            }
-        }
-        if back == 0 || back > pos {
-            break;
-        }
-        pos -= back;
-        guard += 1;
-    }
-}
-
 /// The optimal parse's tables for one meta-block, kept from one block to
 /// the next so that their memory is reused.
 #[derive(Default)]
 pub(crate) struct ParseTables {
     /// `n + 1` DP nodes.
     nodes: Vec<Node>,
+    /// The four last distances (most recent first) of the path to each
+    /// node, as the decoder would have them there.
+    rings: Vec<[i32; 4]>,
     /// The explicit match candidates of every position, in position order.
     cand: Vec<Cand>,
     /// `cand[cand_off[p]..cand_off[p + 1]]` are position `p`'s.
@@ -353,6 +326,8 @@ pub(crate) fn optimal_parse(
     let mut model = CostModel::estimate(payload);
     tables.nodes.clear();
     tables.nodes.resize(n + 1, Node::INF);
+    tables.rings.clear();
+    tables.rings.resize(n + 1, [0; 4]);
 
     let passes = iterations.max(1);
     for iter in 0..passes {
@@ -467,6 +442,7 @@ fn forward_dp(
     let n = payload.len();
     let ParseTables {
         nodes,
+        rings,
         cand,
         cand_off,
         dict,
@@ -485,7 +461,6 @@ fn forward_dp(
     let mut order = [0usize, 1, 2, 3];
     order.sort_by(|&a, &b| rep_dist_cost[a].total_cmp(&rep_dist_cost[b]));
 
-    let mut ring4 = [0u32; 4];
     // Positions before this lie inside a long copy taken whole (see
     // `LONG_COPY`): only the literal step is relaxed there.
     let mut skip_copies_until = 0usize;
@@ -494,6 +469,21 @@ fn forward_dp(
         if !here.cost.is_finite() {
             continue;
         }
+        // The ring here: that where the last command started, with the
+        // distance of its copy pushed (unless it is a dictionary word, or
+        // repeats the last distance: short code 0).
+        let slots = if p == 0 {
+            core::array::from_fn(|k| ring_start.nth_last((k + 1) as u32))
+        } else {
+            let from = p - here.copy_len() as usize - here.insert_len as usize;
+            let r = rings[from];
+            if here.copy == 0 || here.is_dict() || here.dist as i32 == r[0] {
+                r
+            } else {
+                [here.dist as i32, r[0], r[1], r[2]]
+            }
+        };
+        rings[p] = slots;
 
         // The running literal-run length entering position `p` is the
         // accumulated insert for the *next* command. A copy-end node
@@ -527,17 +517,6 @@ fn forward_dp(
 
         // (b) Copy transitions.
         if p + MIN_MATCH <= n {
-            dist_ring_at(nodes, p, &mut ring4);
-            // The ring as the decoder would have it here: the distances of
-            // the path, then those of the block start.
-            let slots: [i32; 4] = core::array::from_fn(|k| {
-                if ring4[k] != 0 {
-                    ring4[k] as i32
-                } else {
-                    ring_start.nth_last((k + 1) as u32)
-                }
-            });
-
             // Repeat-distance match lengths, and whether any copy from
             // here (repeat or explicit) reaches `LONG_COPY`.
             let mut rep_len = [0usize; 4];
@@ -636,15 +615,16 @@ fn forward_dp(
                 if maxl <= dominated {
                     continue;
                 }
+                // What the distance costs: its code and extra bits, or the
+                // short code.
+                let mut dist_cost = model.dist.get(dcode as usize) + ndb as f32;
+                if let Some(sc) = short {
+                    dist_cost = dist_cost.min(model.dist.get(sc as usize));
+                }
+                let base = copy_start_cost + dist_cost;
+                let ic = &model.ic[ins_code as usize];
                 for_each_copy_code(first, maxl, |code, lo, hi| {
-                    let full = command_cost(model, ins_code, code, dcode, ndb);
-                    let cost = match short {
-                        Some(sc) => {
-                            let rep = repeat_command_cost(model, ins_code, code, sc);
-                            copy_start_cost + full.min(rep)
-                        }
-                        None => copy_start_cost + full,
-                    };
+                    let cost = base + ic[code as usize];
                     relax_band(nodes, p, lo, hi, cost, insert_len, c.dist);
                 });
             }
