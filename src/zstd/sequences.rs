@@ -21,9 +21,11 @@ use alloc::vec::Vec;
 
 use crate::error::Error;
 use crate::huff0::bitreader::BackBits;
-use crate::zstd::fse::{
-    FseTable, decode_fse_table, default_ll_table, default_ml_table, default_of_table,
+use crate::zstd::encoder_fse::{
+    DEFAULT_LL_ACCURACY_LOG, DEFAULT_LL_COUNTS, DEFAULT_ML_ACCURACY_LOG, DEFAULT_ML_COUNTS,
+    DEFAULT_OF_ACCURACY_LOG, DEFAULT_OF_COUNTS,
 };
+use crate::zstd::fse::read_counts;
 
 /// Largest FSE table a sequence section can carry: accuracy log 9.
 const TABLE_CAP: usize = 512;
@@ -110,18 +112,86 @@ impl SeqTables {
         }
     }
 
-    /// Build slot `k` from a decoded FSE table for the field `kind`.
-    fn fill(&mut self, k: usize, t: &FseTable, kind: TableKind) -> Result<(), Error> {
-        if t.entries.len() > TABLE_CAP {
+    /// Build slot `k` for the field `kind` from the normalized `counts` of
+    /// its symbols (`-1` for "less than 1") with accuracy log
+    /// `accuracy_log` (RFC 8878 §4.1.1): the symbols are spread over the
+    /// states, and each state gets the FSE transition plus its symbol's
+    /// base value and extra-bit count.
+    fn build(
+        &mut self,
+        k: usize,
+        counts: &[i16],
+        accuracy_log: u8,
+        kind: TableKind,
+    ) -> Result<(), Error> {
+        let codes = kind.codes();
+        if accuracy_log > 9 || counts.len() > codes.len() {
             return Err(Error::Corrupt);
         }
-        let start = k * TABLE_CAP;
-        let slot = &mut self.entries[start..start + TABLE_CAP];
-        for (e, fe) in slot.iter_mut().zip(&t.entries) {
-            let (base, extra) = kind.base_extra(fe.symbol)?;
-            *e = SeqEntry::new(base, extra, fe.num_bits, fe.base_state + start as u16);
+        let size = 1usize << accuracy_log;
+        let mask = size - 1;
+        // Per symbol, the "next" counter of the transitions below. A
+        // "less-than-1" symbol has one state, which reads `accuracy_log`
+        // bits from base 0: what a counter of 1 gives.
+        let mut next = [0u16; 256];
+        // The symbols in state order. "Less-than-1" symbols take the last
+        // states, one each, from the end down.
+        let mut symbol_at = [0u8; TABLE_CAP];
+        let mut high = size;
+        let mut sum = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            if c == -1 {
+                high = high.checked_sub(1).ok_or(Error::Corrupt)?;
+                symbol_at[high] = sym as u8;
+                next[sym] = 1;
+                sum += 1;
+            } else {
+                let c = u16::try_from(c).map_err(|_| Error::Corrupt)?;
+                next[sym] = c;
+                sum += usize::from(c);
+            }
         }
-        self.log[k] = t.accuracy_log;
+        // The counts must fill the table exactly, which also keeps the
+        // spreading walk finite.
+        if sum != size {
+            return Err(Error::Corrupt);
+        }
+        // The other symbols are spread by a fixed step modulo the size,
+        // skipping the states at or above `high`.
+        let step = (size >> 1) + (size >> 3) + 3;
+        let mut pos = 0usize;
+        for (sym, &c) in counts.iter().enumerate() {
+            for _ in 0..c.max(0) {
+                symbol_at[pos] = sym as u8;
+                pos = (pos + step) & mask;
+                while pos >= high {
+                    pos = (pos + step) & mask;
+                }
+            }
+        }
+        // Each state of a symbol, in state order, takes the next value of
+        // its counter `n` (from `count` to `2 * count - 1`): it reads
+        // `accuracy_log - floor(log2(n))` bits on top of `(n << bits) -
+        // size`.
+        let mut proto = [SeqEntry::default(); 64];
+        for (p, &(base, extra)) in proto.iter_mut().zip(codes) {
+            *p = SeqEntry::new(base, extra as u8, 0, 0);
+        }
+        let start = k * TABLE_CAP;
+        let slot = &mut self.entries[start..start + size];
+        for (e, &sym) in slot.iter_mut().zip(&symbol_at[..size]) {
+            let n = u32::from(next[usize::from(sym)]);
+            next[usize::from(sym)] = n as u16 + 1;
+            // `n >= 1`: the fallback is never taken.
+            let nb = u32::from(accuracy_log) - n.checked_ilog2().unwrap_or(0);
+            let state = (n << nb) as usize - size + start;
+            *e = SeqEntry {
+                nb: nb as u8,
+                next: state as u16,
+                ..proto[usize::from(sym) & 63]
+            };
+        }
+        self.log[k] = accuracy_log;
         Ok(())
     }
 
@@ -151,9 +221,24 @@ impl SeqTables {
 /// The three predefined distributions, built once per decoder.
 fn default_tables() -> Result<Box<SeqTables>, Error> {
     let mut t = Box::new(SeqTables::new());
-    t.fill(0, &default_ll_table(), TableKind::LiteralLength)?;
-    t.fill(1, &default_of_table(), TableKind::Offset)?;
-    t.fill(2, &default_ml_table(), TableKind::MatchLength)?;
+    t.build(
+        0,
+        &DEFAULT_LL_COUNTS,
+        DEFAULT_LL_ACCURACY_LOG,
+        TableKind::LiteralLength,
+    )?;
+    t.build(
+        1,
+        &DEFAULT_OF_COUNTS,
+        DEFAULT_OF_ACCURACY_LOG,
+        TableKind::Offset,
+    )?;
+    t.build(
+        2,
+        &DEFAULT_ML_COUNTS,
+        DEFAULT_ML_ACCURACY_LOG,
+        TableKind::MatchLength,
+    )?;
     Ok(t)
 }
 
@@ -256,8 +341,8 @@ fn read_header<'a>(data: &'a [u8], state: &mut SequencesState) -> Result<(u32, &
                     TableKind::Offset => (8, 31u16),
                     TableKind::MatchLength => (9, 52u16),
                 };
-                let (t, consumed) = decode_fse_table(rest, max_al, max_sym)?;
-                table.fill(i, &t, kind)?;
+                let (n, consumed) = read_counts(rest, max_al, max_sym)?;
+                table.build(i, n.counts(), n.accuracy_log, kind)?;
                 cur += consumed;
             }
             _ => {
@@ -974,6 +1059,15 @@ enum TableKind {
 }
 
 impl TableKind {
+    /// `(base, extra_bits)` of every code of this field.
+    fn codes(self) -> &'static [(u32, u32)] {
+        match self {
+            TableKind::LiteralLength => &LL_BASE_EXTRA,
+            TableKind::MatchLength => &ML_BASE_EXTRA,
+            TableKind::Offset => &OF_BASE_EXTRA,
+        }
+    }
+
     /// `(base, extra_bits)` of `code` for this field.
     fn base_extra(self, code: u16) -> Result<(u32, u8), Error> {
         let (base, extra) = match self {
@@ -1035,6 +1129,18 @@ const LL_BASE_EXTRA: [(u32, u32); 36] = [
     (32768, 15),
     (65536, 16),
 ];
+
+/// Offset code → (base, extra_bits): `(1 << code, code)`. The spec caps
+/// offset codes at 31.
+const OF_BASE_EXTRA: [(u32, u32); 32] = {
+    let mut t = [(0, 0); 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = (1 << i, i as u32);
+        i += 1;
+    }
+    t
+};
 
 /// Match-length code → (base, extra_bits). From the zstd reference tables.
 const ML_BASE_EXTRA: [(u32, u32); 53] = [
@@ -1252,4 +1358,79 @@ pub fn execute_sequences_into(
     let trailing = literals.len() - lit_pos;
     out[pos..pos + trailing].copy_from_slice(&literals[lit_pos..]);
     pos + trailing
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zstd::fse::FseTable;
+    use alloc::vec::Vec;
+
+    /// `SeqTables::build` against the generic FSE table construction, over
+    /// random distributions with and without "less-than-1" symbols.
+    #[test]
+    fn build_matches_generic_fse_tables() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let kinds = [
+            (TableKind::LiteralLength, 36usize, 9u8),
+            (TableKind::Offset, 32, 8),
+            (TableKind::MatchLength, 53, 9),
+        ];
+        let mut compared = 0;
+        for round in 0..3000 {
+            let (kind, n_codes, max_al) = kinds[round % 3];
+            let al = 5 + (next() % u64::from(max_al - 4)) as u8;
+            let n = 1 + (next() % n_codes as u64) as usize;
+            // Hand out `1 << al` points: some symbols at -1 (one point),
+            // some at zero, the rest random.
+            let mut counts: Vec<i16> = alloc::vec![0; n];
+            let mut left = 1i32 << al;
+            for c in counts.iter_mut() {
+                if left == 0 {
+                    break;
+                }
+                *c = match next() % 4 {
+                    0 => -1,
+                    1 => 0,
+                    _ => (next() % (left as u64).min(40)) as i16,
+                };
+                left -= i32::from(c.abs());
+            }
+            let last = counts.iter().rposition(|&c| c > 0).unwrap_or(0);
+            counts[last] = (i32::from(counts[last].max(0)) + left) as i16;
+            if counts[last] == 0 {
+                continue;
+            }
+            let mut t = SeqTables::new();
+            let built = t.build(1, &counts, al, kind);
+            let Ok(fse) = FseTable::from_normalized(&counts, al) else {
+                assert!(built.is_err(), "round {round}");
+                continue;
+            };
+            built.unwrap();
+            compared += 1;
+            assert_eq!(t.log[1], al);
+            for (i, fe) in fse.entries.iter().enumerate() {
+                let (base, extra) = kind.base_extra(fe.symbol).unwrap();
+                let e = t.entries[TABLE_CAP + i];
+                assert_eq!(
+                    (e.base, e.extra, e.nb, usize::from(e.next)),
+                    (
+                        base,
+                        extra,
+                        fe.num_bits,
+                        TABLE_CAP + usize::from(fe.base_state)
+                    ),
+                    "round {round} state {i}"
+                );
+            }
+        }
+        assert!(compared > 2000, "{compared}");
+    }
 }

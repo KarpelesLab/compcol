@@ -12,7 +12,6 @@
 //!
 //! Encoding is not implemented (encoder remains Raw_Block-only).
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
@@ -136,144 +135,117 @@ impl FseTable {
     }
 }
 
-/// Decode the standard "FSE_Table" preamble that precedes any FSE-compressed
-/// data block (§4.1.1).
+/// Most symbols an FSE table header can describe here (the largest
+/// alphabet, match lengths, has 53).
+pub const MAX_FSE_SYMBOLS: usize = 64;
+
+/// Normalized counts read from an FSE table header by [`read_counts`].
+pub struct NormCounts {
+    /// `counts[..symbols]` are the symbols' counts, `-1` for the
+    /// "less-than-1" probability; the sum (with `-1` as 1) is
+    /// `1 << accuracy_log`.
+    pub counts: [i16; MAX_FSE_SYMBOLS],
+    pub symbols: usize,
+    pub accuracy_log: u8,
+}
+
+impl NormCounts {
+    /// The counts of the symbols the header described.
+    pub fn counts(&self) -> &[i16] {
+        &self.counts[..self.symbols]
+    }
+}
+
+/// Read the standard "FSE_Table" preamble (RFC 8878 §4.1.1) at the start of
+/// `data`: its accuracy log (at most `max_accuracy_log`) and the normalized
+/// counts of symbols `0..=max_symbol` (`max_symbol < MAX_FSE_SYMBOLS`).
+/// Returns them with the number of bytes the header takes (it is padded to
+/// a whole byte). Bits past the end of `data` read as zeros; the caller
+/// checks the byte count against what it has.
 ///
-/// Returns `(table, bits_consumed)`. The caller is responsible for byte-aligning
-/// any subsequent reads (the spec pads to the next byte after the table).
-///
-/// `data` is the byte slice starting at the FSE header. The decoder reads
-/// forward, MSB-LSB-bitstream style (LSB-first bit accumulator over the bytes).
-pub fn decode_fse_table(
+/// The header is a forward, LSB-first bit stream.
+pub fn read_counts(
     data: &[u8],
     max_accuracy_log: u8,
     max_symbol: u16,
-) -> Result<(FseTable, usize), Error> {
-    // The FSE header bit stream is LSB-first, byte-by-byte (RFC 8478 §4.1.1).
-    // We model it with a tiny forward bit reader local to this function.
-    struct FwdBits<'a> {
-        data: &'a [u8],
-        /// Bit cursor: total bits read so far.
-        cursor: usize,
+) -> Result<(NormCounts, usize), Error> {
+    let max_symbol = usize::from(max_symbol);
+    if max_symbol >= MAX_FSE_SYMBOLS {
+        return Err(Error::Corrupt);
     }
-    impl<'a> FwdBits<'a> {
-        fn new(d: &'a [u8]) -> Self {
-            Self { data: d, cursor: 0 }
+    // The 64 bits of `data` from bit `pos` on, zeros past its end.
+    let peek = |pos: usize| -> u64 {
+        let i = pos >> 3;
+        let mut w = [0u8; 8];
+        if let Some(b) = data.get(i..i + 8) {
+            w.copy_from_slice(b);
+        } else if let Some(b) = data.get(i..) {
+            w[..b.len()].copy_from_slice(b);
         }
-        fn peek(&self, n: u32) -> Result<u32, Error> {
-            if n == 0 {
-                return Ok(0);
-            }
-            if n > 24 {
-                return Err(Error::Corrupt);
-            }
-            // We need bits [cursor .. cursor+n), LSB-first per byte.
-            let byte_idx = self.cursor / 8;
-            let bit_idx = self.cursor % 8;
-            // Pull up to 4 bytes into a 32-bit accumulator.
-            let mut acc: u64 = 0;
-            for i in 0..4 {
-                if byte_idx + i < self.data.len() {
-                    acc |= (self.data[byte_idx + i] as u64) << (i * 8);
-                }
-            }
-            let mask = if n == 32 {
-                0xFFFF_FFFFu64
-            } else {
-                (1u64 << n) - 1
-            };
-            Ok(((acc >> bit_idx) & mask) as u32)
-        }
-        fn read(&mut self, n: u32) -> Result<u32, Error> {
-            let v = self.peek(n)?;
-            self.cursor += n as usize;
-            Ok(v)
-        }
-        fn byte_pos(&self) -> usize {
-            self.cursor.div_ceil(8)
-        }
-    }
+        u64::from_le_bytes(w) >> (pos & 7)
+    };
 
-    let mut br = FwdBits::new(data);
-
-    // Accuracy_Log = 5 + raw(4 bits)
-    let raw_al = br.read(4)? as u8;
-    let accuracy_log = raw_al + 5;
+    let mut out = NormCounts {
+        counts: [0; MAX_FSE_SYMBOLS],
+        symbols: 0,
+        accuracy_log: 0,
+    };
+    // Accuracy_Log = 5 + the first 4 bits.
+    let accuracy_log = (peek(0) & 15) as u8 + 5;
     if accuracy_log > max_accuracy_log {
         return Err(Error::Corrupt);
     }
-    let table_size = 1u32 << accuracy_log;
-    let mut remaining: i32 = table_size as i32 + 1;
-    // counts will be sized after we know how far we go; allow up to max_symbol+1
-    let mut counts: Vec<i16> = vec![0; (max_symbol as usize) + 1];
-
-    let mut symbol: usize = 0;
+    let mut pos = 4usize;
+    // The spec's running counter: one more than the probability points
+    // still to hand out.
+    let mut remaining = (1i32 << accuracy_log) + 1;
+    let mut symbol = 0usize;
     let mut previous_is_zero = false;
 
-    while remaining > 1 && symbol <= max_symbol as usize {
+    while remaining > 1 && symbol <= max_symbol {
         if previous_is_zero {
-            // Read 2-bit run-of-zeros.
-            let mut zeros: u32 = 0;
+            // A run of zero-count symbols: 2-bit repeat counts, a 3
+            // meaning another follows.
+            let mut zeros = 0usize;
             loop {
-                let v = br.read(2)?;
+                let v = (peek(pos) & 3) as usize;
+                pos += 2;
                 zeros += v;
                 if v != 3 {
                     break;
                 }
+                if zeros > MAX_FSE_SYMBOLS {
+                    return Err(Error::Corrupt);
+                }
             }
-            // Skip `zeros` symbols (already initialized to 0 in `counts`).
-            symbol += zeros as usize;
-            if symbol > max_symbol as usize + 1 {
+            symbol += zeros;
+            if symbol > max_symbol + 1 {
                 return Err(Error::Corrupt);
             }
             previous_is_zero = false;
             continue;
         }
-
-        // RFC 8478 §4.1.1: variable-width value.
-        //   nbBits   = ceil(log2(remaining + 1))
-        //   threshold = (1 << nbBits) - 1 - remaining     (== 2^nbBits - max)
-        //   peek `nbBits` bits.
-        //   lowBits = peek & ((1 << (nbBits-1)) - 1)
-        //   if lowBits < threshold: value = lowBits; consume nbBits-1.
-        //   else: value = peek; if value >= (1 << (nbBits-1)) { value -= threshold; }
-        //         consume nbBits.
-        // `remaining` here is the spec's running counter (>= 2).
+        // A value of `nb_bits` or `nb_bits - 1` bits (RFC 8878 §4.1.1),
+        // `nb_bits = ceil(log2(remaining + 1))` with `remaining >= 2`.
         let rem = remaining as u32;
-        if rem == 0 {
-            return Err(Error::Corrupt);
-        }
-        // nbBits = ceil(log2(rem + 1)). Since rem >= 1, rem+1 >= 2 so leading_zeros < 32.
-        let nb_bits = if rem == 1 {
-            1
-        } else {
-            32 - rem.leading_zeros()
-        };
+        let nb_bits = 32 - rem.leading_zeros();
         let threshold = (1u32 << nb_bits) - 1 - rem;
-        let peek = br.peek(nb_bits)?;
-        let low_mask = (1u32 << (nb_bits - 1)) - 1;
-        let low_bits = peek & low_mask;
-        let (value, used_bits) = if low_bits < threshold {
-            (low_bits, nb_bits - 1)
+        let bits = peek(pos) as u32 & ((1u32 << nb_bits) - 1);
+        let half = 1u32 << (nb_bits - 1);
+        let low = bits & (half - 1);
+        let value = if low < threshold {
+            pos += nb_bits as usize - 1;
+            low
         } else {
-            let mut v = peek;
-            if v >= (1u32 << (nb_bits - 1)) {
-                v -= threshold;
-            }
-            (v, nb_bits)
+            pos += nb_bits as usize;
+            if bits >= half { bits - threshold } else { bits }
         };
-        br.cursor += used_bits as usize;
-
         let proba = value as i32 - 1;
-        if symbol >= counts.len() {
-            return Err(Error::Corrupt);
-        }
-        counts[symbol] = proba as i16;
+        out.counts[symbol] = proba as i16;
         if proba == 0 {
-            // Zero — next symbol marker.
             previous_is_zero = true;
         } else {
-            let used = if proba < 0 { 1 } else { proba };
+            let used = proba.abs();
             if used > remaining - 1 {
                 return Err(Error::Corrupt);
             }
@@ -281,17 +253,26 @@ pub fn decode_fse_table(
         }
         symbol += 1;
     }
-
     if remaining != 1 {
         return Err(Error::Corrupt);
     }
+    out.symbols = symbol;
+    out.accuracy_log = accuracy_log;
+    Ok((out, pos.div_ceil(8)))
+}
 
-    // Truncate counts to actually-seen symbols.
-    counts.truncate(symbol);
-
-    let table = FseTable::from_normalized(&counts, accuracy_log)?;
-    let bytes_consumed = br.byte_pos();
-    Ok((table, bytes_consumed))
+/// Decode the standard "FSE_Table" preamble that precedes any FSE-compressed
+/// data block (§4.1.1) and build its decoding table.
+///
+/// Returns `(table, bytes_consumed)`; see [`read_counts`].
+pub fn decode_fse_table(
+    data: &[u8],
+    max_accuracy_log: u8,
+    max_symbol: u16,
+) -> Result<(FseTable, usize), Error> {
+    let (n, consumed) = read_counts(data, max_accuracy_log, max_symbol)?;
+    let table = FseTable::from_normalized(n.counts(), n.accuracy_log)?;
+    Ok((table, consumed))
 }
 
 /// Active FSE decoder state. Holds a reference to a table; the bit reader is
