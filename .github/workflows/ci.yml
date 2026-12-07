@@ -5,6 +5,12 @@ on:
     branches: [master]
   pull_request:
 
+# A new push to the same branch or PR cancels the run still queued or in
+# progress for the older commit.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
