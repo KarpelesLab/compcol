@@ -17,6 +17,7 @@
 //! against the real distance ring afterwards, so an imperfect ring
 //! approximation in the DP costs only a little ratio, never correctness.
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -246,6 +247,19 @@ pub(crate) struct ParseTables {
     cand_off: Vec<u32>,
     /// The dictionary candidate of every position.
     dict: Vec<DictCand>,
+    /// Literal, command and distance histograms of the last block's
+    /// parse, to price the first pass of the next.
+    prev_hist: Option<Box<Hists>>,
+}
+
+/// Literal, command and distance histograms.
+type Hists = ([u32; 256], [u32; 704], [u32; 64]);
+
+impl ParseTables {
+    /// Forget the statistics of the last block (new stream).
+    pub(crate) fn forget(&mut self) {
+        self.prev_hist = None;
+    }
 }
 
 /// An explicit match candidate.
@@ -323,25 +337,30 @@ pub(crate) fn optimal_parse(
         finder,
     );
 
-    let mut model = CostModel::estimate(payload);
     tables.nodes.clear();
     tables.nodes.resize(n + 1, Node::INF);
     tables.rings.clear();
     tables.rings.resize(n + 1, [0; 4]);
 
-    let passes = iterations.max(1);
+    // The first pass prices commands by the statistics of the previous
+    // block's parse when there is one (one pass fewer), else by an
+    // estimate.
+    let (mut model, passes) = match tables.prev_hist.take() {
+        Some(h) if iterations > 1 => (CostModel::from_hist(&h.0, &h.1, &h.2), iterations - 1),
+        _ => (CostModel::estimate(payload), iterations.max(1)),
+    };
     for iter in 0..passes {
         forward_dp(data, start, max_dist, tables, ring_start, &model);
         if !tables.nodes[n].cost.is_finite() {
             cmds.clear();
             return;
         }
+        let h = histogram_path(payload, &tables.nodes, &tables.dict, ring_start);
         if iter + 1 == passes {
+            tables.prev_hist = Some(Box::new(h));
             break;
         }
-        let (lit_hist, cmd_hist, dist_hist) =
-            histogram_path(payload, &tables.nodes, &tables.dict, ring_start);
-        model = CostModel::from_hist(&lit_hist, &cmd_hist, &dist_hist);
+        model = CostModel::from_hist(&h.0, &h.1, &h.2);
     }
 
     emit_path(payload, &tables.nodes, &tables.dict, cmds, insert_pool);
@@ -446,6 +465,7 @@ fn forward_dp(
         cand,
         cand_off,
         dict,
+        ..
     } = tables;
     let nodes = &mut nodes[..=n];
     nodes.fill(Node::INF);
@@ -741,7 +761,7 @@ fn histogram_path(
     nodes: &[Node],
     dict: &[DictCand],
     ring_start: DistRing,
-) -> ([u32; 256], [u32; 704], [u32; 64]) {
+) -> Hists {
     let mut lit_hist = [0u32; 256];
     let mut cmd_hist = [0u32; 704];
     let mut dist_hist = [0u32; 64];

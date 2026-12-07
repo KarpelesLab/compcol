@@ -527,6 +527,7 @@ impl EncScratch {
         if let Some(f) = &mut self.tree {
             f.reset();
         }
+        self.parse.forget();
     }
 
     /// The encoder dropped the first `n` bytes of its buffer.
