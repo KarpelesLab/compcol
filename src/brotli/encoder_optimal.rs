@@ -318,6 +318,18 @@ impl ParseTables {
     }
 }
 
+/// Choices of the optimal parse beyond its finder's.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ParseOptions {
+    /// Whether to try the distances next to the last two (short codes 4
+    /// to 15) at every position.
+    pub(crate) near_reps: bool,
+    /// Copies at least this long (at most [`LONG_COPY`]) are taken whole:
+    /// no copy starts inside one, and shorter lengths of the same
+    /// candidates are not priced.
+    pub(crate) take_whole: usize,
+}
+
 /// An explicit match candidate.
 #[derive(Clone, Copy)]
 struct Cand {
@@ -373,7 +385,7 @@ pub(crate) fn optimal_parse(
     ring_start: DistRing,
     iterations: u32,
     finder: FinderParams,
-    near_reps: bool,
+    opts: ParseOptions,
     cmds: &mut Vec<Command>,
     insert_pool: &mut Vec<Vec<u8>>,
 ) {
@@ -394,6 +406,7 @@ pub(crate) fn optimal_parse(
         prev_total_out,
         max_dist,
         finder,
+        opts.take_whole,
     );
 
     tables.nodes.clear();
@@ -409,7 +422,7 @@ pub(crate) fn optimal_parse(
         _ => (CostModel::estimate(payload), iterations.max(1)),
     };
     for iter in 0..passes {
-        forward_dp(data, start, max_dist, tables, ring_start, &model, near_reps);
+        forward_dp(data, start, max_dist, tables, ring_start, &model, opts);
         if !tables.nodes[n].cost.is_finite() {
             cmds.clear();
             return;
@@ -437,6 +450,7 @@ impl ParseTables {
         prev_total_out: u64,
         max_dist: usize,
         finder: FinderParams,
+        take_whole: usize,
     ) {
         let payload = &data[start..];
         let n = payload.len();
@@ -479,7 +493,7 @@ impl ParseTables {
             let mut longest = 0;
             if let Some(c) = self.cand[first..].last() {
                 longest = c.len().min(n - p);
-                if longest >= LONG_COPY {
+                if longest >= take_whole {
                     skip_until = p + longest;
                     periodic = (c.dist as usize) < LONG_COPY;
                 }
@@ -559,7 +573,7 @@ fn forward_dp(
     tables: &mut ParseTables,
     ring_start: DistRing,
     model: &CostModel,
-    near_reps: bool,
+    opts: ParseOptions,
 ) {
     let payload = &data[start..];
     let n = payload.len();
@@ -666,7 +680,7 @@ fn forward_dp(
             // Enumerating every length of every long candidate at every
             // position costs up to 4 x MAX_MATCH relaxations per byte on
             // runs and periodic data.
-            let long = longest >= LONG_COPY;
+            let long = longest >= opts.take_whole;
             if long {
                 skip_copies_until = p + longest;
             }
@@ -714,7 +728,7 @@ fn forward_dp(
 
             // Distances next to the last two (short codes 4..=15), at the
             // top quality: they find little.
-            if near_reps && !long {
+            if opts.near_reps && !long {
                 const NEAR: [(i32, usize); 6] = [(-1, 0), (1, 1), (-2, 2), (2, 3), (-3, 4), (3, 5)];
                 for (slot, code0) in [(0usize, 4u32), (1, 10)] {
                     for &(off, k) in &NEAR {

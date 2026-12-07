@@ -148,6 +148,8 @@ struct LevelParams {
     /// Whether the optimal parse also tries the distances next to the last
     /// two (short codes 4 to 15) at every position.
     near_reps: bool,
+    /// Copies the optimal parse takes whole from this length.
+    take_whole: usize,
 }
 
 impl LevelParams {
@@ -220,6 +222,7 @@ impl LevelParams {
                 _ => None,
             },
             near_reps: q >= 11,
+            take_whole: if q <= 9 { 160 } else { 256 },
         }
     }
 }
@@ -2316,7 +2319,10 @@ fn parse_commands(
             ring,
             level.opt_passes,
             dp_finder,
-            level.near_reps,
+            encoder_optimal::ParseOptions {
+                near_reps: level.near_reps,
+                take_whole: level.take_whole,
+            },
             cmds,
             insert_pool,
         );
