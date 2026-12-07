@@ -345,6 +345,12 @@ impl<'a> BackBits<'a> {
         self.window = u64::from_le_bytes(word);
     }
 
+    /// Bits of the stream not read yet, while no more were read than it
+    /// holds.
+    pub(crate) fn left(&self) -> usize {
+        (self.pos * 8 + self.limit as usize).saturating_sub(self.used as usize)
+    }
+
     /// Every bit of the stream was read, and none from before its start.
     pub(crate) fn finished(&mut self) -> bool {
         // A valid stream has `pos` at 0 after this; with bits left over it

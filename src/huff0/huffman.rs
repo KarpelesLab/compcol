@@ -10,12 +10,11 @@
 //! O(1) — index the table by the next `max_length` bits, read off the symbol
 //! and its actual length.
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
 use crate::huff0::bitreader::{BackBits, RevBitReader};
-use crate::huff0::fse::FseState;
+use crate::huff0::fse::FseTable;
 
 /// Maximum number of bits used by any single Huffman code (per RFC 8478 §4.2).
 pub const HUF_MAX_BITS: u8 = 11;
@@ -46,7 +45,7 @@ pub struct HuffTable {
 impl HuffTable {
     /// `(symbol, length)` of the entry at `index` (test hook).
     #[cfg(test)]
-    fn entry(&self, index: usize) -> (u8, u8) {
+    pub(crate) fn entry(&self, index: usize) -> (u8, u8) {
         let e = self.lookup[index];
         ((e >> 8) as u8, e as u8)
     }
@@ -276,271 +275,230 @@ impl Lane {
 /// Build a `HuffTable` from per-symbol bit lengths using **zstd's canonical
 /// code ordering** (RFC 8478 §4.2.1.3): longest codes get the lowest code
 /// values. `lengths[sym]==0` means the symbol is not present.
+#[cfg(test)]
 fn table_from_lengths(lengths: &[u8]) -> Result<HuffTable, Error> {
-    let mut max_bits = 0u8;
-    for &l in lengths {
-        if l > HUF_MAX_BITS {
+    // Weights from lengths: `weight = max_bits + 1 - length`, which is what
+    // `fill` turns back into lengths.
+    let max_bits = lengths.iter().copied().max().unwrap_or(0);
+    if max_bits == 0 || max_bits > HUF_MAX_BITS || lengths.len() > 256 {
+        return Err(Error::Corrupt);
+    }
+    let mut weights = [0u8; 256];
+    for (w, &l) in weights.iter_mut().zip(lengths) {
+        if l > 0 {
+            *w = max_bits + 1 - l;
+        }
+    }
+    let mut t = HuffTable::new();
+    t.fill(&weights[..lengths.len()], max_bits)?;
+    Ok(t)
+}
+
+impl HuffTable {
+    /// A table to [`Self::read_tree`] into; it decodes nothing before that.
+    pub fn new() -> Self {
+        Self {
+            max_bits: 0,
+            lookup: alloc::boxed::Box::new([0u16; LOOKUP_SIZE]),
+        }
+    }
+
+    /// Rebuild the table from the Huffman tree description at the start of
+    /// `data` (RFC 8878 §4.2.1), reusing its allocation, and return the
+    /// description's size in bytes. On error the table is left unusable.
+    ///
+    /// `data[0]` is the `Header_Byte`: `0..=127` is the size of the
+    /// FSE-compressed weights that follow, `128..=255` announces
+    /// `Header_Byte - 127` weights packed in nibbles. The last symbol's
+    /// weight is implicit: the one that completes the tree.
+    pub fn read_tree(&mut self, data: &[u8]) -> Result<usize, Error> {
+        let mut weights = [0u8; 256];
+        let (count, consumed) = read_weights(data, &mut weights)?;
+        // Σ 2^(weight - 1) over the explicit weights; the implicit last
+        // weight completes it to the next power of two strictly above,
+        // `2^max_bits`.
+        let mut sum = 0u32;
+        for &w in &weights[..count] {
+            if w > HUF_MAX_BITS {
+                return Err(Error::Corrupt);
+            }
+            sum += (1u32 << w) >> 1;
+        }
+        if sum == 0 || count >= 256 {
             return Err(Error::Corrupt);
         }
-        if l > max_bits {
-            max_bits = l;
+        let max_bits = (32 - sum.leading_zeros()) as u8;
+        if max_bits > HUF_MAX_BITS {
+            return Err(Error::Corrupt);
         }
-    }
-    if max_bits == 0 {
-        return Err(Error::Corrupt);
-    }
-    let mut counts = [0u32; (HUF_MAX_BITS as usize) + 1];
-    for &l in lengths {
-        if l > 0 {
-            counts[l as usize] += 1;
+        let left_over = (1u32 << max_bits) - sum;
+        if !left_over.is_power_of_two() {
+            return Err(Error::Corrupt);
         }
-    }
-    // Verify Kraft equality (zstd Huffman codes are complete trees).
-    let mut kraft: u64 = 0;
-    for l in 1..=max_bits {
-        kraft += (counts[l as usize] as u64) << (max_bits - l);
-    }
-    if kraft != (1u64 << max_bits) {
-        return Err(Error::Corrupt);
+        weights[count] = left_over.trailing_zeros() as u8 + 1;
+        self.fill(&weights[..=count], max_bits).map(|()| consumed)
     }
 
-    // Zstd canonical Huffman: longest codes start at 0, then next-shorter-
-    // length resumes after rounding the running code up by `(used+1) >> 1`.
-    //
-    // Compute `next_code[l]` = starting code value for length-`l` codes.
-    // Walking from `l = max_bits` down to `l = 1`:
-    //   next_code[max_bits] = 0
-    //   next_code[l-1] = (next_code[l] + counts[l]) >> 1
-    let mut next_code = [0u32; (HUF_MAX_BITS as usize) + 2];
-    next_code[max_bits as usize] = 0;
-    for l in (1..max_bits).rev() {
-        next_code[l as usize] = (next_code[(l + 1) as usize] + counts[(l + 1) as usize]) >> 1;
-    }
-    // The recurrence above computes next_code[l] using next_code[l+1].
-    // Iterating with `l in (1..max_bits).rev()` gives l = max_bits-1, ..., 1.
-    // After this loop, next_code[1..=max_bits] are all populated.
-
-    // Allocate the lookup table.
-    let mut lookup = alloc::boxed::Box::new([0u16; LOOKUP_SIZE]);
-
-    // Codes of one length go to the symbols in ascending order, so a single
-    // ascending pass over the symbols hands out every length's codes in
-    // turn.
-    for (sym, &len) in lengths.iter().enumerate() {
-        if len == 0 {
-            continue;
+    /// Fill the lookup table from per-symbol weights (0 = absent) of a
+    /// complete code whose longest codes are `max_bits` long: a symbol of
+    /// weight `w` has a code of `max_bits + 1 - w` bits.
+    ///
+    /// Codes go longest first, and by ascending symbol within a length, so
+    /// in the lookup table each weight's codes take one run of entries,
+    /// those of weight 1 first.
+    fn fill(&mut self, weights: &[u8], max_bits: u8) -> Result<(), Error> {
+        // Entries per symbol of each weight, and the start of each
+        // weight's run.
+        let mut start = [0usize; HUF_MAX_BITS as usize + 2];
+        let mut total = 0usize;
+        let mut ranks = [0usize; HUF_MAX_BITS as usize + 2];
+        let mut min_weight = u8::MAX;
+        for &w in weights {
+            if w > max_bits {
+                return Err(Error::Corrupt);
+            }
+            ranks[usize::from(w)] += 1;
+            if w > 0 {
+                min_weight = min_weight.min(w);
+            }
         }
-        let code = next_code[len as usize];
-        next_code[len as usize] += 1;
-        // Place this code in the 11-bit-wide lookup table. The top
-        // `len` bits of the index = `code`. Kraft equality above keeps
-        // every code inside the table and fills all of it.
-        let shift = LOOKUP_BITS - u32::from(len);
-        let start = (code << shift) as usize;
-        let count = 1usize << shift;
-        let entry = u16::from(len) | (sym as u16) << 8;
-        lookup
-            .get_mut(start..start + count)
-            .ok_or(Error::Corrupt)?
-            .fill(entry);
+        for w in 1..=usize::from(max_bits) {
+            start[w] = total;
+            total += ranks[w] << (w - 1) << (LOOKUP_BITS - u32::from(max_bits));
+        }
+        // A complete code fills the table exactly.
+        if total != LOOKUP_SIZE {
+            return Err(Error::Corrupt);
+        }
+        let lookup = &mut *self.lookup;
+        for (sym, &w) in weights.iter().enumerate() {
+            if w == 0 {
+                continue;
+            }
+            let w = usize::from(w);
+            let len = usize::from(max_bits) + 1 - w;
+            let n = 1usize << (LOOKUP_BITS as usize - len);
+            let pos = start[w];
+            start[w] = pos + n;
+            let entry = len as u16 | (sym as u16) << 8;
+            let run = lookup.get_mut(pos..pos + n).ok_or(Error::Corrupt)?;
+            if n >= 8 {
+                for c in run.as_chunks_mut::<8>().0 {
+                    *c = [entry; 8];
+                }
+            } else {
+                run.fill(entry);
+            }
+        }
+        // The longest code present.
+        self.max_bits = max_bits + 1 - min_weight;
+        Ok(())
     }
+}
 
-    Ok(HuffTable { max_bits, lookup })
+impl Default for HuffTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Decode the Huffman tree description (RFC 8478 §4.2.1) from `data`.
 ///
-/// Returns `(table, header_bytes_consumed)`.
-///
-/// `data[0]` is the `Header_Byte` describing how the weights themselves were
-/// encoded:
-///   - `0..=127`: FSE-compressed weights, header_byte = FSE_byte_count.
-///   - `128..=255`: direct, nibble-packed (each weight is 4 bits). Number of
-///     symbols described = header_byte - 127. Last weight is implicit.
+/// Returns `(table, header_bytes_consumed)`; see [`HuffTable::read_tree`].
 pub fn decode_huffman_tree(data: &[u8]) -> Result<(HuffTable, usize), Error> {
-    if data.is_empty() {
-        return Err(Error::Corrupt);
-    }
-    let hb = data[0];
-    let (weights, consumed) = if hb >= 128 {
-        // Direct encoding: 4 bits per symbol, count = hb - 127.
-        let count = (hb as usize) - 127;
-        let bytes_needed = count.div_ceil(2);
-        if data.len() < 1 + bytes_needed {
-            return Err(Error::Corrupt);
+    let mut t = HuffTable::new();
+    let used = t.read_tree(data)?;
+    Ok((t, used))
+}
+
+/// Read the explicit weights of a tree description into `weights`; returns
+/// how many there are and the description's size in bytes.
+fn read_weights(data: &[u8], weights: &mut [u8; 256]) -> Result<(usize, usize), Error> {
+    let hb = usize::from(*data.first().ok_or(Error::Corrupt)?);
+    if hb >= 128 {
+        // Direct encoding: 4 bits per weight, the first in the high nibble.
+        let count = hb - 127;
+        let bytes = count.div_ceil(2);
+        let packed = data.get(1..1 + bytes).ok_or(Error::Corrupt)?;
+        for (pair, &b) in weights.as_chunks_mut::<2>().0.iter_mut().zip(packed) {
+            *pair = [b >> 4, b & 15];
         }
-        let mut weights = Vec::with_capacity(count);
-        for i in 0..count {
-            let b = data[1 + i / 2];
-            let nib = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
-            weights.push(nib);
-        }
-        (weights, 1 + bytes_needed)
+        Ok((count, 1 + bytes))
     } else {
-        // FSE-compressed weights. `hb` is the length in bytes of the FSE
-        // payload that follows.
-        let fse_payload_len = hb as usize;
-        if data.len() < 1 + fse_payload_len {
-            return Err(Error::Corrupt);
-        }
-        let fse_bytes = &data[1..1 + fse_payload_len];
-        let weights = decode_fse_weights(fse_bytes)?;
-        (weights, 1 + fse_payload_len)
-    };
-
-    // Reconstruct the canonical Huffman lengths from the weights.
-    // Per §4.2.1.3: a weight of 0 means symbol absent; otherwise the symbol's
-    // code length is (maxNumBits + 1 - weight), where maxNumBits is the
-    // smallest integer s.t. sum(2^weight) <= 2^maxNumBits.
-    //
-    // Step 1: compute Σ 2^weight for weight > 0.
-    let mut sum: u64 = 0;
-    for &w in &weights {
-        if w > 0 {
-            sum += 1u64 << (w - 1);
-        }
+        // FSE-compressed weights: `hb` bytes.
+        let payload = data.get(1..1 + hb).ok_or(Error::Corrupt)?;
+        let count = decode_fse_weights(payload, weights)?;
+        Ok((count, 1 + hb))
     }
-    if sum == 0 {
-        return Err(Error::Corrupt);
-    }
-    // RFC 8878 §4.2.1.3: the last present symbol's weight is implicit and
-    // always non-zero. It is deduced by completing the sum to the next power
-    // of two *strictly above* `sum`; that power gives Max_Number_of_Bits.
-    // (If `sum` is itself a power of two, the tree is completed to `2 * sum`
-    // and the implicit symbol takes half of it.)
-    let max_num_bits = (64 - sum.leading_zeros()) as u8;
-    if max_num_bits > HUF_MAX_BITS {
-        return Err(Error::Corrupt);
-    }
-    let left_over = (1u64 << max_num_bits) - sum;
-    // left_over is non-zero by construction and must be a power of two.
-    if !left_over.is_power_of_two() {
-        return Err(Error::Corrupt);
-    }
-    let last_weight = (left_over.trailing_zeros() as u8) + 1;
-    let mut all_weights = weights.clone();
-    all_weights.push(last_weight);
-
-    // Convert weights → bit lengths.
-    let mut lengths = vec![0u8; 256];
-    for (sym, &w) in all_weights.iter().enumerate() {
-        if sym >= 256 {
-            return Err(Error::Corrupt);
-        }
-        if w > 0 {
-            if w > max_num_bits {
-                return Err(Error::Corrupt);
-            }
-            lengths[sym] = max_num_bits + 1 - w;
-        }
-    }
-    let table = table_from_lengths(&lengths)?;
-    Ok((table, consumed))
 }
 
 /// Test hook: decode the weights from a Huffman tree description.
 pub(crate) fn decode_huffman_tree_weights_for_test(data: &[u8]) -> Result<Vec<u8>, Error> {
-    if data.is_empty() {
-        return Err(Error::Corrupt);
-    }
-    let hb = data[0];
-    if hb >= 128 {
-        let count = (hb as usize) - 127;
-        let bytes_needed = count.div_ceil(2);
-        if data.len() < 1 + bytes_needed {
-            return Err(Error::Corrupt);
-        }
-        let mut weights = Vec::with_capacity(count);
-        for i in 0..count {
-            let b = data[1 + i / 2];
-            let nib = if i % 2 == 0 { b >> 4 } else { b & 0x0F };
-            weights.push(nib);
-        }
-        Ok(weights)
-    } else {
-        let fse_payload_len = hb as usize;
-        if data.len() < 1 + fse_payload_len {
-            return Err(Error::Corrupt);
-        }
-        decode_fse_weights(&data[1..1 + fse_payload_len])
-    }
+    let mut weights = [0u8; 256];
+    let (count, _) = read_weights(data, &mut weights)?;
+    Ok(weights[..count].to_vec())
 }
 
-/// Decode the FSE-compressed weight array used when Header_Byte < 128.
+/// Decode the FSE-compressed weight array used when Header_Byte < 128 into
+/// `weights`; returns the number of weights.
 ///
 /// Format (RFC 8478 §4.2.1.2): an FSE table header followed by two
-/// interleaved FSE streams reading backwards from the end of the payload.
-fn decode_fse_weights(payload: &[u8]) -> Result<Vec<u8>, Error> {
-    // Weight alphabet size is fixed at 256; max weight value is HUF_MAX_BITS
-    // (11), so max symbol is HUF_MAX_BITS.
-    let max_accuracy_log = 6; // RFC §4.2.1.2 caps accuracy_log at 6 for weights
-    let max_symbol: u16 = HUF_MAX_BITS as u16;
-    let (table, header_bytes) =
-        crate::huff0::fse::decode_fse_table(payload, max_accuracy_log, max_symbol)?;
-    if header_bytes > payload.len() {
+/// interleaved FSE states reading one backward bitstream; decoding stops
+/// when the next state update would read past the start of the stream, and
+/// the other state's symbol is the last weight.
+fn decode_fse_weights(payload: &[u8], weights: &mut [u8; 256]) -> Result<usize, Error> {
+    // Accuracy log at most 6 for weights, which are at most HUF_MAX_BITS.
+    let (counts, header_bytes) =
+        crate::huff0::fse::read_counts(payload, 6, u16::from(HUF_MAX_BITS))?;
+    let table = FseTable::from_normalized(counts.counts(), counts.accuracy_log)?;
+    let bitstream = payload.get(header_bytes..).ok_or(Error::Corrupt)?;
+    let mut br = BackBits::new(bitstream)?;
+    let al = u32::from(table.accuracy_log);
+    let t = &table.entries;
+    let size = t.len();
+    // Bits of the stream not read yet (BackBits keeps `used <= limit` while
+    // reading within the stream).
+    let left = |b: &BackBits<'_>| b.left();
+    // Read `n <= 6` bits, which the caller has checked are there.
+    let read = |b: &mut BackBits<'_>, n: u32| -> u32 {
+        b.reload();
+        b.read(n)
+    };
+    if left(&br) < 2 * al as usize {
         return Err(Error::Corrupt);
     }
-    let bitstream = &payload[header_bytes..];
-    if bitstream.is_empty() {
-        return Err(Error::Corrupt);
-    }
-    let mut br = RevBitReader::new(bitstream)?;
-
-    // Initialise two interleaved states.
-    let mut s1 = FseState::init(&table, &mut br)?;
-    let mut s2 = FseState::init(&table, &mut br)?;
-
-    let mut weights: Vec<u8> = Vec::new();
-
-    // A Huffman weight array describes at most 255 explicit symbols (the 256th
-    // — symbol 255 — is the implicit "last weight" closing the tree, computed
-    // by the caller). A crafted FSE table whose reachable states all have
-    // `num_bits == 0` (e.g. a single-symbol normalized distribution) consumes
-    // no bits per advance, so the `br.remaining() < nb` checks below never
-    // fire and the loop would push weights forever (hang / OOM). Bound the
-    // accumulated weight count and reject once it would exceed the alphabet.
-    const MAX_WEIGHTS: usize = 255;
-
-    // Decode in the canonical interleaved FSE pattern:
-    //   emit s1.symbol; advance s1 (read num_bits)
-    //   emit s2.symbol; advance s2
-    // If the advance would have read past the end of the stream we stop;
-    // the *other* state's pending symbol is emitted as the final byte.
+    let mut s = [read(&mut br, al) as usize, read(&mut br, al) as usize];
+    // A weight array describes at most 255 explicit symbols. A table whose
+    // reachable states read no bits never runs out of stream, so the count
+    // bounds the loop.
+    let mut n = 0usize;
+    let mut k = 0usize;
     loop {
-        if weights.len() >= MAX_WEIGHTS {
-            return Err(Error::Corrupt);
-        }
-        let w1 = s1.symbol(&table) as u8;
-        weights.push(w1);
-        let nb = table.entries[s1.state as usize].num_bits as usize;
-        if br.remaining() < nb {
-            // Cannot advance s1 — emit s2's pending and stop.
-            let w2 = s2.symbol(&table) as u8;
-            weights.push(w2);
+        let e = *t.get(s[k]).ok_or(Error::Corrupt)?;
+        *weights.get_mut(n).ok_or(Error::Corrupt)? = e.symbol as u8;
+        n += 1;
+        if left(&br) < usize::from(e.num_bits) {
+            // This state cannot advance: the other one's symbol ends it.
+            let o = t.get(s[k ^ 1]).ok_or(Error::Corrupt)?;
+            *weights.get_mut(n).ok_or(Error::Corrupt)? = o.symbol as u8;
+            n += 1;
             break;
         }
-        s1.advance(&table, &mut br)?;
-
-        if weights.len() >= MAX_WEIGHTS {
+        s[k] = usize::from(e.base_state) + read(&mut br, u32::from(e.num_bits)) as usize;
+        if s[k] >= size {
             return Err(Error::Corrupt);
         }
-        let w2 = s2.symbol(&table) as u8;
-        weights.push(w2);
-        let nb = table.entries[s2.state as usize].num_bits as usize;
-        if br.remaining() < nb {
-            let w1f = s1.symbol(&table) as u8;
-            weights.push(w1f);
-            break;
+        if n >= 255 {
+            return Err(Error::Corrupt);
         }
-        s2.advance(&table, &mut br)?;
+        k ^= 1;
     }
-
-    Ok(weights)
+    Ok(n)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     #[test]
     fn table_from_simple_lengths() {

@@ -20,7 +20,7 @@
 use alloc::vec::Vec;
 
 use crate::error::Error;
-use crate::zstd::huffman::{HuffTable, decode_huffman_tree};
+use crate::zstd::huffman::HuffTable;
 
 /// Per-block upper bound on a literals section's `Regenerated_Size`. Per RFC
 /// 8478 §3.1.1.3.1.1 a block's literals decode to at most Block_Maximum_Size =
@@ -229,15 +229,21 @@ fn decode_compressed_literals(
     // Decode Huffman tree (only when not reusing). The tree's bytes count
     // toward `comp_size` (i.e. the literals payload includes them).
     let payload = &block[header_bytes..header_bytes + comp_size];
-    let (tree, tree_bytes) = if reuse {
-        match state.huff_tree.take() {
-            Some(t) => (t, 0),
-            None => return Err(Error::Corrupt),
-        }
+    let tree_bytes = if reuse {
+        0
     } else {
-        let (t, used) = decode_huffman_tree(payload)?;
-        (t, used)
+        // Rebuilt in the previous tree's allocation. A failed build leaves
+        // no tree for a later block to reuse.
+        let t = state.huff_tree.get_or_insert_with(HuffTable::new);
+        match t.read_tree(payload) {
+            Ok(n) => n,
+            Err(e) => {
+                state.huff_tree = None;
+                return Err(e);
+            }
+        }
     };
+    let tree = state.huff_tree.as_ref().ok_or(Error::Corrupt)?;
 
     let bitstreams = &payload[tree_bytes..];
 
@@ -259,9 +265,6 @@ fn decode_compressed_literals(
         // regenerate ceil(regen_size / 4) bytes each and the 4th the rest.
         tree.decode_4streams(bitstreams, literals)?;
     }
-
-    // Stash the tree for potential Treeless reuse next block.
-    state.huff_tree = Some(tree);
 
     Ok(LiteralsResult {
         regenerated: regen_size,
