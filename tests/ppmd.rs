@@ -277,19 +277,32 @@ fn unknown_declared_length_is_refused() {
     assert_eq!(dec.finish(&mut buf), Err(Error::Unsupported));
 }
 
+/// Regression: a fuzz-found stream with a valid header but a wildly
+/// oversized declared length (~71 quadrillion bytes) used to drive the
+/// buffering decoder toward OOM — a high-probability PPMd symbol can decode
+/// repeatedly without consuming input. The decoder now streams, so each
+/// call does at most an output buffer's worth of work, and a caller's
+/// output limit refuses the length up front.
 #[test]
-fn absurd_declared_length_is_rejected_not_oomed() {
-    // Regression: a fuzz-found stream with a valid header but a wildly
-    // oversized declared length (~71 quadrillion bytes) used to drive the
-    // known-length decode loop toward OOM — a high-probability PPMd symbol
-    // can decode repeatedly without consuming input, so the range coder
-    // never overruns. The decoder must reject it up front.
+fn absurd_declared_length_is_bounded_by_the_output_buffer() {
     let mut bad = make_header(6, 16, 0, 71_213_169_107_795_979);
     bad.extend_from_slice(&[0x00, 0xfd, 0x00, 0x00, 0x67, 0xfb, 0x83, 0x7d]);
     let mut dec = Decoder::new();
     let mut buf = [0u8; 16];
     let _ = dec.decode(&bad, &mut buf);
-    assert_eq!(dec.finish(&mut buf), Err(Error::OutputLimitExceeded));
+    for _ in 0..1000 {
+        match dec.finish(&mut buf) {
+            Ok((p, status)) => {
+                assert!(p.written <= buf.len());
+                assert_ne!(status, Status::StreamEnd);
+            }
+            Err(_) => break,
+        }
+    }
+
+    let mut dec = Decoder::new();
+    dec.set_output_limit(1 << 30);
+    assert_eq!(dec.decode(&bad, &mut buf), Err(Error::OutputLimitExceeded));
 }
 
 #[test]
@@ -307,9 +320,7 @@ fn truncated_payload_is_unexpected_end() {
     let (stream, _) = fixture!("text");
     let truncated = &stream[..stream.len() - 3];
     let mut dec = Decoder::new();
-    let mut buf = [0u8; 256];
-    let _ = dec.decode(truncated, &mut buf);
-    let r = dec.finish(&mut buf);
+    let r = drive_to_end(&mut dec, truncated);
     assert!(matches!(r, Err(Error::UnexpectedEnd) | Err(Error::Corrupt)));
 }
 
@@ -396,9 +407,8 @@ mod factory {
 
 // ─── output limit ────────────────────────────────────────────────────────
 
-/// The decoder buffers its whole output, so the caller's limit has to be
-/// applied to the declared length, before the model and the output exist,
-/// rather than after 20 KiB (or 64 MiB) has been decoded.
+/// The caller's limit is applied to the declared length, before the model
+/// exists, rather than after some of the output has been decoded.
 #[test]
 fn output_limit_is_checked_against_the_declared_length() {
     let (stream, expected) = fixture!("mixed");
@@ -506,4 +516,22 @@ fn default_config_accepts_every_header_size() {
     let mut buf = [0u8; 16];
     let (p, _) = dec.decode(&make_header(6, 255, 0, 5), &mut buf).unwrap();
     assert_eq!(p.consumed, 11);
+}
+
+// ─── streaming ───────────────────────────────────────────────────────────
+
+/// The decoder streams: `decode` hands out output while input is still
+/// arriving, with the arena and a small window as its only buffers.
+#[test]
+fn output_arrives_before_finish() {
+    let (stream, expected) = fixture!("mixed");
+    let mut dec = Decoder::new();
+    let mut buf = vec![0u8; expected.len()];
+    let (p, status) = dec.decode(stream, &mut buf).unwrap();
+    assert_eq!(status, Status::InputEmpty);
+    assert!(p.written > 0);
+    assert_eq!(buf[..p.written], expected[..p.written]);
+    let (q, status) = dec.finish(&mut buf[p.written..]).unwrap();
+    assert_eq!(status, Status::StreamEnd);
+    assert_eq!(buf[..p.written + q.written], *expected);
 }
