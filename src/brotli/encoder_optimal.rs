@@ -419,15 +419,19 @@ impl ParseTables {
                     });
                 }
             }
+            let mut longest = 0;
             if let Some(c) = self.cand[first..].last() {
-                let longest = c.len().min(n - p);
+                longest = c.len().min(n - p);
                 if longest >= LONG_COPY {
                     skip_until = p + longest;
                     periodic = (c.dist as usize) < LONG_COPY;
                 }
             }
+            // A dictionary word is looked for only if it would be longer
+            // than the longest match: a copy from the window that long
+            // costs less (the words' distances are beyond the window).
             self.dict.push(
-                dict_candidate(payload, dict_index, prev_total_out, max_dist, p)
+                dict_candidate(payload, dict_index, prev_total_out, max_dist, p, longest)
                     .unwrap_or_default(),
             );
         }
@@ -435,19 +439,22 @@ impl ParseTables {
     }
 }
 
-/// Compute the single dictionary-match candidate at position `p`, if any.
+/// Compute the single dictionary-match candidate at position `p` longer
+/// than `longer_than` bytes, if any.
 fn dict_candidate(
     payload: &[u8],
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
     max_dist: usize,
     p: usize,
+    longer_than: usize,
 ) -> Option<DictCand> {
     let n = payload.len();
     if p + 4 > n {
         return None;
     }
-    let dm = encoder_dict::find_dict_match(dict_index?, payload, p, 4)?;
+    let min_emit = u32::try_from(longer_than + 1).ok()?.max(4);
+    let dm = encoder_dict::find_dict_match(dict_index?, payload, p, min_emit)?;
     let total_out_at_pos: u64 = prev_total_out + p as u64;
     let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
     let wl = dm.word_len as usize;
