@@ -117,16 +117,18 @@ impl MatchFinder {
         }
     }
 
-    /// Find the longest prior match for `window[rel..]`. Returns
-    /// `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
+    /// Find the longest prior match for `window[rel..]` longer than `floor`.
+    /// Returns `Some((length, distance))` with `length ≥ MIN_MATCH`. The length is
     /// returned as `u32` because deflate64 matches can be up to 65538 bytes.
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     pub fn find_match(
         &self,
         window: &[u8],
         rel: usize,
         abs_pos: u32,
         have_good: bool,
+        floor: usize,
         max_chain: usize,
         nice_match: usize,
     ) -> Option<(u32, u32)> {
@@ -146,7 +148,11 @@ impl MatchFinder {
         let nice = nice_match.min(max_len);
         let cur_bytes = &window[rel..rel + max_len];
 
-        let mut best_len: usize = MIN_MATCH - 1;
+        // Only a match longer than `floor` is of use to the caller.
+        let mut best_len: usize = floor.max(MIN_MATCH - 1);
+        if best_len >= max_len {
+            return None;
+        }
         let mut best_dist: usize = 0;
         let mut cand = self.head[idx];
         if cand == abs_pos {

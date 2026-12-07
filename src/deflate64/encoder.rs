@@ -52,6 +52,9 @@ struct LevelParams {
     nice_match: usize,
     good_match: usize,
     use_lazy: bool,
+    /// Lazy parsing only: a match at least this long is committed without
+    /// probing the next position (zlib's `max_lazy`).
+    max_lazy: usize,
 }
 
 impl LevelParams {
@@ -66,48 +69,56 @@ impl LevelParams {
                 nice_match: 8,
                 good_match: 4,
                 use_lazy: false,
+                max_lazy: MAX_MATCH,
             },
             2 => Self {
                 max_chain: 8,
                 nice_match: 16,
                 good_match: 5,
                 use_lazy: false,
+                max_lazy: MAX_MATCH,
             },
             3 => Self {
                 max_chain: 32,
                 nice_match: 32,
                 good_match: 6,
                 use_lazy: false,
+                max_lazy: MAX_MATCH,
             },
             4 => Self {
                 max_chain: 16,
                 nice_match: 16,
                 good_match: 4,
                 use_lazy: true,
+                max_lazy: MAX_MATCH,
             },
             5 => Self {
                 max_chain: 32,
                 nice_match: 32,
                 good_match: 8,
                 use_lazy: true,
+                max_lazy: MAX_MATCH,
             },
             6 => Self {
                 max_chain: 128,
                 nice_match: 128,
-                good_match: 16,
+                good_match: 8,
                 use_lazy: true,
+                max_lazy: 32,
             },
             7 => Self {
                 max_chain: 256,
                 nice_match: 258,
                 good_match: 32,
                 use_lazy: true,
+                max_lazy: 32,
             },
             8 => Self {
                 max_chain: 1024,
                 nice_match: 1024,
                 good_match: 32,
                 use_lazy: true,
+                max_lazy: MAX_MATCH,
             },
             // 9 (and clamp-from-above)
             _ => Self {
@@ -115,6 +126,7 @@ impl LevelParams {
                 nice_match: 4096,
                 good_match: 32,
                 use_lazy: true,
+                max_lazy: MAX_MATCH,
             },
         }
     }
@@ -165,43 +177,69 @@ const fn compute_canonical_reversed<const N: usize>(lengths: &[u8; N]) -> [u32; 
     out
 }
 
+/// `LENGTH_INDEX[length - 3]` for lengths 3..=258: the index into
+/// `LENGTH_BASE` / `LENGTH_EXTRA` of the largest base not above the length
+/// (codes 257..=284; code 285 is never chosen for these lengths).
+static LENGTH_INDEX: [u8; 256] = {
+    let mut t = [0u8; 256];
+    let mut len = 3u32;
+    while len <= 258 {
+        let mut c = 27usize;
+        while c > 0 && LENGTH_BASE[c] > len {
+            c -= 1;
+        }
+        t[(len - 3) as usize] = c as u8;
+        len += 1;
+    }
+    t
+};
+
+/// Distance code of a distance `d` in 1..=65536: `DIST_INDEX[d - 1]` for
+/// `d <= 256`, else `DIST_INDEX[256 + ((d - 1) >> 7)]` (codes 16 and up
+/// span whole multiples of 128).
+static DIST_INDEX: [u8; 768] = {
+    let mut t = [0u8; 768];
+    let mut i = 0usize;
+    while i < 768 {
+        // The smallest distance the slot stands for.
+        let d = if i < 256 {
+            i as u32 + 1
+        } else {
+            ((i as u32 - 256) << 7) + 1
+        };
+        let mut c = 31usize;
+        while c > 0 && DIST_BASE[c] > d {
+            c -= 1;
+        }
+        t[i] = c as u8;
+        i += 1;
+    }
+    t
+};
+
 /// Map a match length 3..=65538 to (code, extra_value, extra_bits). For
 /// lengths 3..=258 this is the same mapping deflate uses with codes
-/// 257..=284; for lengths 259..=65538 we fall through to code 285 which
-/// carries 16 extra bits.
+/// 257..=284 (code 285 is intentionally not used there — it costs 16 extra
+/// bits vs the 0..=5 of the regular length codes); for lengths
+/// 259..=65538 we fall through to code 285 which carries 16 extra bits.
 #[inline(always)]
 fn length_to_code(length: u32) -> (u16, u32, u8) {
     if length <= 258 {
-        // Mirror deflate: codes 257..=284 cover 3..=258. Code 285 is
-        // intentionally not used here — it costs 16 extra bits vs the
-        // 0..=5 of the regular length codes.
-        // Walk LENGTH_BASE[0..28] (skip the 285 slot at index 28) from
-        // the back to find the largest base <= length.
-        let mut c = 27usize;
-        while c > 0 && LENGTH_BASE[c] > length {
-            c -= 1;
-        }
-        let code = c as u16 + 257;
-        let extra_value = length - LENGTH_BASE[c];
-        let extra_bits = LENGTH_EXTRA[c];
-        (code, extra_value, extra_bits)
+        let c = LENGTH_INDEX[(length - 3) as usize] as usize;
+        (c as u16 + 257, length - LENGTH_BASE[c], LENGTH_EXTRA[c])
     } else {
         // Code 285: base 3, 16 extra bits. Covers up to 3 + 0xFFFF = 65538.
-        let extra_value = length - 3;
-        (285, extra_value, 16)
+        (285, length - 3, 16)
     }
 }
 
 /// Map a distance 1..=65536 to (code, extra_value, extra_bits).
 #[inline(always)]
 fn distance_to_code(distance: u32) -> (u16, u32, u8) {
-    let mut c = 31usize;
-    while c > 0 && DIST_BASE[c] > distance {
-        c -= 1;
-    }
-    let extra_value = distance - DIST_BASE[c];
-    let extra_bits = DIST_EXTRA[c];
-    (c as u16, extra_value, extra_bits)
+    let d = distance - 1;
+    let i = if d < 256 { d } else { 256 + (d >> 7) };
+    let c = DIST_INDEX[i as usize] as usize;
+    (c as u16, distance - DIST_BASE[c], DIST_EXTRA[c])
 }
 
 #[derive(Clone, Copy)]
@@ -393,6 +431,7 @@ impl Encoder {
         let nice_match = self.params.nice_match;
         let good_match = self.params.good_match;
         let use_lazy = self.params.use_lazy;
+        let max_lazy = self.params.max_lazy;
         let mut pos = self.cursor;
 
         let mut have_pending = false;
@@ -414,11 +453,18 @@ impl Encoder {
             let cur = if pos + MIN_MATCH <= end {
                 let abs = abs_base + pos as u64;
                 let have_good = have_pending && (prev_match_len as usize) >= good_match;
+                // With a match pending, only a longer one helps.
+                let floor = if have_pending {
+                    prev_match_len as usize
+                } else {
+                    0
+                };
                 self.match_finder.find_match(
                     &self.window,
                     pos,
                     abs as u32,
                     have_good,
+                    floor,
                     max_chain,
                     nice_match,
                 )
@@ -471,7 +517,9 @@ impl Encoder {
                     prev_match_dist = cd;
                     prev_match_start = pos;
                     have_pending = true;
-                    if (cl as usize) >= MAX_MATCH {
+                    // Long enough: commit it without probing the next
+                    // position.
+                    if (cl as usize) >= max_lazy {
                         self.block_symbols.push(Symbol::Match {
                             length: cl,
                             distance: cd,
@@ -974,6 +1022,32 @@ impl RawEncoder for Encoder {
             }
             self.mid_flush = true;
             self.state = EncState::Emitting;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The lookup tables give what a walk down the base tables gives.
+    #[test]
+    fn code_tables_match_base_walk() {
+        for length in 3..=258u32 {
+            let mut c = 27usize;
+            while c > 0 && LENGTH_BASE[c] > length {
+                c -= 1;
+            }
+            let want = (c as u16 + 257, length - LENGTH_BASE[c], LENGTH_EXTRA[c]);
+            assert_eq!(length_to_code(length), want, "length {length}");
+        }
+        for distance in 1..=65536u32 {
+            let mut c = 31usize;
+            while c > 0 && DIST_BASE[c] > distance {
+                c -= 1;
+            }
+            let want = (c as u16, distance - DIST_BASE[c], DIST_EXTRA[c]);
+            assert_eq!(distance_to_code(distance), want, "distance {distance}");
         }
     }
 }
