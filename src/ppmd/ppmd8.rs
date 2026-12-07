@@ -557,7 +557,12 @@ impl Ppmd8 {
         // One bounds check for the whole state array (always in the arena
         // in a consistent model) instead of one per state.
         if let Some(r) = self.states(s, n as usize) {
-            if let Some(k) = r.chunks_exact(6).position(|st| st[0] as u32 == sym) {
+            if let Some(k) = r
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .position(|st| st[0] as u32 == sym)
+            {
                 return s.wrapping_add(6 * k as u32);
             }
             self.err = true;
@@ -1735,7 +1740,7 @@ impl Ppmd8 {
             mask = [0xFF; 256];
             let mut s2 = self.stats(mc);
             if let Some(r) = self.states(s2, ns as usize + 1) {
-                for st in r.chunks_exact(6) {
+                for st in r.as_chunks::<6>().0 {
                     mask[st[0] as usize] = 0;
                 }
             } else {
@@ -1821,7 +1826,7 @@ impl Ppmd8 {
             self.min_context = mc;
             let mut hi_cnt = 0u32;
             if let Some(r) = self.states(stats, ns as usize + 1) {
-                for st in r.chunks_exact(6) {
+                for st in r.as_chunks::<6>().0 {
                     hi_cnt += st[1] as u32 & mask[st[0] as usize] as u32;
                 }
             } else {
@@ -1843,7 +1848,7 @@ impl Ppmd8 {
                 let hi = count;
                 let mut found = false;
                 if let Some(r) = self.states(stats, ns as usize + 1) {
-                    for st in r.chunks_exact(6) {
+                    for st in r.as_chunks::<6>().0 {
                         count = count.wrapping_sub(st[1] as u32 & mask[st[0] as usize] as u32);
                         s = s.wrapping_add(6);
                         if (count as i32) < 0 {
@@ -1883,7 +1888,7 @@ impl Ppmd8 {
             cell.summ = cell.summ.wrapping_add(freq_sum as u16);
 
             if let Some(r) = self.states(stats, ns as usize + 1) {
-                for st in r.chunks_exact(6) {
+                for st in r.as_chunks::<6>().0 {
                     mask[st[0] as usize] = 0;
                 }
             } else {

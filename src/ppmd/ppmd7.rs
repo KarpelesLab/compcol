@@ -395,7 +395,7 @@ impl Ppmd7 {
             .checked_add(6 * n as usize)
             .and_then(|end| self.base.get(start..end));
         if let Some(region) = region {
-            if let Some(k) = region.chunks_exact(6).position(|st| st[0] == sym) {
+            if let Some(k) = region.as_chunks::<6>().0.iter().position(|st| st[0] == sym) {
                 return s + 6 * k as u32;
             }
             s += 6 * n;
@@ -1165,7 +1165,7 @@ impl Ppmd7 {
                 .and_then(|end| self.base.get(stats..end));
             if let Some(all) = all {
                 let mut hit = None;
-                for (k, st) in all.chunks_exact(6).enumerate().skip(1) {
+                for (k, st) in all.as_chunks::<6>().0.iter().enumerate().skip(1) {
                     let f = st[1] as u32;
                     hi_cnt += f;
                     if hi_cnt > count {
@@ -1209,7 +1209,7 @@ impl Ppmd7 {
                 .and_then(|end| self.base.get(stats..end))
             {
                 Some(all) => {
-                    for st in all.chunks_exact(6) {
+                    for st in all.as_chunks::<6>().0 {
                         char_mask[st[0] as usize] = 0;
                     }
                 }
@@ -1293,7 +1293,7 @@ impl Ppmd7 {
                 // mispredicts constantly): always store the candidate, and
                 // only advance past it when it is unmasked. `i < want <=
                 // 255` whenever `ps[i]` is written.
-                for st in region.chunks_exact(6) {
+                for st in region.as_chunks::<6>().0 {
                     let m = (char_mask[st[0] as usize] != 0) as usize;
                     self.ps[i] = off as u32;
                     hi_cnt += st[1] as u32 & (m as u32).wrapping_neg();
