@@ -493,17 +493,17 @@ impl Encoder {
         out.extend_from_slice(body);
     }
 
-    /// Try to encode `pending` as a Compressed_Block. Returns the block body
-    /// (without the 3-byte block header) if successful and smaller than a
-    /// Raw_Block; otherwise `None`.
+    /// Try to encode `pending` as Compressed_Block(s) appended to `out_buf`
+    /// (`last` flags the final one). Returns whether it did: the blocks are
+    /// only written if smaller than a Raw_Block.
     ///
     /// Side effect: on success, updates [`Self::prev_offsets`] from the
-    /// sequences emitted. On failure (return `None`), `prev_offsets` is left
-    /// unchanged so the next block sees the same pre-block state.
-    fn try_compress_block(&mut self) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    /// sequences emitted. On failure, `prev_offsets` is left unchanged so
+    /// the next block sees the same pre-block state.
+    fn try_compress_block(&mut self, last: bool) -> bool {
         if self.pending_len() < 16 {
             // Too small to bother — the framing overhead eats any savings.
-            return None;
+            return false;
         }
 
         // Cross-block matching: `window` holds the retained history followed
@@ -542,10 +542,12 @@ impl Encoder {
                 )
             };
             if store.seqs().is_empty() {
-                return None;
+                return false;
             }
             store.add_literals(buffer, tail, buf_len - tail);
-            return compress_fast_block(
+            let carry = compress_fast_block(
+                &mut self.out_buf,
+                last,
                 buf_len - start,
                 store.literals(),
                 store.seqs(),
@@ -553,11 +555,11 @@ impl Encoder {
                 self.params.level >= 3,
                 &self.carry,
                 &mut self.code_scratch,
-            )
-            .map(|(body, second, carry)| {
+            );
+            return carry.is_some_and(|carry| {
                 self.prev_offsets = block_offsets;
                 self.carry = carry;
-                (body, second)
+                true
             });
         }
 
@@ -605,15 +607,17 @@ impl Encoder {
             let (sequences, new_offsets) =
                 optimal_parse_2pass(&mut self.matcher, buffer, &cfg, reprice_passes);
             if sequences.is_empty() {
-                return None;
+                return false;
             }
             finish_compressed_block(
+                &mut self.out_buf,
+                last,
                 buf_len - start,
                 &reconstruct_literals(buffer, start, &sequences),
                 &sequences,
-                new_offsets,
                 &self.carry,
             )
+            .map(|carry| (carry, new_offsets))
         } else {
             // Greedy / lazy parse with repeat-offset awareness. Positions in the
             // current block are spliced into the chain lazily up to `pos`.
@@ -713,21 +717,23 @@ impl Encoder {
 
             let _ = lit_start;
             if sequences.is_empty() {
-                return None;
+                return false;
             }
             finish_compressed_block(
+                &mut self.out_buf,
+                last,
                 buf_len - start,
                 &reconstruct_literals(buffer, start, &sequences),
                 &sequences,
-                block_offsets,
                 &self.carry,
             )
+            .map(|carry| (carry, block_offsets))
         };
 
-        body.map(|(body, carry, committed_offsets)| {
+        body.is_some_and(|(carry, committed_offsets)| {
             self.prev_offsets = committed_offsets;
             self.carry = carry;
-            (body, None)
+            true
         })
     }
 }
@@ -741,74 +747,85 @@ pub(crate) struct EntropyCarry {
     seq: SeqTables,
 }
 
-/// Shared back half of block compression: reconstruct the literal byte stream
-/// from the chosen sequences, build the literals + sequences sections, and
-/// return `(body, carry, committed_offsets)` if the compressed body beats a
-/// Raw_Block. The caller commits the returned state. Free function so both
-/// the greedy/lazy and the optimal parsers can share it without aliasing
-/// `self.pending` (which `buffer` borrows) against `&mut self`.
+/// Shared back half of block compression: build the literals + sequences
+/// sections of a block of `block_len` bytes from its literals and
+/// sequences and append it to `out` as a Compressed_Block (`last` flags the
+/// frame's final block) if that beats a Raw_Block, returning the tables it
+/// leaves (which the caller commits); `None`, with `out` untouched,
+/// otherwise. Free function so both the greedy/lazy and the optimal parsers
+/// can share it without aliasing `self.pending` (which `buffer` borrows)
+/// against `&mut self`.
 fn finish_compressed_block(
+    out: &mut Vec<u8>,
+    last: bool,
     block_len: usize,
     literals: &[u8],
     sequences: &[Seq],
-    block_offsets: [u32; 3],
     carry: &EntropyCarry,
-) -> Option<(Vec<u8>, EntropyCarry, [u32; 3])> {
+) -> Option<EntropyCarry> {
     let mut coded = Vec::with_capacity(sequences.len());
     let mut hists = [[0u32; 64]; 3];
     sequence_codes(sequences, &mut coded, &mut hists);
     let freq = histogram(literals);
-    encode_block(block_len, literals, &freq, &coded, &hists, carry)
-        .map(|(body, carry)| (body, carry, block_offsets))
+    encode_block(out, last, block_len, literals, &freq, &coded, &hists, carry)
 }
 
-/// Compressed body of a block of `block_len` bytes whose literals are
+/// Append a Compressed_Block of `block_len` bytes whose literals are
 /// `literals` (with byte histogram `freq`) and whose sequences are coded as
-/// `seqs` (with code histograms `hists`), and the tables it leaves; `None`
-/// if it isn't smaller than the block.
+/// `seqs` (with code histograms `hists`) to `out`, and return the tables it
+/// leaves; `None`, with `out` untouched, if it wouldn't be smaller than the
+/// block.
+#[allow(clippy::too_many_arguments)]
 fn encode_block(
+    out: &mut Vec<u8>,
+    last: bool,
     block_len: usize,
     literals: &[u8],
     freq: &[u32; 256],
     seqs: &[CodedSeq],
     hists: &CodeHists,
     carry: &EntropyCarry,
-) -> Option<(Vec<u8>, EntropyCarry)> {
-    let (lit_section, new_lengths) = build_literals_section(literals, freq, carry.huff.as_ref());
-    let (seq_section, seq) = build_sequences_section(seqs, hists, &carry.seq);
-    let carry = EntropyCarry {
-        huff: new_lengths.or(carry.huff),
-        seq,
-    };
-    let total = lit_section.len() + seq_section.len();
-    if total >= block_len {
+) -> Option<EntropyCarry> {
+    let start = out.len();
+    // The block header, filled in below.
+    out.extend_from_slice(&[0; 3]);
+    let new_lengths = write_literals_section(out, literals, freq, carry.huff.as_ref());
+    let seq = write_sequences_section(out, seqs, hists, &carry.seq);
+    let body = out.len() - start - 3;
+    if body >= block_len {
+        out.truncate(start);
         return None; // Not worth compressing.
     }
-    let mut body = Vec::with_capacity(total);
-    body.extend_from_slice(&lit_section);
-    body.extend_from_slice(&seq_section);
-    Some((body, carry))
+    let bh = u32::from(last) | 2 << 1 | (body as u32) << 3;
+    out[start..start + 3].copy_from_slice(&bh.to_le_bytes()[..3]);
+    Some(EntropyCarry {
+        huff: new_lengths.or(carry.huff),
+        seq,
+    })
 }
 
 /// Block compression for the fast and double-fast matchers, whose
-/// sequences and literals come ready in a [`SeqStore`]: the body (or, with
-/// `may_split`, possibly two bodies to go out as consecutive blocks) and
-/// the tables left for the next block. `None` if the block isn't
-/// compressible.
+/// sequences and literals come ready in a [`SeqStore`]: append the
+/// Compressed_Block (or, with `may_split`, possibly two consecutive ones)
+/// to `out` and return the tables left for the next block; `None`, with
+/// `out` untouched, if the block isn't compressible.
 ///
 /// With `may_split` the block is cut in two at the first sequence boundary
 /// past its middle when the two halves' literal and code statistics differ
 /// enough that coding them apart, each with its own tables, is predicted to
 /// save more than the extra headers cost. The repeat offsets run on across
 /// the cut, so both halves must then compress.
+#[allow(clippy::too_many_arguments)]
 fn compress_fast_block(
+    out: &mut Vec<u8>,
+    last: bool,
     block_len: usize,
     literals: &[u8],
     sequences: &[Seq],
     may_split: bool,
     carry: &EntropyCarry,
     scratch: &mut CodeScratch,
-) -> Option<(Vec<u8>, Option<Vec<u8>>, EntropyCarry)> {
+) -> Option<EntropyCarry> {
     let may_split = may_split && block_len >= 16 * 1024 && sequences.len() >= 64;
     // The sequences starting in the first half of the block, and those
     // after, are counted apart ...
@@ -843,18 +860,30 @@ fn compress_fast_block(
                 .iter()
                 .map(|s| (s.literal_length + s.match_length) as usize)
                 .sum();
-            if let Some((body1, carry1)) =
-                encode_block(len1, &literals[..nl], &f1, &coded[..k], &hists[0], carry)
-                && let Some((body2, carry2)) = encode_block(
+            let start = out.len();
+            if let Some(carry1) = encode_block(
+                out,
+                false,
+                len1,
+                &literals[..nl],
+                &f1,
+                &coded[..k],
+                &hists[0],
+                carry,
+            ) {
+                if let Some(carry2) = encode_block(
+                    out,
+                    last,
                     block_len - len1,
                     &literals[nl..],
                     &f2,
                     &coded[k..],
                     &hists[1],
                     &carry1,
-                )
-            {
-                return Some((body1, Some(body2), carry2));
+                ) {
+                    return Some(carry2);
+                }
+                out.truncate(start);
             }
         }
     } else {
@@ -866,8 +895,7 @@ fn compress_fast_block(
             *w += h;
         }
     }
-    encode_block(block_len, literals, &freq, coded, &whole, carry)
-        .map(|(body, carry)| (body, None, carry))
+    encode_block(out, last, block_len, literals, &freq, coded, &whole, carry)
 }
 
 /// Order-0 cost of `hist` (whose counts sum to `n`), in 1/256 bits, plus a
@@ -995,7 +1023,7 @@ impl FseDist {
 /// order) of the last block, where it had any.
 pub(crate) type SeqTables = [Option<FseDist>; 3];
 
-/// Build the sequence section bytes: header (count + symbol-modes byte)
+/// Append the sequence section: header (count + symbol-modes byte)
 /// followed by the FSE-encoded sequence bitstream.
 ///
 /// Per-table mode selection: for each of LL/OF/ML we try the predefined
@@ -1003,11 +1031,12 @@ pub(crate) type SeqTables = [Option<FseDist>; 3];
 /// block's actual code histogram, and the previous block's distribution
 /// (`prev`, Repeat_Mode). Whichever produces the smallest estimated byte
 /// count wins. Also returns the distributions now in force.
-fn build_sequences_section(
+fn write_sequences_section(
+    out: &mut Vec<u8>,
     seqs: &[CodedSeq],
     hists: &CodeHists,
     prev: &SeqTables,
-) -> (Vec<u8>, SeqTables) {
+) -> SeqTables {
     let n = seqs.len() as u32;
     let (ll_hist, of_hist, ml_hist) = (&hists[0][..36], &hists[1][..32], &hists[2][..53]);
     let n_codes = seqs.len();
@@ -1038,8 +1067,8 @@ fn build_sequences_section(
         prev[2].as_ref(),
     );
 
-    // Build the sequences-section bytes.
-    let mut out = encode_sequence_count(n);
+    // The sequences-section bytes.
+    out.extend_from_slice(&encode_sequence_count(n));
     // Symbol_Compression_Modes byte: bits [7:6]=LL_Mode, [5:4]=OF_Mode,
     // [3:2]=ML_Mode, [1:0]=Reserved.
     let modes: u8 = (ll_mode << 6) | (of_mode << 4) | (ml_mode << 2);
@@ -1048,8 +1077,8 @@ fn build_sequences_section(
     out.extend_from_slice(&of_header);
     out.extend_from_slice(&ml_header);
 
-    encode_sequences_bitstream(seqs, [&ll_enc, &of_enc, &ml_enc], &mut out);
-    (out, [Some(ll_dist), Some(of_dist), Some(ml_dist)])
+    encode_sequences_bitstream(seqs, [&ll_enc, &of_enc, &ml_enc], out);
+    [Some(ll_dist), Some(of_dist), Some(ml_dist)]
 }
 
 /// Append the FSE bitstream of the sequences [`sequence_codes`] coded as
@@ -1153,19 +1182,7 @@ impl Encoder {
             self.roll_history_from_pending();
             return;
         }
-        if let Some((body, second)) = self.try_compress_block() {
-            Self::push_block_header(
-                &mut self.out_buf,
-                body.len() as u32,
-                2,
-                last && second.is_none(),
-            );
-            self.out_buf.extend_from_slice(&body);
-            if let Some(body) = second {
-                Self::push_block_header(&mut self.out_buf, body.len() as u32, 2, last);
-                self.out_buf.extend_from_slice(&body);
-            }
-        } else {
+        if !self.try_compress_block(last) {
             // Fall back to Raw_Block.
             Self::append_raw_block(&mut self.out_buf, &self.window[self.block_start..], last);
         }
@@ -1786,12 +1803,13 @@ fn optimal_parse_2pass(
 fn predicted_block_cost(buffer: &[u8], start: usize, sequences: &[Seq]) -> usize {
     let all_literals = reconstruct_literals(buffer, start, sequences);
     let freq = histogram(&all_literals);
-    let (lit_section, _) = build_literals_section(&all_literals, &freq, None);
+    let mut out = Vec::new();
+    write_literals_section(&mut out, &all_literals, &freq, None);
     let mut coded = Vec::with_capacity(sequences.len());
     let mut hists = [[0u32; 64]; 3];
     sequence_codes(sequences, &mut coded, &mut hists);
-    let (seq_section, _) = build_sequences_section(&coded, &hists, &[None; 3]);
-    lit_section.len() + seq_section.len()
+    write_sequences_section(&mut out, &coded, &hists, &[None; 3]);
+    out.len()
 }
 
 /// Find the best (distance, length) match at `pos`, mixing repeat-offset
@@ -2125,52 +2143,50 @@ impl SeqSink<'_> {
     }
 }
 
-/// Build a Raw_Literals_Block section: literal-section header + raw bytes.
-fn build_raw_literals_section_one(literals: &[u8]) -> Vec<u8> {
+/// Append a Raw_Literals_Block section: literal-section header + raw bytes.
+fn write_raw_literals_section(out: &mut Vec<u8>, literals: &[u8]) {
     let regen = literals.len();
-    let mut out = Vec::with_capacity(3 + regen);
     // Raw_Literals_Block = type 0. Choose Size_Format to fit `regen`.
     if regen < 32 {
         // 1-byte header: SF=00, type=00. Size in upper 5 bits.
-        let hdr = (regen as u8) << 3;
-        out.push(hdr);
+        out.push((regen as u8) << 3);
     } else if regen < 4096 {
         // 2-byte header: SF=01, 12-bit regen.
         let byte0 = (((regen & 0xF) as u8) << 4) | (0b01 << 2);
         let byte1 = (regen >> 4) as u8;
-        out.push(byte0);
-        out.push(byte1);
+        out.extend_from_slice(&[byte0, byte1]);
     } else {
         // 3-byte header: SF=11, 20-bit regen.
         let byte0 = (((regen & 0xF) as u8) << 4) | (0b11 << 2);
         let byte1 = ((regen >> 4) & 0xFF) as u8;
         let byte2 = ((regen >> 12) & 0xFF) as u8;
-        out.push(byte0);
-        out.push(byte1);
-        out.push(byte2);
+        out.extend_from_slice(&[byte0, byte1, byte2]);
     }
     out.extend_from_slice(literals);
-    out
 }
 
-/// Build the literals section, choosing the smallest of: Compressed
+/// Append the literals section, choosing the smallest of: Compressed
 /// (Block_Type=10, fresh Huffman tree), Treeless (Block_Type=11, reusing
-/// `prev_lengths`), or Raw (Block_Type=00). Returns `(section_bytes, new_huff_lengths)`
-/// where `new_huff_lengths` is `Some` iff the picked section carries — or
-/// reuses — a Huffman tree (i.e. the next block could use Treeless from it).
+/// `prev_lengths`), or Raw (Block_Type=00). `freq` is the byte histogram
+/// of `literals`. Returns the Huffman lengths the section carries or
+/// reuses — `Some` iff the next block could use Treeless from them.
 ///
 /// The two Huffman candidates are compared by their predicted size (exact
 /// up to the padding of the last byte of each stream), and only the better
 /// one is encoded.
-fn build_literals_section(
+fn write_literals_section(
+    out: &mut Vec<u8>,
     literals: &[u8],
     freq: &[u32; 256],
     prev_lengths: Option<&HuffLengths>,
-) -> (Vec<u8>, Option<HuffLengths>) {
+) -> Option<HuffLengths> {
     let regen = literals.len();
-    let raw = |literals: &[u8]| (build_raw_literals_section_one(literals), None);
+    let raw = |out: &mut Vec<u8>| {
+        write_raw_literals_section(out, literals);
+        None
+    };
     if regen < 32 {
-        return raw(literals);
+        return raw(out);
     }
     // Fresh tree and its serialisation.
     let fresh = build_huff_lengths(freq)
@@ -2191,25 +2207,22 @@ fn build_literals_section(
     // header and jump table) is no smaller than the raw bytes.
     let best_cost = if use_prev { prev_cost } else { fresh_cost };
     if best_cost.is_none_or(|c| c + 8 >= regen + 3) {
-        return raw(literals);
+        return raw(out);
     }
-    let raw_len = raw_literals_section_len(regen);
-    let try_fresh = || {
+    let try_fresh = |out: &mut Vec<u8>| {
         let (lengths, tree) = fresh.as_ref()?;
-        let section = try_build_huffman_literals_section_with(literals, lengths, Some(tree))?;
-        (section.len() < raw_len).then_some((section, Some(*lengths)))
+        write_huffman_literals(out, literals, lengths, Some(tree)).then_some(*lengths)
     };
-    let try_prev = || {
+    let try_prev = |out: &mut Vec<u8>| {
         let lengths = prev?;
-        let section = try_build_huffman_literals_section_with(literals, lengths, None)?;
-        (section.len() < raw_len).then_some((section, Some(*lengths)))
+        write_huffman_literals(out, literals, lengths, None).then_some(*lengths)
     };
     let picked = if use_prev {
-        try_prev().or_else(try_fresh)
+        try_prev(out).or_else(|| try_fresh(out))
     } else {
-        try_fresh().or_else(try_prev)
+        try_fresh(out).or_else(|| try_prev(out))
     };
-    picked.unwrap_or_else(|| raw(literals))
+    picked.or_else(|| raw(out))
 }
 
 /// The smaller serialisation of a Huffman tree: direct nibble-packed weights
@@ -2239,124 +2252,85 @@ fn raw_literals_section_len(regen: usize) -> usize {
     header + regen
 }
 
-/// Try building a literals section using a Huffman tree.
+/// Append a literals section using a Huffman tree, if it comes out smaller
+/// than the Raw_Literals_Block of the same bytes; returns whether it did
+/// (`out` is untouched otherwise).
 ///
 /// With `tree = Some(description)`, emits a Compressed_Literals_Block
 /// (Block_Type=10) carrying that serialised tree; with `None`, a
 /// Treeless_Literals_Block (Block_Type=11) reusing the previous block's
 /// tree, which the caller has checked codes every byte of `literals`.
 ///
-/// Returns `None` if a structural limit is exceeded (regen/comp size beyond
+/// Also fails if a structural limit is exceeded (regen/comp size beyond
 /// 18 bits, a stream over 64 KiB, etc.).
-fn try_build_huffman_literals_section_with(
+fn write_huffman_literals(
+    out: &mut Vec<u8>,
     literals: &[u8],
     lengths: &HuffLengths,
     tree: Option<&[u8]>,
-) -> Option<Vec<u8>> {
+) -> bool {
     let regen = literals.len();
-    if regen == 0 {
-        return None;
-    }
-    if regen > (1 << 18) - 1 {
-        return None; // Exceeds the SF=11 18-bit field.
+    if regen == 0 || regen > (1 << 18) - 1 {
+        // The latter exceeds the SF=11 18-bit field.
+        return false;
     }
     let fresh_tree = tree.is_some();
-    let tree_bytes = tree.unwrap_or(&[]);
     let enc = build_huff_encoder(lengths);
 
-    // Encode the literal stream(s) straight into the payload, after the
-    // tree description and (for 4 streams) the jump table.
+    // Header layout by size: one stream with 10-bit sizes (Size_Format 00)
+    // up to 1023 bytes, then four streams with 14-bit (10) and 18-bit (11)
+    // sizes. A compressed size that doesn't fit the format the
+    // regenerated size picks makes the section larger than the raw one,
+    // which is rejected anyway.
     let use_4_stream = regen > 1023;
-    let mut payload = Vec::with_capacity(tree_bytes.len() + 6 + regen + regen / 4 + 64);
-    payload.extend_from_slice(tree_bytes);
+    let (sf, header_bytes, size_limit): (u8, usize, usize) = if !use_4_stream {
+        (0b00, 3, 1 << 10)
+    } else if regen < 16384 {
+        (0b10, 4, 1 << 14)
+    } else {
+        (0b11, 5, 1 << 18)
+    };
+    let start = out.len();
+    out.extend_from_slice(&[0; 5][..header_bytes]);
+    // The streams go straight into the section, after the tree
+    // description and (for 4 streams) the jump table.
+    out.extend_from_slice(tree.unwrap_or(&[]));
     if use_4_stream {
-        let jump = payload.len();
-        payload.extend_from_slice(&[0; 6]);
+        let jump = out.len();
+        out.extend_from_slice(&[0; 6]);
         let per = regen.div_ceil(4);
         let mut sizes = [0usize; 3];
         for (k, part) in literals.chunks(per).enumerate() {
-            let len = append_huff_stream(&enc, part, &mut payload);
+            let len = append_huff_stream(&enc, part, out);
             if k < 3 {
                 sizes[k] = len;
             }
         }
         for (k, &len) in sizes.iter().enumerate() {
-            let len = u16::try_from(len).ok()?;
-            payload[jump + 2 * k..jump + 2 * k + 2].copy_from_slice(&len.to_le_bytes());
+            let Ok(len) = u16::try_from(len) else {
+                out.truncate(start);
+                return false;
+            };
+            out[jump + 2 * k..jump + 2 * k + 2].copy_from_slice(&len.to_le_bytes());
         }
     } else {
-        append_huff_stream(&enc, literals, &mut payload);
+        append_huff_stream(&enc, literals, out);
     }
 
-    let comp_size = payload.len();
-
-    // Pick Size_Format / header layout.
-    let (sf, header_bytes): (u8, usize) = if !use_4_stream {
-        if regen >= 1024 || comp_size >= 1024 {
-            return None;
-        }
-        (0b00, 3)
-    } else if regen < 1024 && comp_size < 1024 {
-        (0b01, 3)
-    } else if regen < 16384 && comp_size < 16384 {
-        (0b10, 4)
-    } else if regen < (1 << 18) && comp_size < (1 << 18) {
-        (0b11, 5)
-    } else {
-        return None;
-    };
-
+    let comp_size = out.len() - start - header_bytes;
+    if comp_size >= size_limit || out.len() - start >= raw_literals_section_len(regen) {
+        out.truncate(start);
+        return false;
+    }
     let lit_block_type: u8 = if fresh_tree { 0b10 } else { 0b11 };
-    let lhd_low_4_bits = lit_block_type | (sf << 2); // bits 0..3 of byte 0.
-
-    let mut out = Vec::with_capacity(header_bytes + comp_size);
-    match (sf, header_bytes) {
-        (0b00, 3) | (0b01, 3) => {
-            // 24-bit field: [LHD low 4 = type+sf][regen 10][comp 10] = 24 bits.
-            // Layout (decoder formula):
-            //   byte0 = lhd_low_4 | ((regen & 0xF) << 4)
-            //   byte1 = (regen >> 4) | ((comp & 0x3) << 6)
-            //   byte2 = (comp >> 2)
-            let b0 = lhd_low_4_bits | (((regen & 0xF) as u8) << 4);
-            let b1 = ((regen >> 4) as u8 & 0x3F) | (((comp_size & 0x3) as u8) << 6);
-            let b2 = (comp_size >> 2) as u8;
-            out.push(b0);
-            out.push(b1);
-            out.push(b2);
-        }
-        (0b10, 4) => {
-            // 32-bit field: [LHD low 4][regen 14][comp 14].
-            //   byte0 = lhd_low_4 | ((regen & 0xF) << 4)
-            //   byte1 = (regen >> 4) & 0xFF
-            //   byte2 = ((regen >> 12) & 0x3) | ((comp & 0x3F) << 2)
-            //   byte3 = (comp >> 6)
-            let b0 = lhd_low_4_bits | (((regen & 0xF) as u8) << 4);
-            let b1 = ((regen >> 4) & 0xFF) as u8;
-            let b2 = (((regen >> 12) & 0x3) as u8) | (((comp_size & 0x3F) as u8) << 2);
-            let b3 = (comp_size >> 6) as u8;
-            out.push(b0);
-            out.push(b1);
-            out.push(b2);
-            out.push(b3);
-        }
-        (0b11, 5) => {
-            // 40-bit field: [LHD low 4][regen 18][comp 18].
-            // bits = byte0 | (byte1<<8) | (byte2<<16) | (byte3<<24) | (byte4<<32)
-            // regen = (bits >> 4) & 0x3FFFF
-            // comp  = (bits >> 22) & 0x3FFFF
-            let bits: u64 = (lhd_low_4_bits as u64)
-                | ((regen as u64 & 0x3_FFFF) << 4)
-                | ((comp_size as u64 & 0x3_FFFF) << 22);
-            out.push((bits & 0xFF) as u8);
-            out.push(((bits >> 8) & 0xFF) as u8);
-            out.push(((bits >> 16) & 0xFF) as u8);
-            out.push(((bits >> 24) & 0xFF) as u8);
-            out.push(((bits >> 32) & 0xFF) as u8);
-        }
-        _ => unreachable!(),
-    }
-    out.extend_from_slice(&payload);
-    Some(out)
+    // Literals_Section_Header: [type 2][Size_Format 2][Regenerated_Size]
+    // [Compressed_Size], little-endian, the two sizes 10, 14 or 18 bits.
+    let size_bits = 4 * header_bytes as u32 - 2;
+    let bits: u64 = u64::from(lit_block_type | sf << 2)
+        | (regen as u64) << 4
+        | (comp_size as u64) << (4 + size_bits);
+    out[start..start + header_bytes].copy_from_slice(&bits.to_le_bytes()[..header_bytes]);
+    true
 }
 
 /// Map an LZ77 (distance, literal_length) into the encoded `offset_value`
