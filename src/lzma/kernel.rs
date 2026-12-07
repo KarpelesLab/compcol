@@ -83,6 +83,7 @@ pub(crate) mod test_stats {
         static DICT_BYTES: Cell<u64> = const { Cell::new(0) };
     }
 
+    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
     pub(crate) fn reset() {
         CORES_BUILT.with(|c| c.set(0));
         DICT_BYTES.with(|c| c.set(0));
@@ -93,6 +94,7 @@ pub(crate) mod test_stats {
         CORES_BUILT.with(|c| c.get())
     }
 
+    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
     pub(crate) fn dict_bytes() -> u64 {
         DICT_BYTES.with(|c| c.get())
     }
