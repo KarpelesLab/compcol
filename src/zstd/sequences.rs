@@ -30,6 +30,8 @@ const TABLE_CAP: usize = 512;
 /// Entries of [`SeqTables`]: the three fields' slots, padded to a power of
 /// two so that a state indexes it after a mask instead of a bounds check.
 const TABLES_LEN: usize = 4 * TABLE_CAP;
+/// Bit masks after the tables in [`SeqTables`]: one per bit count up to 31.
+const MASKS: usize = 32;
 
 /// One state of a sequence decoding table: the FSE transition plus the
 /// symbol already turned into its base value and extra-bit count, so the
@@ -85,7 +87,11 @@ impl SeqEntry {
 /// produces states inside its own slot, and the mask keeps anything else
 /// from leaving the array.
 struct SeqTables {
-    entries: Box<[SeqEntry; TABLES_LEN]>,
+    /// The three slots, then [`MASKS`] entries whose `base` is the mask of
+    /// as many low bits as their index, `(1 << n) - 1`, for [`run_batch`]'s
+    /// reader: next to the tables, they are read through the same base
+    /// register.
+    entries: Box<[SeqEntry; TABLES_LEN + MASKS]>,
     /// Accuracy log of each slot's table.
     log: [u8; 3],
 }
@@ -93,7 +99,12 @@ struct SeqTables {
 impl SeqTables {
     fn new() -> Self {
         Self {
-            entries: Box::new([SeqEntry::default(); TABLES_LEN]),
+            entries: Box::new(core::array::from_fn(|i| SeqEntry {
+                base: i
+                    .checked_sub(TABLES_LEN)
+                    .map_or(0, |n| (1u32 << n).wrapping_sub(1)),
+                ..SeqEntry::default()
+            })),
             log: [0; 3],
         }
     }
@@ -553,26 +564,29 @@ fn run_batch(
         // 31 + 16 + 16) take a second slide after the offset (31) and match
         // length (16), which end by bit 54. A slide moves the window by at
         // most 8 bytes, then 6.
-        bpos -= used >> 3;
-        used &= 7;
-        window = load_window(data, bpos as usize);
+        slide(data, &mut bpos, &mut used, &mut window);
         let of = &t[of_s & (TABLES_LEN - 1)];
         let mle = &t[ml_s & (TABLES_LEN - 1)];
         let lle = &t[ll_s & (TABLES_LEN - 1)];
         // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
         // match length, then literal length.
-        let offset_value = of.base.wrapping_add(read_bits(window, &mut used, of.extra));
-        let ml = mle.base + read_bits(window, &mut used, mle.extra);
+        let offset_value = of
+            .base
+            .wrapping_add(rot_bits(window, &mut used, of.extra, t));
+        let ml = mle.base + rot_bits(window, &mut used, mle.extra, t);
         if u32::from(of.extra) + u32::from(mle.extra) + u32::from(lle.extra) > 31 {
-            bpos -= used >> 3;
-            used &= 7;
-            window = load_window(data, bpos as usize);
+            slide(data, &mut bpos, &mut used, &mut window);
         }
-        let ll = lle.base + read_bits(window, &mut used, lle.extra);
-        // Advance states: LL, ML, OF (RFC ordering).
-        ll_s = usize::from(lle.next) + read_bits(window, &mut used, lle.nb) as usize;
-        ml_s = usize::from(mle.next) + read_bits(window, &mut used, mle.nb) as usize;
-        of_s = usize::from(of.next) + read_bits(window, &mut used, of.nb) as usize;
+        let ll = lle.base + rot_bits(window, &mut used, lle.extra, t);
+        // Advance states: LL, ML, OF (RFC ordering). The bit counts are
+        // summed apart from the reads, which keeps the next slide's wait
+        // for them short.
+        let (nl, nm, no) = (u32::from(lle.nb), u32::from(mle.nb), u32::from(of.nb));
+        let rot = |r: u32, n: u32| window.rotate_left(r) as u32 & mask(t, n);
+        ll_s = usize::from(lle.next) + rot(used + nl, nl) as usize;
+        ml_s = usize::from(mle.next) + rot(used + (nl + nm), nm) as usize;
+        of_s = usize::from(of.next) + rot(used + (nl + nm + no), no) as usize;
+        used += nl + nm + no;
 
         // Repeat offsets (see `apply_offset`).
         let offset = if offset_value > 3 {
@@ -618,7 +632,7 @@ fn run_batch(
                 if ll <= 32 {
                     d[16..].copy_from_slice(&l[16..]);
                 } else {
-                    view[p + 16..mstart].copy_from_slice(&literals[lp + 16..lit_next]);
+                    copy_literals_long(view, p, literals, lp, ll);
                 }
             }
             let src = mstart - offset;
@@ -631,7 +645,7 @@ fn run_batch(
                     chunk::<16>(w, 16, offset + 16);
                 }
             } else {
-                copy_match_wide_from(view, src, mstart, offset, ml);
+                copy_match_other(view, src, mstart, offset, ml);
             }
         } else {
             if end > lim {
@@ -653,6 +667,45 @@ fn run_batch(
     res
 }
 
+/// Slide [`run_batch`]'s window at `data[*pos..]` down by the whole bytes
+/// read (`*used <= 64`), leaving at most 7 bits of the new one read. The
+/// caller keeps `*pos` at least 8 bytes from the start of `data`.
+#[inline(always)]
+fn slide(data: &[u8], pos: &mut u32, used: &mut u32, window: &mut u64) {
+    *pos -= *used >> 3;
+    *used &= 7;
+    *window = load_window(data, *pos as usize);
+}
+
+/// Read the `n` bits (`n < 32`) of `window` after the `used`
+/// first, MSB-first, and advance `used` past them: rotating the window
+/// left by `used + n` brings them to the bottom. Each read depends on the
+/// window and the running count only, not on the read before it. The
+/// caller keeps `*used + n <= 64`.
+#[inline(always)]
+fn rot_bits(window: u64, used: &mut u32, n: u8, t: &[SeqEntry; TABLES_LEN + MASKS]) -> u32 {
+    *used += u32::from(n);
+    window.rotate_left(*used) as u32 & mask(t, u32::from(n))
+}
+
+/// `(1 << n) - 1` for `n < 32`, from the masks after the tables.
+#[inline(always)]
+fn mask(t: &[SeqEntry; TABLES_LEN + MASKS], n: u32) -> u32 {
+    t[TABLES_LEN + (n as usize & (MASKS - 1))].base
+}
+
+/// [`run_batch`]'s literal copies past the first 32 bytes, out of line.
+#[inline(never)]
+fn copy_literals_long(out: &mut [u8], dst: usize, lits: &[u8], src: usize, n: usize) {
+    out[dst + 16..dst + n].copy_from_slice(&lits[src + 16..src + n]);
+}
+
+/// [`run_batch`]'s matches other than the common short ones, out of line.
+#[inline(never)]
+fn copy_match_other(out: &mut [u8], src: usize, dst: usize, offset: usize, n: usize) {
+    copy_match_wide_from(out, src, dst, offset, n);
+}
+
 /// The 8 bytes of `data` at `pos` as a little-endian word.
 #[inline(always)]
 fn load_window(data: &[u8], pos: usize) -> u64 {
@@ -661,18 +714,8 @@ fn load_window(data: &[u8], pos: usize) -> u64 {
     u64::from_le_bytes(w)
 }
 
-/// The `n` bits of `window` after the `used` first (MSB-first), `used`
-/// advanced past them. The caller keeps `used + n <= 64`.
-#[inline(always)]
-fn read_bits(window: u64, used: &mut u32, n: u8) -> u32 {
-    let top = window.wrapping_shl(*used);
-    *used += u32::from(n);
-    // `>> 1 >> (63 - n)` is `>> (64 - n)` that also yields 0 for n == 0.
-    ((top >> 1) >> (!n & 63)) as u32
-}
-
 /// Bitstream bytes one sequence of [`decode_execute`]'s batches may slide
-/// the window down by: 8 with up to 64 bits used before the first slide, 6
+/// the window down by: 8 with up to 64 bits read before the first slide, 6
 /// more with up to 54 before the second.
 const FAST_SEQ_BYTES: usize = 14;
 
