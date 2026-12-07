@@ -362,10 +362,11 @@ buffer, with length/distance codes and extra bits merged into one write.
 
 ## Known issues surfaced by the bench
 
-1. **`brotli` quality 9–11** is about 2× faster than before the 2026-12
-   pass and quality 11 beats `brotli -q 11` on speed, but quality 9 is
-   still several times slower than `brotli -q 9`, and quality 11 output
-   is 1–10% larger than the reference's.
+1. **`brotli` quality 9** keeps a full optimal parse: its output is
+   about 8% smaller than `brotli -q 9`, but it is about 7× slower.
+   Quality 10 is smaller and faster than `brotli -q 10`; quality 11 is
+   ~2.7× faster than `brotli -q 11` and ~1.4% larger (system brotli
+   finds more dictionary matches on text).
 2. **`lzma` / `xz` level 3** uses the binary tree with an optimal parse:
    smaller than `xz -3` but 2–3× slower.
 3. **`zstd` level 2 encode** runs at 77–85% of the reference; closing
