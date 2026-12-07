@@ -27,6 +27,9 @@ use crate::zstd::fse::{
 
 /// Largest FSE table a sequence section can carry: accuracy log 9.
 const TABLE_CAP: usize = 512;
+/// Entries of [`SeqTables`]: the three fields' slots, padded to a power of
+/// two so that a state indexes it after a mask instead of a bounds check.
+const TABLES_LEN: usize = 4 * TABLE_CAP;
 
 /// One state of a sequence decoding table: the FSE transition plus the
 /// symbol already turned into its base value and extra-bit count, so the
@@ -39,100 +42,94 @@ struct SeqEntry {
     extra: u8,
     /// FSE bits read for the next state.
     nb: u8,
-    /// FSE baseline of the next state.
+    /// FSE baseline of the next state, as an index into [`SeqTables`]
+    /// (the field's slot start included).
     next: u16,
 }
 
-/// A sequence decoding table, laid out for the largest accuracy log so a
-/// state indexes it after a mask instead of a bounds check. A table built
-/// from a valid distribution only ever produces states below `1 << log`; the
-/// mask keeps anything else from leaving the array.
-struct SeqTable {
-    entries: Box<[SeqEntry; TABLE_CAP]>,
-    log: u8,
+/// The decoding tables of the three fields (literal lengths, offsets, match
+/// lengths, in that order), one [`TABLE_CAP`]-entry slot each, in one array
+/// so the decode loop keeps a single base pointer. A state is an index into
+/// the whole array; a table built from a valid distribution only ever
+/// produces states inside its own slot, and the mask keeps anything else
+/// from leaving the array.
+struct SeqTables {
+    entries: Box<[SeqEntry; TABLES_LEN]>,
+    /// Accuracy log of each slot's table.
+    log: [u8; 3],
 }
 
-impl SeqTable {
+impl SeqTables {
     fn new() -> Self {
         Self {
-            entries: Box::new([SeqEntry::default(); TABLE_CAP]),
-            log: 0,
+            entries: Box::new([SeqEntry::default(); TABLES_LEN]),
+            log: [0; 3],
         }
     }
 
-    /// Build from a decoded FSE table for the field `kind`.
-    fn fill(&mut self, t: &FseTable, kind: TableKind) -> Result<(), Error> {
+    /// Build slot `k` from a decoded FSE table for the field `kind`.
+    fn fill(&mut self, k: usize, t: &FseTable, kind: TableKind) -> Result<(), Error> {
         if t.entries.len() > TABLE_CAP {
             return Err(Error::Corrupt);
         }
-        for (slot, fe) in self.entries.iter_mut().zip(&t.entries) {
+        let start = k * TABLE_CAP;
+        let slot = &mut self.entries[start..start + TABLE_CAP];
+        for (e, fe) in slot.iter_mut().zip(&t.entries) {
             let (base, extra) = kind.base_extra(fe.symbol)?;
-            *slot = SeqEntry {
+            *e = SeqEntry {
                 base,
                 extra,
                 nb: fe.num_bits,
-                next: fe.base_state,
+                next: fe.base_state + start as u16,
             };
         }
-        self.log = t.accuracy_log;
+        self.log[k] = t.accuracy_log;
         Ok(())
     }
 
     /// RLE_Mode: one state that always yields `symbol` and reads no bits.
-    fn fill_rle(&mut self, symbol: u8, kind: TableKind) -> Result<(), Error> {
+    fn fill_rle(&mut self, k: usize, symbol: u8, kind: TableKind) -> Result<(), Error> {
         let (base, extra) = kind.base_extra(u16::from(symbol))?;
-        self.entries[0] = SeqEntry {
+        let start = k * TABLE_CAP;
+        self.entries[start] = SeqEntry {
             base,
             extra,
             nb: 0,
-            next: 0,
+            next: start as u16,
         };
-        self.log = 0;
+        self.log[k] = 0;
         Ok(())
     }
 
-    /// Copy the states of `other`.
-    fn copy_from(&mut self, other: &SeqTable) {
-        let n = 1usize << other.log;
-        self.entries[..n].copy_from_slice(&other.entries[..n]);
-        self.log = other.log;
+    /// Copy slot `k` of `other`.
+    fn copy_from(&mut self, k: usize, other: &SeqTables) {
+        let start = k * TABLE_CAP;
+        let end = start + (1usize << other.log[k]);
+        self.entries[start..end].copy_from_slice(&other.entries[start..end]);
+        self.log[k] = other.log[k];
     }
 
     #[inline(always)]
     fn get(&self, state: usize) -> SeqEntry {
-        self.entries[state & (TABLE_CAP - 1)]
+        self.entries[state & (TABLES_LEN - 1)]
     }
 }
 
 /// The three predefined distributions, built once per decoder.
-struct DefaultTables {
-    ll: SeqTable,
-    of: SeqTable,
-    ml: SeqTable,
-}
-
-impl DefaultTables {
-    fn build() -> Result<Box<Self>, Error> {
-        let mut t = Box::new(Self {
-            ll: SeqTable::new(),
-            of: SeqTable::new(),
-            ml: SeqTable::new(),
-        });
-        t.ll.fill(&default_ll_table(), TableKind::LiteralLength)?;
-        t.of.fill(&default_of_table(), TableKind::Offset)?;
-        t.ml.fill(&default_ml_table(), TableKind::MatchLength)?;
-        Ok(t)
-    }
+fn default_tables() -> Result<Box<SeqTables>, Error> {
+    let mut t = Box::new(SeqTables::new());
+    t.fill(0, &default_ll_table(), TableKind::LiteralLength)?;
+    t.fill(1, &default_of_table(), TableKind::Offset)?;
+    t.fill(2, &default_ml_table(), TableKind::MatchLength)?;
+    Ok(t)
 }
 
 /// Sequence-section state carried from block to block within a frame.
 pub struct SequencesState {
-    ll: SeqTable,
-    of: SeqTable,
-    ml: SeqTable,
-    /// Whether `ll` / `of` / `ml` hold a table a later block may repeat.
+    tables: SeqTables,
+    /// Whether each slot of `tables` holds a table a later block may repeat.
     have: [bool; 3],
-    defaults: Option<Box<DefaultTables>>,
+    defaults: Option<Box<SeqTables>>,
     /// Previous offsets — repeat-code aliases for offsets 1..=3 in the
     /// encoded stream. Default per spec: [1, 4, 8].
     pub prev_offsets: [u32; 3],
@@ -147,9 +144,7 @@ impl Default for SequencesState {
 impl SequencesState {
     pub fn new() -> Self {
         Self {
-            ll: SeqTable::new(),
-            of: SeqTable::new(),
-            ml: SeqTable::new(),
+            tables: SeqTables::new(),
             have: [false; 3],
             defaults: None,
             prev_offsets: [1, 4, 8],
@@ -205,28 +200,20 @@ fn read_header<'a>(data: &'a [u8], state: &mut SequencesState) -> Result<(u32, &
         // A malicious header can advance `cur` past the end between tables:
         // checked slicing rejects rather than panics.
         let rest = data.get(cur..).ok_or(Error::Corrupt)?;
-        let table = match i {
-            0 => &mut state.ll,
-            1 => &mut state.of,
-            _ => &mut state.ml,
-        };
+        let table = &mut state.tables;
         match mode {
             0b00 => {
                 // Predefined_Mode.
                 if state.defaults.is_none() {
-                    state.defaults = Some(DefaultTables::build()?);
+                    state.defaults = Some(default_tables()?);
                 }
                 let d = state.defaults.as_deref().ok_or(Error::Corrupt)?;
-                table.copy_from(match i {
-                    0 => &d.ll,
-                    1 => &d.of,
-                    _ => &d.ml,
-                });
+                table.copy_from(i, d);
             }
             0b01 => {
                 // RLE_Mode: one byte gives the only symbol.
                 let sym = *rest.first().ok_or(Error::Corrupt)?;
-                table.fill_rle(sym, kind)?;
+                table.fill_rle(i, sym, kind)?;
                 cur += 1;
             }
             0b10 => {
@@ -237,7 +224,7 @@ fn read_header<'a>(data: &'a [u8], state: &mut SequencesState) -> Result<(u32, &
                     TableKind::MatchLength => (9, 52u16),
                 };
                 let (t, consumed) = decode_fse_table(rest, max_al, max_sym)?;
-                table.fill(&t, kind)?;
+                table.fill(i, &t, kind)?;
                 cur += consumed;
             }
             _ => {
@@ -268,17 +255,15 @@ where
     if n_seq == 0 {
         return Ok(());
     }
-    let ll_t = &state.ll;
-    let of_t = &state.of;
-    let ml_t = &state.ml;
+    let t = &state.tables;
     let mut br = BackBits::new(bitstream)?;
 
     // Initial states in order LL, OF, ML: at most 3 * 9 bits after the
     // marker, inside the first window. A state read with `log` bits is below
     // the table size by construction.
-    let mut ll_s = br.read(u32::from(ll_t.log)) as usize;
-    let mut of_s = br.read(u32::from(of_t.log)) as usize;
-    let mut ml_s = br.read(u32::from(ml_t.log)) as usize;
+    let mut ll_s = br.read(u32::from(t.log[0])) as usize;
+    let mut of_s = TABLE_CAP + br.read(u32::from(t.log[1])) as usize;
+    let mut ml_s = 2 * TABLE_CAP + br.read(u32::from(t.log[2])) as usize;
 
     // The repeat-offset stack lives in a local for the loop (a decode error
     // poisons the decoder, so a half-updated stack is never reused).
@@ -293,9 +278,9 @@ where
         if !br.reload() {
             return Err(Error::Corrupt);
         }
-        let ll_e = ll_t.get(ll_s);
-        let ml_e = ml_t.get(ml_s);
-        let of_e = of_t.get(of_s);
+        let ll_e = t.get(ll_s);
+        let ml_e = t.get(ml_s);
+        let of_e = t.get(of_s);
 
         // Per RFC §3.1.1.3.2.1.1 the extra bits are read offset first, then
         // match length, then literal length.
