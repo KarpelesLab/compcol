@@ -132,6 +132,11 @@ struct LevelParams {
     /// Whether the greedy parse looks one position ahead before taking a
     /// copy (lazy matching).
     lazy: bool,
+    /// Meta-block size (at most [`MAX_BLOCK`]): smaller at the low
+    /// qualities, where a block of incompressible data mixed with some
+    /// that is not costs more time, and the larger blocks' fewer headers
+    /// save less.
+    block: usize,
 }
 
 impl LevelParams {
@@ -192,6 +197,7 @@ impl LevelParams {
             use_dict,
             opt_passes,
             lazy: q >= 5,
+            block: if q < 4 { 1 << 16 } else { MAX_BLOCK },
         }
     }
 }
@@ -343,20 +349,28 @@ enum EncStage {
 /// 256 KiB passed to [`finish`](crate::Encoder::finish) without an
 /// earlier flush) declares a smaller window, which costs nothing.
 ///
-/// The encoder holds the window's worth of input it has already compressed
-/// plus up to a quarter window (at least 256 KiB) more before shifting
-/// it, and up to two 256 KiB blocks of new input; on top of that, the match
+/// The encoder holds the window's worth of input it has already compressed,
+/// plus up to a quarter window (at least a meta-block) more before
+/// shifting it, and up to two meta-blocks of new input (meta-blocks are
+/// 64 KiB at qualities 0–3, 256 KiB above); on top of that, the match
 /// finder of the quality, with `W = 2^window_bits`:
 ///
-/// | quality | match finder                                  | memory            |
-/// |---------|-----------------------------------------------|-------------------|
-/// | 0–3     | hash chains over the last `min(W, 2^18)` bytes | `4·min(W, 2^18)` + 128–256 KiB |
-/// | 4–8     | hash buckets, `2^12`–`2^14` × 32–128 ways     | 0.5–8 MiB         |
-/// | 9–11    | binary tree over the window                   | `8·W` + 256 KiB   |
+/// | quality | match finder                                   | memory                          |
+/// |---------|------------------------------------------------|---------------------------------|
+/// | 0–3     | hash chains over the last `min(W, 2^18)` bytes | `4·min(W, 2^18)` + 128–512 KiB  |
+/// | 4–5     | hash buckets, 32 ways                          | 4 MiB (0.5 MiB if `W` ≤ 64 KiB) |
+/// | 6       | hash buckets, 64 ways                          | 8 MiB (1 MiB)                   |
+/// | 7–8     | hash buckets, 128 ways                         | 16 MiB (2 MiB)                  |
+/// | 9–11    | binary tree over the window                    | `8·W` + 256–512 KiB             |
 ///
-/// e.g. at the default window (`W` = 4 MiB), about 6.5 MiB at quality 1,
-/// 7.5 MiB at quality 6 and 38 MiB at quality 11 (plus per-block scratch
-/// of a few hundred KiB, and the encoded output not yet handed out).
+/// Qualities 9–11 also hold the optimal parse's tables for one meta-block:
+/// about 64 bytes per byte of the block plus 16 per match candidate (at
+/// most 16 a byte), i.e. 16 MiB and up, some 30 MiB on text. Measured at
+/// the default window (`W` = 4 MiB), on text: about 7 MiB in all at
+/// quality 1, 14 MiB at quality 6 and 70 MiB at quality 11 (plus the
+/// encoded output not yet handed out). The
+/// encoder never needs more of the input than that: it compresses a block
+/// at a time as input comes.
 #[derive(Debug, Clone)]
 pub struct Encoder {
     /// Input already compressed (`buf[..hist]`, the window the next block
@@ -613,7 +627,7 @@ impl EncScratch {
 mod finder_shape {
     /// `(hash bits, chain bits)` of the hash chains.
     pub(super) fn chain_bits(wbits: u32) -> (u32, u32) {
-        (if wbits <= 16 { 15 } else { 16 }, wbits.min(18))
+        (if wbits <= 16 { 15 } else { 17 }, wbits.min(18))
     }
 
     /// log2 of the number of buckets of the bucket finder.
@@ -863,16 +877,17 @@ impl Encoder {
     }
 
     /// Take `input`, compressing every complete block that is not
-    /// possibly the last. The final MAX_BLOCK bytes stay pending so
+    /// possibly the last. The final block's bytes stay pending so
     /// `finish` can emit them with ISLAST=1, avoiding an extra empty
-    /// terminator block when input size is an exact multiple of MAX_BLOCK.
+    /// terminator block when input size is an exact multiple of the block.
     /// The input goes in a block at a time, so the buffer never holds
     /// more than the window and two blocks.
     fn take_input(&mut self, input: &[u8]) {
-        for piece in input.chunks(MAX_BLOCK) {
+        let block = self.params.block;
+        for piece in input.chunks(block) {
             self.buf.extend_from_slice(piece);
-            while self.pending_len() > MAX_BLOCK {
-                self.emit_compressed_block(MAX_BLOCK, false);
+            while self.pending_len() > block {
+                self.emit_compressed_block(block, false);
             }
         }
     }
@@ -896,7 +911,7 @@ impl Encoder {
     fn emit_flush(&mut self) {
         self.ensure_header(None);
         while self.pending_len() > 0 {
-            let mlen = self.pending_len().min(MAX_BLOCK);
+            let mlen = self.pending_len().min(self.params.block);
             self.emit_compressed_block(mlen, false);
         }
         // ISLAST = 0
@@ -927,7 +942,7 @@ impl Encoder {
             debug_assert_eq!(self.bw.pending_bits(), 0);
             return;
         }
-        debug_assert!(n <= MAX_BLOCK);
+        debug_assert!(n <= self.params.block);
         self.emit_compressed_block(n, true);
         debug_assert_eq!(self.bw.pending_bits(), 0);
     }
@@ -1214,7 +1229,6 @@ fn lz77_to_commands(
     const LONG_COPY_EDGE: usize = 32;
     // Searches in a row that found nothing; see the end of the loop.
     const SKIP_AFTER_MISSES: usize = 128;
-    let skip_misses = matches!(finder, GreedyFinder::Buckets(_));
     let mut misses = 0usize;
 
     // The best copy at `pos`, `CopyKind::None` if none: a repeat
@@ -1407,7 +1421,7 @@ fn lz77_to_commands(
         // without being searched or inserted, a stride growing with the
         // run.
         misses += 1;
-        let step = if skip_misses && misses > SKIP_AFTER_MISSES {
+        let step = if misses > SKIP_AFTER_MISSES {
             (1 + (misses - SKIP_AFTER_MISSES) / 32)
                 .min(8)
                 .min(payload_len - pos)
