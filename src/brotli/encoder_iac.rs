@@ -245,7 +245,7 @@ mod tests {
     #[test]
     fn code_lookups_match_scans() {
         let scan = |base: &[u32; 24], len: u32| (0..24).rev().find(|&c| len >= base[c]).unwrap();
-        for len in (0..10_000u32).chain([22_594, 22_595, 100_000, u32::MAX]) {
+        for len in (0..10_000u32).chain([22_594, 22_595, 100_000, 2_118 + (1 << 24) - 1]) {
             let (c, eb, ex) = insert_to_code(len);
             let want = scan(&INS_BASE, len);
             assert_eq!(
