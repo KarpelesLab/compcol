@@ -1,34 +1,41 @@
 # Benchmark snapshot
 
 Output of `cargo run --release --features all --example bench` on
-2026-07-04 (Linux 6.12, Intel Core i9-14900K). Reproduce via:
+2026-12-07 (Linux 6.18, AMD Ryzen Threadripper PRO 9995WX, a shared host
+with other jobs running, so expect ±10–15% noise on any single cell).
+Reproduce via:
 
 ```sh
 cargo run --release --features all --example bench
 ```
 
 For a single codec + input without the reference subprocess overhead,
-`examples/micro.rs` gives cleaner before/after numbers:
+`examples/micro.rs` gives cleaner before/after numbers (it reuses
+pre-faulted buffers across runs, so allocator page faults don't skew
+the fast codecs):
 
 ```sh
 cargo run --release --features all --example micro -- lz4 lorem 1048576 20 enc
 ```
 
+The previous snapshot (2026-07) was taken on an Intel i9-14900K; the
+absolute numbers below are not comparable with it, the Δ columns are.
+
 ## Quick "which algorithm should I use?" guide
 
 Numbers below are for **1 MiB Lorem ipsum** input on this host —
-roughly representative of natural-language text. Higher MB/s is
-faster; lower output ratio (B/B) is smaller.
+roughly representative of highly repetitive text, so they flatter every
+LZ codec; see the per-codec notes below for real-file numbers. Higher
+MB/s is faster; lower output is smaller.
 
-| Goal | Algorithm | Ratio | Our enc MB/s | Our dec MB/s |
+| Goal | Algorithm | Output (B) | Our enc MB/s | Our dec MB/s |
 |---|---|---|---|---|
-| **Fastest encode + decode** | `lz4` | 0.010 | 14856 | 13592 |
-| **Fastest, tiny LZ output** | `lzo` | 0.013 | 13515 | 10942 |
-| **Best ratio (English text)** | `lzma` | 0.001 | 22.6 | 3761 |
-| **Best ratio + decent speed** | `zstd` | 0.000 | 449 | 2011 |
-| **Most universal (Unix tooling)** | `gzip` | 0.005 | 533 | 1820 |
-| **Best ratio with structured-text bias** | `brotli` | 0.005 | 161 | 1156 |
-
+| **Fastest encode + decode** | `lz4` | 11109 | 14809 | 21885 |
+| **Fastest, tiny LZ output** | `lzo` | 13325 | 13367 | 15854 |
+| **Best ratio + good speed** | `zstd` | 394 | 5495 | 15534 |
+| **Best ratio (general data)** | `xz` / `lzma` | 588 / 564 | 209 / 201 | 3048 / 5678 |
+| **Most universal (Unix tooling)** | `gzip` | 5729 | 1073 | 3085 |
+| **Web content** | `brotli` | 375 | 2358 | 14796 |
 ## How to read this
 
 - **Bytes** — input size.
@@ -53,42 +60,147 @@ after 1 warmup.
 
 | Algorithm | Input | Bytes | Ours: out | Ours: ratio | Ours: enc ms | Ours: enc MB/s | Ours: dec ms | Ours: dec MB/s | Reference | Ref: ratio | Ref: enc ms | Ref: enc MB/s | Ref: dec ms | Ref: dec MB/s | Δ enc | Δ dec |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `adc` | Lorem 1 MiB | 1048576 | 103789 | 0.10 | 1.13 | 927.8 | 0.37 | 2811 | — | — | — | — | — | — | — | — |
-| `adc` | Zeros 1 MiB | 1048576 | 46955 | 0.04 | 0.85 | 1234 | 0.79 | 1325 | — | — | — | — | — | — | — | — |
-| `adc` | Random 1 MiB | 1048576 | 1056742 | 1.01 | 2.42 | 434.0 | 0.09 | 11551 | — | — | — | — | — | — | — | — |
-| `brotli` | Lorem 1 MiB | 1048576 | 5643 | 0.01 | 6.51 | 161.1 | 0.91 | 1156 | brotli | 0.00 | 11.9 | 87.7 | 3.04 | 344.7 | 1.84 | 3.35 |
-| `brotli` | Zeros 1 MiB | 1048576 | 961 | 0.00 | 1.19 | 880.1 | 0.09 | 12087 | brotli | 0.00 | 16.5 | 63.6 | 2.46 | 426.2 | 13.8 | 28.4 |
-| `brotli` | Random 1 MiB | 1048576 | 1058731 | 1.01 | 388.1 | 2.70 | 10.4 | 100.7 | brotli | 1.00 | 203.6 | 5.15 | 2.74 | 382.7 | 0.52 | 0.26 |
-| `bzip2` | Lorem 1 MiB | 1048576 | 1849 | 0.00 | 46.5 | 22.5 | 10.3 | 101.4 | — | — | — | — | — | — | — | — |
-| `bzip2` | Zeros 1 MiB | 1048576 | 45 | 0.00 | 3.45 | 303.9 | 2.11 | 497.6 | — | — | — | — | — | — | — | — |
-| `bzip2` | Random 1 MiB | 1048576 | 1050728 | 1.00 | 114.0 | 9.20 | 25.3 | 41.5 | — | — | — | — | — | — | — | — |
-| `deflate` | Lorem 1 MiB | 1048576 | 5711 | 0.01 | 1.67 | 629.0 | 0.19 | 5463 | py-deflate | 0.00 | 15.8 | 66.5 | 9.91 | 105.9 | 9.46 | 51.6 |
-| `deflate` | Zeros 1 MiB | 1048576 | 1812 | 0.00 | 1.54 | 678.8 | 2.38 | 440.8 | py-deflate | 0.00 | 10.6 | 98.9 | 9.98 | 105.0 | 6.87 | 4.20 |
-| `deflate` | Random 1 MiB | 1048576 | 1048898 | 1.00 | 17.5 | 59.8 | 0.89 | 1180 | py-deflate | 1.00 | 23.2 | 45.2 | 9.88 | 106.1 | 1.32 | 11.1 |
-| `gzip` | Lorem 1 MiB | 1048576 | 5729 | 0.01 | 1.97 | 533.0 | 0.58 | 1820 | gzip | 0.00 | 2.70 | 389.0 | 0.91 | 1149 | 1.37 | 1.58 |
-| `gzip` | Zeros 1 MiB | 1048576 | 1830 | 0.00 | 2.96 | 354.5 | 2.87 | 365.2 | gzip | 0.00 | 2.28 | 459.3 | 1.92 | 545.2 | 0.77 | 0.67 |
-| `gzip` | Random 1 MiB | 1048576 | 1048916 | 1.00 | 18.8 | 55.8 | 1.31 | 799.8 | gzip | 1.00 | 18.8 | 55.8 | 2.21 | 474.1 | 1.00 | 1.69 |
-| `lz4` | Lorem 1 MiB | 1048576 | 10997 | 0.01 | 0.07 | 14856 | 0.08 | 13592 | lz4 | 0.00 | 2.13 | 493.1 | 1.63 | 643.2 | 30.1 | 21.1 |
-| `lz4` | Zeros 1 MiB | 1048576 | 4340 | 0.00 | 0.13 | 8113 | 0.11 | 9220 | lz4 | 0.00 | 1.59 | 660.6 | 1.71 | 612.9 | 12.3 | 15.0 |
-| `lz4` | Random 1 MiB | 1048576 | 1052772 | 1.00 | 0.33 | 3146 | 0.11 | 9180 | lz4 | 1.00 | 2.30 | 455.9 | 2.57 | 408.4 | 6.90 | 22.5 |
-| `lzfse` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| `lzfse` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| `lzfse` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| `lzma` | Lorem 1 MiB | 1048576 | 564 | 0.00 | 46.4 | 22.6 | 0.28 | 3761 | py-lzma | 0.00 | 29.6 | 35.4 | 13.4 | 78.3 | 0.64 | 48.0 |
-| `lzma` | Zeros 1 MiB | 1048576 | 255 | 0.00 | 63.3 | 16.6 | 0.34 | 3074 | py-lzma | 0.00 | 24.9 | 42.0 | 12.8 | 81.6 | 0.39 | 37.7 |
-| `lzma` | Random 1 MiB | 1048576 | 1062929 | 1.01 | 195.9 | 5.35 | 43.6 | 24.0 | py-lzma | 1.01 | 136.7 | 7.67 | 29.3 | 35.8 | 0.70 | 0.67 |
-| `lzo` | Lorem 1 MiB | 1048576 | 13325 | 0.01 | 0.08 | 13515 | 0.10 | 10942 | — | — | — | — | — | — | — | — |
-| `lzo` | Zeros 1 MiB | 1048576 | 4386 | 0.00 | 0.05 | 19554 | 0.06 | 17979 | — | — | — | — | — | — | — | — |
-| `lzo` | Random 1 MiB | 1048576 | 1052874 | 1.00 | 0.22 | 4784 | 0.07 | 14932 | — | — | — | — | — | — | — | — |
-| `lzw` | Lorem 1 MiB | 1048576 | 52217 | 0.05 | 11.2 | 93.6 | 2.12 | 494.7 | compress | 0.05 | 9.07 | 115.5 | 3.65 | 287.5 | 0.81 | 1.72 |
-| `lzw` | Zeros 1 MiB | 1048576 | 1866 | 0.00 | 5.57 | 188.4 | 1.07 | 982.4 | compress | 0.00 | 2.82 | 371.4 | 1.66 | 631.2 | 0.51 | 1.56 |
-| `lzw` | Random 1 MiB | 1048576 | 1299379 | 1.24 | 11.5 | 91.1 | 5.77 | 181.8 | — | — | — | — | — | — | — | — |
-| `lzx` | Lorem 1 MiB | 1048576 | 1049093 | 1.00 | 0.16 | 6744 | 2.27 | 461.7 | — | — | — | — | — | — | — | — |
-| `lzx` | Zeros 1 MiB | 1048576 | 1049093 | 1.00 | 0.15 | 7024 | 2.43 | 430.8 | — | — | — | — | — | — | — | — |
-| `lzx` | Random 1 MiB | 1048576 | 1049093 | 1.00 | 0.16 | 6457 | 2.26 | 464.6 | — | — | — | — | — | — | — | — |
+| `adc` | Lorem 1 MiB | 1048576 | 103789 | 0.10 | 1.54 | 679.1 | 0.15 | 7137 | — | — | — | — | — | — | — | — |
+| `adc` | Zeros 1 MiB | 1048576 | 46955 | 0.04 | 1.23 | 850.0 | 0.17 | 6260 | — | — | — | — | — | — | — | — |
+| `adc` | Random 1 MiB | 1048576 | 1056742 | 1.01 | 2.62 | 399.6 | 0.05 | 19677 | — | — | — | — | — | — | — | — |
+| `amiga_lzx` | Lorem 1 MiB | 1048576 | 1049092 | 1.00 | 0.11 | 9875 | 0.07 | 16085 | — | — | — | — | — | — | — | — |
+| `amiga_lzx` | Zeros 1 MiB | 1048576 | 1049092 | 1.00 | 0.10 | 10042 | 0.06 | 16275 | — | — | — | — | — | — | — | — |
+| `amiga_lzx` | Random 1 MiB | 1048576 | 1049092 | 1.00 | 0.10 | 10084 | 0.06 | 16771 | — | — | — | — | — | — | — | — |
+| `arsenic` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `arsenic` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `arsenic` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `bcj-arm` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.13 | 7820 | 0.15 | 7043 | — | — | — | — | — | — | — | — |
+| `bcj-arm` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.13 | 8253 | 0.15 | 7049 | — | — | — | — | — | — | — | — |
+| `bcj-arm` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.15 | 7212 | 0.16 | 6611 | — | — | — | — | — | — | — | — |
+| `bcj-arm64` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.37 | 2816 | 0.37 | 2861 | — | — | — | — | — | — | — | — |
+| `bcj-arm64` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.36 | 2942 | 0.38 | 2782 | — | — | — | — | — | — | — | — |
+| `bcj-arm64` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.42 | 2510 | 0.41 | 2580 | — | — | — | — | — | — | — | — |
+| `bcj-armt` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.23 | 4577 | 0.23 | 4637 | — | — | — | — | — | — | — | — |
+| `bcj-armt` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.22 | 4729 | 0.23 | 4638 | — | — | — | — | — | — | — | — |
+| `bcj-armt` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.36 | 2919 | 0.35 | 2960 | — | — | — | — | — | — | — | — |
+| `bcj-ia64` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.12 | 8960 | 0.11 | 9164 | — | — | — | — | — | — | — | — |
+| `bcj-ia64` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.10 | 10697 | 0.10 | 10178 | — | — | — | — | — | — | — | — |
+| `bcj-ia64` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.28 | 3694 | 0.28 | 3746 | — | — | — | — | — | — | — | — |
+| `bcj-ppc` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.15 | 6992 | 0.16 | 6462 | — | — | — | — | — | — | — | — |
+| `bcj-ppc` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.14 | 7325 | 0.16 | 6416 | — | — | — | — | — | — | — | — |
+| `bcj-ppc` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.19 | 5549 | 0.20 | 5259 | — | — | — | — | — | — | — | — |
+| `bcj-riscv` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.21 | 5108 | 0.20 | 5123 | — | — | — | — | — | — | — | — |
+| `bcj-riscv` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.20 | 5275 | 0.20 | 5163 | — | — | — | — | — | — | — | — |
+| `bcj-riscv` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.31 | 3411 | 0.30 | 3487 | — | — | — | — | — | — | — | — |
+| `bcj-sparc` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.17 | 6028 | 0.16 | 6643 | — | — | — | — | — | — | — | — |
+| `bcj-sparc` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.17 | 6285 | 0.16 | 6654 | — | — | — | — | — | — | — | — |
+| `bcj-sparc` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.20 | 5152 | 0.18 | 5967 | — | — | — | — | — | — | — | — |
+| `bcj-x86` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.10 | 9990 | 0.10 | 10134 | — | — | — | — | — | — | — | — |
+| `bcj-x86` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.10 | 10633 | 0.10 | 10157 | — | — | — | — | — | — | — | — |
+| `bcj-x86` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.16 | 6594 | 0.15 | 6886 | — | — | — | — | — | — | — | — |
+| `brotli` | Lorem 1 MiB | 1048576 | 375 | 0.00 | 0.44 | 2358 | 0.07 | 14796 | brotli | 0.00 | 12.0 | 87.7 | 2.02 | 519.9 | 26.9 | 28.5 |
+| `brotli` | Zeros 1 MiB | 1048576 | 88 | 0.00 | 0.55 | 1922 | 0.06 | 18362 | brotli | 0.00 | 18.1 | 57.9 | 3.41 | 307.7 | 33.2 | 59.7 |
+| `brotli` | Random 1 MiB | 1048576 | 1048590 | 1.00 | 9.66 | 108.6 | 0.10 | 10655 | brotli | 1.00 | 237.6 | 4.41 | 1.77 | 591.5 | 24.6 | 18.0 |
+| `bwt` | Lorem 1 MiB | 1048576 | 1048608 | 1.00 | 15.8 | 66.4 | 2.75 | 380.7 | — | — | — | — | — | — | — | — |
+| `bwt` | Zeros 1 MiB | 1048576 | 1048608 | 1.00 | 3.72 | 282.1 | 2.16 | 484.9 | — | — | — | — | — | — | — | — |
+| `bwt` | Random 1 MiB | 1048576 | 1048608 | 1.00 | 14.9 | 70.4 | 3.40 | 308.5 | — | — | — | — | — | — | — | — |
+| `bzip2` | Lorem 1 MiB | 1048576 | 1849 | 0.00 | 18.0 | 58.1 | 3.75 | 279.9 | — | — | — | — | — | — | — | — |
+| `bzip2` | Zeros 1 MiB | 1048576 | 45 | 0.00 | 1.49 | 702.4 | 0.64 | 1646 | — | — | — | — | — | — | — | — |
+| `bzip2` | Random 1 MiB | 1048576 | 1050728 | 1.00 | 30.8 | 34.1 | 19.4 | 54.0 | — | — | — | — | — | — | — | — |
+| `crunch` | Lorem 1 MiB | 1048576 | 251093 | 0.24 | 5.85 | 179.2 | 2.06 | 508.0 | — | — | — | — | — | — | — | — |
+| `crunch` | Zeros 1 MiB | 1048576 | 1864 | 0.00 | 2.16 | 486.5 | 0.09 | 11715 | — | — | — | — | — | — | — | — |
+| `crunch` | Random 1 MiB | 1048576 | 1435991 | 1.37 | 6.71 | 156.2 | 5.10 | 205.6 | — | — | — | — | — | — | — | — |
+| `deflate` | Lorem 1 MiB | 1048576 | 5711 | 0.01 | 0.82 | 1283 | 0.19 | 5520 | py-deflate | 0.00 | 13.7 | 76.3 | 12.0 | 87.2 | 16.8 | 63.3 |
+| `deflate` | Zeros 1 MiB | 1048576 | 1812 | 0.00 | 0.77 | 1353 | 0.20 | 5253 | py-deflate | 0.00 | 13.0 | 80.7 | 12.8 | 81.8 | 16.8 | 64.2 |
+| `deflate` | Random 1 MiB | 1048576 | 1048898 | 1.00 | 16.5 | 63.7 | 0.06 | 17238 | py-deflate | 1.00 | 31.5 | 33.3 | 11.6 | 90.6 | 1.91 | 190.2 |
+| `deflate64` | Lorem 1 MiB | 1048576 | 358 | 0.00 | 1.23 | 849.3 | 0.05 | 19411 | — | — | — | — | — | — | — | — |
+| `deflate64` | Zeros 1 MiB | 1048576 | 81 | 0.00 | 1.22 | 859.3 | 0.05 | 19607 | — | — | — | — | — | — | — | — |
+| `deflate64` | Random 1 MiB | 1048576 | 1048738 | 1.00 | 20.4 | 51.4 | 0.05 | 19120 | — | — | — | — | — | — | — | — |
+| `delta` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.04 | 24916 | 0.36 | 2875 | — | — | — | — | — | — | — | — |
+| `delta` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.04 | 27174 | 0.37 | 2865 | — | — | — | — | — | — | — | — |
+| `delta` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 0.04 | 24769 | 0.37 | 2848 | — | — | — | — | — | — | — | — |
+| `gzip` | Lorem 1 MiB | 1048576 | 5729 | 0.01 | 0.98 | 1073 | 0.34 | 3085 | gzip | 0.00 | 1.82 | 577.5 | 0.84 | 1249 | 1.86 | 2.47 |
+| `gzip` | Zeros 1 MiB | 1048576 | 1830 | 0.00 | 0.92 | 1138 | 0.35 | 2978 | gzip | 0.00 | 1.71 | 613.0 | 2.43 | 431.9 | 1.86 | 6.90 |
+| `gzip` | Random 1 MiB | 1048576 | 1048916 | 1.00 | 16.5 | 63.7 | 0.21 | 5066 | gzip | 1.00 | 21.6 | 48.5 | 2.00 | 525.0 | 1.31 | 9.65 |
+| `h2-huffman` | Lorem 1 MiB | 1048576 | 733534 | 0.70 | 0.83 | 1258 | 1.54 | 682.9 | — | — | — | — | — | — | — | — |
+| `h2-huffman` | Zeros 1 MiB | 1048576 | 1703936 | 1.62 | 0.80 | 1313 | 3.92 | 267.3 | — | — | — | — | — | — | — | — |
+| `h2-huffman` | Random 1 MiB | 1048576 | 2384877 | 2.27 | 4.45 | 235.8 | 5.70 | 183.9 | — | — | — | — | — | — | — | — |
+| `huffman` | Lorem 1 MiB | 1048576 | 543734 | 0.52 | 1.41 | 741.2 | 1.61 | 650.5 | — | — | — | — | — | — | — | — |
+| `huffman` | Zeros 1 MiB | 1048576 | 131078 | 0.13 | 1.21 | 869.8 | 0.09 | 11591 | — | — | — | — | — | — | — | — |
+| `huffman` | Random 1 MiB | 1048576 | 1048582 | 1.00 | 1.38 | 757.8 | 2.60 | 403.4 | — | — | — | — | — | — | — | — |
+| `lh1` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh1` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh1` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh2` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh2` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh2` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lh4` | Lorem 1 MiB | 1048576 | 5435 | 0.01 | 1.99 | 525.6 | 0.12 | 9042 | — | — | — | — | — | — | — | — |
+| `lh4` | Zeros 1 MiB | 1048576 | 527 | 0.00 | 1.86 | 564.1 | 0.09 | 11423 | — | — | — | — | — | — | — | — |
+| `lh4` | Random 1 MiB | 1048576 | 1049712 | 1.00 | 9.02 | 116.3 | 3.22 | 326.0 | — | — | — | — | — | — | — | — |
+| `lh5` | Lorem 1 MiB | 1048576 | 5435 | 0.01 | 2.02 | 518.2 | 0.11 | 9182 | — | — | — | — | — | — | — | — |
+| `lh5` | Zeros 1 MiB | 1048576 | 527 | 0.00 | 1.86 | 564.9 | 0.09 | 11512 | — | — | — | — | — | — | — | — |
+| `lh5` | Random 1 MiB | 1048576 | 1049686 | 1.00 | 9.93 | 105.6 | 3.23 | 325.1 | — | — | — | — | — | — | — | — |
+| `lh6` | Lorem 1 MiB | 1048576 | 5436 | 0.01 | 1.96 | 536.1 | 0.11 | 9355 | — | — | — | — | — | — | — | — |
+| `lh6` | Zeros 1 MiB | 1048576 | 527 | 0.00 | 1.86 | 564.4 | 0.09 | 11170 | — | — | — | — | — | — | — | — |
+| `lh6` | Random 1 MiB | 1048576 | 1049815 | 1.00 | 16.5 | 63.7 | 3.25 | 322.4 | — | — | — | — | — | — | — | — |
+| `lh7` | Lorem 1 MiB | 1048576 | 5436 | 0.01 | 1.92 | 546.9 | 0.11 | 9242 | — | — | — | — | — | — | — | — |
+| `lh7` | Zeros 1 MiB | 1048576 | 527 | 0.00 | 1.84 | 570.9 | 0.09 | 11568 | — | — | — | — | — | — | — | — |
+| `lh7` | Random 1 MiB | 1048576 | 1050216 | 1.00 | 21.4 | 49.0 | 3.30 | 318.1 | — | — | — | — | — | — | — | — |
+| `lz4` | Lorem 1 MiB | 1048576 | 11109 | 0.01 | 0.07 | 14809 | 0.05 | 21885 | lz4 | 0.00 | 1.68 | 624.4 | 2.27 | 461.9 | 23.7 | 47.4 |
+| `lz4` | Zeros 1 MiB | 1048576 | 4340 | 0.00 | 0.06 | 17638 | 0.05 | 21804 | lz4 | 0.00 | 1.53 | 685.0 | 2.03 | 516.4 | 25.7 | 42.2 |
+| `lz4` | Random 1 MiB | 1048576 | 1052772 | 1.00 | 0.21 | 4886 | 0.07 | 16041 | lz4 | 1.00 | 2.34 | 447.5 | 2.45 | 428.2 | 10.9 | 37.5 |
+| `lz4-frame` | Lorem 1 MiB | 1048576 | 7626 | 0.01 | 0.17 | 6062 | 0.15 | 6967 | — | — | — | — | — | — | — | — |
+| `lz4-frame` | Zeros 1 MiB | 1048576 | 4336 | 0.00 | 0.16 | 6503 | 0.15 | 6968 | — | — | — | — | — | — | — | — |
+| `lz4-frame` | Random 1 MiB | 1048576 | 1048655 | 1.00 | 0.44 | 2403 | 0.15 | 6994 | — | — | — | — | — | — | — | — |
+| `lz5` | Lorem 1 MiB | 1048576 | 1048619 | 1.00 | 0.08 | 13862 | 0.05 | 21763 | — | — | — | — | — | — | — | — |
+| `lz5` | Zeros 1 MiB | 1048576 | 1048619 | 1.00 | 0.07 | 15454 | 0.05 | 21359 | — | — | — | — | — | — | — | — |
+| `lz5` | Random 1 MiB | 1048576 | 1048619 | 1.00 | 0.07 | 14046 | 0.05 | 21442 | — | — | — | — | — | — | — | — |
+| `lzah` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzah` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzah` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzf` | Lorem 1 MiB | 1048576 | 18406 | 0.02 | 0.87 | 1199 | 0.07 | 14033 | — | — | — | — | — | — | — | — |
+| `lzf` | Zeros 1 MiB | 1048576 | 11918 | 0.01 | 0.81 | 1289 | 0.06 | 16865 | — | — | — | — | — | — | — | — |
+| `lzf` | Random 1 MiB | 1048576 | 1081085 | 1.03 | 3.50 | 299.4 | 0.09 | 11994 | — | — | — | — | — | — | — | — |
+| `lzfse` | Lorem 1 MiB | 1048576 | 1065 | 0.00 | 1.10 | 949.0 | 0.11 | 9209 | — | — | — | — | — | — | — | — |
+| `lzfse` | Zeros 1 MiB | 1048576 | 763 | 0.00 | 1.06 | 986.2 | 0.11 | 9973 | — | — | — | — | — | — | — | — |
+| `lzfse` | Random 1 MiB | 1048576 | 1048796 | 1.00 | 43.4 | 24.2 | 0.10 | 10983 | — | — | — | — | — | — | — | — |
+| `lzham` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzham` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzham` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `lzma` | Lorem 1 MiB | 1048576 | 564 | 0.00 | 5.21 | 201.2 | 0.18 | 5678 | py-lzma | 0.00 | 31.1 | 33.7 | 12.3 | 85.1 | 5.96 | 66.7 |
+| `lzma` | Zeros 1 MiB | 1048576 | 255 | 0.00 | 4.53 | 231.3 | 0.38 | 2765 | py-lzma | 0.00 | 25.9 | 40.6 | 14.2 | 73.7 | 5.70 | 37.5 |
+| `lzma` | Random 1 MiB | 1048576 | 1062892 | 1.01 | 105.5 | 9.94 | 22.9 | 45.8 | py-lzma | 1.01 | 169.0 | 6.20 | 35.0 | 30.0 | 1.60 | 1.53 |
+| `lzma2` | Lorem 1 MiB | 1048576 | 535 | 0.00 | 4.90 | 214.1 | 0.20 | 5136 | xz-raw | 0.00 | 15.7 | 66.9 | 1.08 | 969.2 | 3.20 | 5.30 |
+| `lzma2` | Zeros 1 MiB | 1048576 | 225 | 0.00 | 4.05 | 259.1 | 0.19 | 5460 | xz-raw | 0.00 | 11.1 | 94.2 | 3.28 | 319.8 | 2.75 | 17.1 |
+| `lzma2` | Random 1 MiB | 1048576 | 1048634 | 1.00 | 104.1 | 10.1 | 0.09 | 11097 | xz-raw | 1.00 | 155.3 | 6.75 | 1.16 | 903.0 | 1.49 | 12.3 |
+| `lznt1` | Lorem 1 MiB | 1048576 | 229980 | 0.22 | 1.60 | 654.8 | 0.34 | 3117 | — | — | — | — | — | — | — | — |
+| `lznt1` | Zeros 1 MiB | 1048576 | 1538 | 0.00 | 0.78 | 1344 | 0.04 | 27713 | — | — | — | — | — | — | — | — |
+| `lznt1` | Random 1 MiB | 1048576 | 1049090 | 1.00 | 3.14 | 333.5 | 0.04 | 27487 | — | — | — | — | — | — | — | — |
+| `lzo` | Lorem 1 MiB | 1048576 | 13325 | 0.01 | 0.08 | 13367 | 0.07 | 15854 | — | — | — | — | — | — | — | — |
+| `lzo` | Zeros 1 MiB | 1048576 | 4386 | 0.00 | 0.06 | 16400 | 0.05 | 20135 | — | — | — | — | — | — | — | — |
+| `lzo` | Random 1 MiB | 1048576 | 1052874 | 1.00 | 0.14 | 7420 | 0.06 | 16622 | — | — | — | — | — | — | — | — |
+| `lzs` | Lorem 1 MiB | 1048576 | 35298 | 0.03 | 0.11 | 9932 | 0.14 | 7548 | — | — | — | — | — | — | — | — |
+| `lzs` | Zeros 1 MiB | 1048576 | 34965 | 0.03 | 0.07 | 14596 | 0.15 | 6903 | — | — | — | — | — | — | — | — |
+| `lzs` | Random 1 MiB | 1048576 | 1169298 | 1.12 | 2.61 | 402.4 | 1.43 | 731.5 | — | — | — | — | — | — | — | — |
+| `lzss` | Lorem 1 MiB | 1048576 | 124153 | 0.12 | 1.62 | 647.0 | 0.24 | 4327 | — | — | — | — | — | — | — | — |
+| `lzss` | Zeros 1 MiB | 1048576 | 123797 | 0.12 | 1.21 | 863.1 | 0.31 | 3399 | — | — | — | — | — | — | — | — |
+| `lzss` | Random 1 MiB | 1048576 | 1179350 | 1.12 | 5.41 | 193.6 | 0.82 | 1280 | — | — | — | — | — | — | — | — |
+| `lzw` | Lorem 1 MiB | 1048576 | 52217 | 0.05 | 6.91 | 151.7 | 1.18 | 888.4 | compress | 0.05 | 7.94 | 132.0 | 2.76 | 380.3 | 1.15 | 2.34 |
+| `lzw` | Zeros 1 MiB | 1048576 | 1866 | 0.00 | 2.23 | 470.4 | 0.09 | 11439 | compress | 0.00 | 3.10 | 337.8 | 1.94 | 539.7 | 1.39 | 21.2 |
+| `lzw` | Random 1 MiB | 1048576 | 1299379 | 1.24 | 15.8 | 66.4 | 6.96 | 150.7 | — | — | — | — | — | — | — | — |
+| `lzx` | Lorem 1 MiB | 1048576 | 1049093 | 1.00 | 0.11 | 9477 | 0.07 | 15963 | — | — | — | — | — | — | — | — |
+| `lzx` | Zeros 1 MiB | 1048576 | 1049093 | 1.00 | 0.11 | 9572 | 0.07 | 15897 | — | — | — | — | — | — | — | — |
+| `lzx` | Random 1 MiB | 1048576 | 1049093 | 1.00 | 0.11 | 9575 | 0.07 | 15851 | — | — | — | — | — | — | — | — |
+| `mtf` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 3.01 | 348.1 | 3.78 | 277.1 | — | — | — | — | — | — | — | — |
+| `mtf` | Zeros 1 MiB | 1048576 | 1048576 | 1.00 | 0.37 | 2872 | 3.10 | 337.7 | — | — | — | — | — | — | — | — |
+| `mtf` | Random 1 MiB | 1048576 | 1048576 | 1.00 | 4.80 | 218.3 | 8.00 | 131.1 | — | — | — | — | — | — | — | — |
+| `packbits` | Lorem 1 MiB | 1048576 | 1056768 | 1.01 | 0.62 | 1700 | 0.05 | 19651 | — | — | — | — | — | — | — | — |
+| `packbits` | Zeros 1 MiB | 1048576 | 16384 | 0.02 | 0.10 | 10731 | 0.06 | 17576 | — | — | — | — | — | — | — | — |
+| `packbits` | Random 1 MiB | 1048576 | 1056760 | 1.01 | 0.48 | 2190 | 0.05 | 19232 | — | — | — | — | — | — | — | — |
+| `ppmd` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `ppmd` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `ppmd` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `quantum` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `quantum` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `quantum` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `range` | Lorem 1 MiB | 1048576 | 559034 | 0.53 | 18.7 | 55.9 | 11.9 | 88.4 | — | — | — | — | — | — | — | — |
+| `range` | Zeros 1 MiB | 1048576 | 23127 | 0.02 | 15.3 | 68.4 | 9.26 | 113.3 | — | — | — | — | — | — | — | — |
+| `range` | Random 1 MiB | 1048576 | 1060557 | 1.01 | 24.6 | 42.6 | 29.2 | 35.9 | — | — | — | — | — | — | — | — |
 | `rar1` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `rar1` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `rar1` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
@@ -101,69 +213,96 @@ after 1 warmup.
 | `rar5` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `rar5` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
 | `rar5` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
-| `rle` | Lorem 1 MiB | 1048576 | 2059536 | 1.96 | 1.35 | 774.8 | 3.26 | 321.2 | — | — | — | — | — | — | — | — |
-| `rle` | Zeros 1 MiB | 1048576 | 8226 | 0.01 | 0.45 | 2348 | 0.06 | 17932 | — | — | — | — | — | — | — | — |
-| `rle` | Random 1 MiB | 1048576 | 2088794 | 1.99 | 1.24 | 848.9 | 3.29 | 318.4 | — | — | — | — | — | — | — | — |
-| `snappy` | Lorem 1 MiB | 1048576 | 49552 | 0.05 | 0.10 | 10217 | 0.12 | 9115 | — | — | — | — | — | — | — | — |
-| `snappy` | Zeros 1 MiB | 1048576 | 49157 | 0.05 | 0.10 | 10513 | 0.11 | 9619 | — | — | — | — | — | — | — | — |
-| `snappy` | Random 1 MiB | 1048576 | 1048583 | 1.00 | 0.15 | 7077 | 0.10 | 10573 | — | — | — | — | — | — | — | — |
-| `xz` | Lorem 1 MiB | 1048576 | 588 | 0.00 | 28.8 | 36.4 | 1.85 | 566.1 | xz | 0.00 | 21.6 | 48.4 | 1.90 | 553.0 | 0.75 | 1.02 |
-| `xz` | Zeros 1 MiB | 1048576 | 280 | 0.00 | 30.9 | 33.9 | 1.97 | 533.5 | xz | 0.00 | 13.3 | 78.9 | 2.33 | 449.7 | 0.43 | 1.19 |
-| `xz` | Random 1 MiB | 1048576 | 1048680 | 1.00 | 228.4 | 4.59 | 2.49 | 421.4 | xz | 1.00 | 144.1 | 7.27 | 1.59 | 660.5 | 0.63 | 0.64 |
-| `zlib` | Lorem 1 MiB | 1048576 | 5717 | 0.01 | 1.89 | 555.5 | 0.40 | 2612 | py-zlib | 0.00 | 10.8 | 97.5 | 11.0 | 95.7 | 5.70 | 27.3 |
-| `zlib` | Zeros 1 MiB | 1048576 | 1818 | 0.00 | 1.73 | 606.0 | 2.57 | 407.3 | py-zlib | 0.00 | 11.1 | 94.4 | 9.98 | 105.0 | 6.42 | 3.88 |
-| `zlib` | Random 1 MiB | 1048576 | 1048904 | 1.00 | 16.8 | 62.4 | 1.09 | 961.9 | py-zlib | 1.00 | 26.1 | 40.1 | 12.1 | 86.5 | 1.56 | 11.1 |
-| `zstd` | Lorem 1 MiB | 1048576 | 400 | 0.00 | 2.34 | 448.7 | 0.52 | 2011 | zstd | 0.00 | 2.56 | 409.7 | 1.23 | 852.9 | 1.10 | 2.36 |
-| `zstd` | Zeros 1 MiB | 1048576 | 41 | 0.00 | 0.39 | 2677 | 0.50 | 2091 | zstd | 0.00 | 2.55 | 411.1 | 1.50 | 700.6 | 6.51 | 2.98 |
-| `zstd` | Random 1 MiB | 1048576 | 1048609 | 1.00 | 23.4 | 44.7 | 0.09 | 12173 | zstd | 1.00 | 3.55 | 295.4 | 1.98 | 530.5 | 0.15 | 22.9 |
+| `rle` | Lorem 1 MiB | 1048576 | 2059536 | 1.96 | 0.62 | 1696 | 0.43 | 2416 | — | — | — | — | — | — | — | — |
+| `rle` | Zeros 1 MiB | 1048576 | 8226 | 0.01 | 0.08 | 13358 | 0.04 | 25108 | — | — | — | — | — | — | — | — |
+| `rle` | Random 1 MiB | 1048576 | 2088794 | 1.99 | 0.53 | 1978 | 0.41 | 2587 | — | — | — | — | — | — | — | — |
+| `rle90` | Lorem 1 MiB | 1048576 | 1048576 | 1.00 | 0.50 | 2091 | 0.31 | 3355 | — | — | — | — | — | — | — | — |
+| `rle90` | Zeros 1 MiB | 1048576 | 12339 | 0.01 | 0.09 | 12321 | 0.06 | 18957 | — | — | — | — | — | — | — | — |
+| `rle90` | Random 1 MiB | 1048576 | 1052714 | 1.00 | 0.64 | 1629 | 0.40 | 2591 | — | — | — | — | — | — | — | — |
+| `sit13` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `sit13` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `sit13` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `snappy` | Lorem 1 MiB | 1048576 | 49552 | 0.05 | 0.11 | 9985 | 0.12 | 8923 | — | — | — | — | — | — | — | — |
+| `snappy` | Zeros 1 MiB | 1048576 | 49157 | 0.05 | 0.10 | 10087 | 0.15 | 6939 | — | — | — | — | — | — | — | — |
+| `snappy` | Random 1 MiB | 1048576 | 1048583 | 1.00 | 0.10 | 10284 | 0.08 | 12912 | — | — | — | — | — | — | — | — |
+| `squashed` | Lorem 1 MiB | 1048576 | 164576 | 0.16 | 7.03 | 149.1 | 1.23 | 851.2 | — | — | — | — | — | — | — | — |
+| `squashed` | Zeros 1 MiB | 1048576 | 2353 | 0.00 | 2.15 | 488.5 | 0.09 | 11236 | — | — | — | — | — | — | — | — |
+| `squashed` | Random 1 MiB | 1048576 | 1611120 | 1.54 | 10.7 | 98.1 | 5.64 | 186.0 | — | — | — | — | — | — | — | — |
+| `squeeze` | Lorem 1 MiB | 1048576 | 544094 | 0.52 | 2.26 | 464.3 | 4.08 | 257.2 | — | — | — | — | — | — | — | — |
+| `squeeze` | Zeros 1 MiB | 1048576 | 3104 | 0.00 | 0.46 | 2303 | 0.08 | 12438 | — | — | — | — | — | — | — | — |
+| `squeeze` | Random 1 MiB | 1048576 | 1054207 | 1.01 | 2.40 | 436.5 | 3.32 | 315.9 | — | — | — | — | — | — | — | — |
+| `xpress` | Lorem 1 MiB | 1048576 | 438 | 0.00 | 0.06 | 18231 | 0.05 | 21037 | — | — | — | — | — | — | — | — |
+| `xpress` | Zeros 1 MiB | 1048576 | 23 | 0.00 | 0.05 | 19717 | 0.05 | 19425 | — | — | — | — | — | — | — | — |
+| `xpress` | Random 1 MiB | 1048576 | 1179301 | 1.12 | 3.30 | 318.0 | 1.22 | 857.4 | — | — | — | — | — | — | — | — |
+| `xpress-huffman` | Lorem 1 MiB | 1048576 | 8102 | 0.01 | 1.25 | 836.5 | 0.28 | 3784 | — | — | — | — | — | — | — | — |
+| `xpress-huffman` | Zeros 1 MiB | 1048576 | 4476 | 0.00 | 1.08 | 968.4 | 0.25 | 4205 | — | — | — | — | — | — | — | — |
+| `xpress-huffman` | Random 1 MiB | 1048576 | 1053560 | 1.00 | 16.6 | 63.1 | 3.30 | 317.5 | — | — | — | — | — | — | — | — |
+| `xz` | Lorem 1 MiB | 1048576 | 588 | 0.00 | 5.01 | 209.1 | 0.34 | 3048 | xz | 0.00 | 15.9 | 65.8 | 1.81 | 579.3 | 3.18 | 5.26 |
+| `xz` | Zeros 1 MiB | 1048576 | 280 | 0.00 | 4.42 | 237.5 | 0.34 | 3104 | xz | 0.00 | 11.0 | 95.2 | 3.57 | 294.0 | 2.50 | 10.6 |
+| `xz` | Random 1 MiB | 1048576 | 1048688 | 1.00 | 100.8 | 10.4 | 0.23 | 4478 | xz | 1.00 | 156.6 | 6.69 | 1.77 | 590.9 | 1.55 | 7.58 |
+| `zip-implode` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-implode` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-implode` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-reduce` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-reduce` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-reduce` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-shrink` | Lorem 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-shrink` | Zeros 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zip-shrink` | Random 1 MiB | 1048576 | — | — | — | — | — | — | — | — | — | — | — | — | — | — |
+| `zlib` | Lorem 1 MiB | 1048576 | 5717 | 0.01 | 0.90 | 1165 | 0.27 | 3934 | py-zlib | 0.00 | 13.3 | 78.7 | 11.6 | 90.1 | 14.8 | 43.6 |
+| `zlib` | Zeros 1 MiB | 1048576 | 1818 | 0.00 | 0.84 | 1243 | 0.27 | 3869 | py-zlib | 0.00 | 13.6 | 77.3 | 12.8 | 82.0 | 16.1 | 47.2 |
+| `zlib` | Random 1 MiB | 1048576 | 1048904 | 1.00 | 16.4 | 64.0 | 0.14 | 7616 | py-zlib | 1.00 | 32.0 | 32.7 | 11.6 | 90.3 | 1.95 | 84.4 |
+| `zstd` | Lorem 1 MiB | 1048576 | 394 | 0.00 | 0.19 | 5495 | 0.07 | 15534 | zstd | 0.00 | 3.74 | 280.2 | 1.40 | 748.8 | 19.6 | 20.7 |
+| `zstd` | Zeros 1 MiB | 1048576 | 41 | 0.00 | 0.38 | 2784 | 0.05 | 21672 | zstd | 0.00 | 3.79 | 276.6 | 1.56 | 670.2 | 10.1 | 32.3 |
+| `zstd` | Random 1 MiB | 1048576 | 1048609 | 1.00 | 0.17 | 6352 | 0.06 | 18913 | zstd | 1.00 | 3.95 | 265.3 | 1.67 | 626.1 | 23.9 | 30.2 |
 
 ## What the numbers say
 
-**vs reference (Δ MB/s = ours / ref)**, on Lorem 1 MiB unless noted:
+The 2026-12 speed pass (see the git log) touched nearly every codec.
+Highlights on this host, measured with `micro` or on real files as noted:
 
-- `lz4` enc: **30× ref**, **14.9 GB/s** on Lorem and **3.1 GB/s** on
-  incompressible Random (near memcpy). The 2026-07 word-at-a-time
-  match extender took Lorem encode from ~1.8 GB/s to ~14.9 GB/s with
-  byte-identical output.
-- `lzo` / `snappy`: no reference in-bench, but the same match-extender
-  change lifted `lzo` Lorem encode ~3× (to 13.5 GB/s) and `snappy`
-  ~1.7× (to 10.2 GB/s).
-- `gzip` enc: **1.37× ref**, dec **1.58× ref** — we now edge out the
-  system `gzip` on this input.
-- `deflate` vs py-deflate: **9× enc / 52× dec** — Python pays CPython
-  startup + GIL, so treat as a smoke test, not a real gap.
-- `zstd` enc: **1.10× ref**, dec **2.36× ref** on Lorem; **0.15× /
-  23× on Random** (our encoder is slower on incompressible input, our
-  decoder much faster). Lorem output is **400 B** (ratio 0.0004) —
-  the smallest of any codec here on this input.
-- `brotli` enc: **1.84× ref** on Lorem, dec **28× ref** on Zeros.
-  Random encode stays slow (**2.7 MB/s**) — the dictionary match
-  search dominates on incompressible input; see Known issues.
-- `lzma` / `xz`: encode is now **~0.65× ref** (≈23–40 MB/s), a
-  deliberate tradeoff — the encoders were rewritten to bounded-memory
-  sliding-window streaming, which costs raw encode speed. Decode is
-  strong: `lzma` **48× ref** on Lorem, and Random decode is **24 MB/s**
-  (`lzma`) / **485 MB/s** (`xz`). Two 2026-07 fixes closed the
-  compressible-ratio gap vs native `xz`: (1) chunk-model-carry
-  (continuation control `0x80`, model warms across chunks), and (2)
-  packing up to 1 MiB per chunk (vs 64 KiB) so per-chunk framing +
-  flush overhead is amortised. Together they shrank `xz` Lorem output
-  **1708 → 588 B** and Zeros **1368 → 280 B**, and 16 MiB Lorem
-  **~21.8 KB → ~3.0 KB** — now **~1.03× native `xz`**, down from ~7.5×.
-- `bzip2`: encode **22.5 MB/s** Lorem — the SA-IS BWT is the right
-  algorithm class; it is bound by the suffix sort and the table
-  refinement, not the bit I/O.
+- **`zstd`**: encode on Lorem/Random 5.5–6.4 GB/s (incompressible blocks
+  are detected and stored raw). On real text, level 1 runs at ~66–70%
+  of system `zstd -1 --single-thread` with 1–2.7% smaller output, level 3
+  at ~75–85%. Levels ≤ 3 now declare the same small windows as the
+  reference (512 KiB / 1 MiB / 2 MiB). Decode is at 83–92% of libzstd
+  1.5.7 in cycles per byte on real files (system zstd output at levels
+  1, 3 and 19).
+- **`lz4` / `lz4-frame`**: the frame encoder uses the fast parse by
+  default (sizes within 0.1% of `lz4 -1`; levels ≥ 3 keep the HC parse)
+  and runs at 3–8 GB/s; frame decode is 8.5 GB/s on Lorem.
+- **`xz` / `lzma`**: one shared decoder kernel, within 2–15% of system
+  xz in cycles per byte (the CRC-64 is software; system xz uses CLMUL).
+  Level 6 encode is level with or faster than `xz -6` with sizes within
+  ~1%; level 3 is 3–8% smaller than `xz -3` but 2–3× slower. Zeros
+  encode ~230 MB/s at level 6.
+- **`deflate` / `zlib` / `gzip`**: inflate runs at 2.0–2.5× the system
+  zlib 1.3 and 1.2–1.55× zlib-rs on real data, and streaming with 8 KiB
+  output buffers reaches 93–97% of whole-buffer speed (the decoder holds
+  3× its window: 96 KiB for the default 32 KiB window). CRC-32
+  ~9–10 GB/s, Adler-32 17–20 GB/s.
+- **`brotli`**: 4 MiB window by default (`Encoder::with_window_bits`);
+  quality 6 output is now within −4% … +2.3% of `brotli -q 6` on real
+  files (it was ~24% larger with the old 64 KiB window). Random input is
+  stored, at ~110 MB/s.
+- **`bzip2`**: output stays byte-identical to `/usr/bin/bzip2`; on real
+  files encode is ~2× and decode ~2.3× the system tool. Highly
+  repetitive blocks (Lorem) no longer hit libbzip2's slow fallback sort.
+- **LZX / LHA / deflate64 / lzf / lznt1 / xpress / lzs / bcj filters**:
+  decoders 5–100× faster on runs and repeats (overlapping copies are
+  no longer byte-at-a-time); bcj filters 3–14 GB/s.
 
-**Ratio gaps vs reference**:
-- `lz4`, `zstd` match (or beat) the reference's ratio on text.
-- `gzip` / `zlib` / `deflate` are ~1× the reference.
-- `lzw` Random: **1.24** — bit-for-bit identical to system
-  `compress -cf`; 1.24 is the `.Z` format floor on incompressible
-  input (no uncompressed-block escape).
-- `lzma` is **1.01×** on Random — the greedy/optimal parser emits
-  marginally larger output than the reference on incompressible data.
+**Ratio notes**:
+- `lz4`, `zstd` match or beat the reference on text.
+- `lzw` Random: **1.24** — bit-for-bit identical to system `compress
+  -cf`; 1.24 is the `.Z` format floor on incompressible input.
+- `lzma` is **1.01×** on Random (no stored chunks in `.lzma`); `xz`
+  stores incompressible LZMA2 chunks and lands at 1.00.
 
 ## Deflate encoder vs in-process zlib (2026-10)
+
+*Historical (2026-10, Apple M5 Max). Superseded by the 2026-12 numbers in
+"What the numbers say" above; kept for the before/after context.*
 
 The snapshot above times the system tools as subprocesses. This table
 compares the raw deflate encoder against zlib called **in-process**
@@ -213,24 +352,20 @@ buffer, with length/distance codes and extra bits merged into one write.
 
 ## Known issues surfaced by the bench
 
-1. **`brotli` random-input encode is ~2.7 MB/s.** The quality-6
-   encoder runs its static-dictionary match search at every position,
-   and the empty-prefix transforms re-hash and re-walk the same bucket
-   dozens of times per position. It only hurts incompressible input
-   (you would not brotli random data), so it is left as-is.
-2. **`lzma` / `xz` encode is ~10× slower than the 2026-05 snapshot.**
-   Not a regression to fix but a design change: the encoders moved to
-   bounded-memory sliding-window streaming. Ratio and decode are
-   unaffected.
-3. **~~`lzma` decoder ~50× slower than reference on random data.~~**
-   *Fixed earlier.* Batching the high-distance-slot direct-bit read
-   and inlining range-coder normalisation brought Random decode from
-   0.30 MB/s to tens of MB/s; `xz` inherits the fix.
-4. **~~`lzw` Random ratio = 1.38.~~** *Fixed earlier.* `compress(1)`-
-   style CLEAR-on-ratio-degradation lands Random at 1.24, identical to
-   system `compress -cf`.
+1. **`brotli` quality 9–11 encode is slow** (a few MB/s on real text,
+   ~10× slower than `brotli -q 9`); quality 11 is ~1.6× faster than
+   `brotli -q 11` but 1–10% larger.
+2. **`lzma` / `xz` level 3** uses the binary tree with an optimal parse:
+   smaller than `xz -3` but 2–3× slower.
+3. **`zstd` levels 1–3 encode** still trail the reference by 15–35% on
+   real text, limited by dependent loads in the match finders.
+4. **Small inflate buffers** (≤ 1 KiB per call) decode 22–45% below
+   whole-buffer speed (per-call overhead).
 
 ## Deflate / zlib / gzip decoding vs zlib
+
+*Historical (2026-10, Apple M5 Max). Superseded by the 2026-12 numbers in
+"What the numbers say" above; kept for the before/after context.*
 
 The `deflate` / `zlib` / `gzip` decode rows in the table above predate
 the 2026-10 table-driven inflate (fast loop, decoding straight into the
@@ -273,7 +408,7 @@ Rust cannot reach, so ours is a four-way interleaved slice-by-8 at
 ## Caveats
 
 - All numbers outside the deflate-vs-zlib section reflect a **single
-  host** (Linux 6.12 / Intel Core i9-14900K). Throughputs scale with the host's L1/L2 sizes and DRAM
+  host** (Linux 6.18 / AMD Ryzen Threadripper PRO 9995WX, shared with other jobs). Throughputs scale with the host's L1/L2 sizes and DRAM
   bandwidth; the **Δ ratios** are more portable than the absolute
   MB/s numbers.
 - Reference timings are **single-shot subprocesses**: each median
