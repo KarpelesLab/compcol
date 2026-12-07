@@ -30,6 +30,12 @@
 //! split (used for round-trip testing and by callers that want to produce
 //! BCJ2 streams).
 //!
+//! [`decode`] needs every stream in memory at once. To decode with bounded
+//! memory (for a 7z solid block of hundreds of MiB, say), use the
+//! push-style [`Bcj2Decoder`], which takes the four streams in pieces of any
+//! size and writes into a caller buffer, or, with the `std` feature,
+//! [`Bcj2Reader`], a `std::io::Read` over four `Read` sources.
+//!
 //! ## Algorithm
 //!
 //! Decode walks `main` byte by byte, copying to the output and tracking the
@@ -52,6 +58,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
+
+mod stream;
+pub use stream::{Bcj2Decoder, Bcj2Progress, Bcj2Status, Bcj2Stream};
+
+#[cfg(feature = "std")]
+mod reader;
+#[cfg(feature = "std")]
+#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+pub use reader::Bcj2Reader;
 
 // ─── range coder constants (LZMA-style, shared by BCJ2's rc stream) ─────────
 

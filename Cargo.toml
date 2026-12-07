@@ -249,7 +249,9 @@ bcj     = ["alloc"]
 # Decode recombines four input streams (main + call + jump + a range-coded
 # control stream) into the filtered output. Exposes a dedicated function
 # API (`compcol::bcj2::decode`) since the 4-input shape does not fit the
-# single-input `Decoder` trait. Encoder also provided for round-trip tests.
+# single-input `Decoder` trait, plus a bounded-memory push-style
+# `bcj2::Bcj2Decoder` (and, with `std`, a `bcj2::Bcj2Reader` over four
+# `Read` sources). Encoder also provided for round-trip tests.
 bcj2    = ["alloc"]
 # Delta filter — byte-wise delta with a configurable distance (1..=256).
 # Reversible filter (xz/LZMA SDK lineage). Encoder + decoder both implemented.
