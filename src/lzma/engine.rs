@@ -215,17 +215,18 @@ impl RangeEncoder {
         }
     }
 
+    /// Selects rather than branches on `bit` (0 or 1): on incompressible
+    /// data the bits are coin tosses.
+    #[inline(always)]
     fn encode_bit(&mut self, prob: &mut u16, bit: u32) {
         let p = *prob as u32;
         let bound = (self.range >> RC_BIT_MODEL_TOTAL_BITS) * p;
-        if bit == 0 {
-            self.range = bound;
-            *prob = (p + ((RC_BIT_MODEL_TOTAL - p) >> RC_MOVE_BITS)) as u16;
-        } else {
-            self.low = self.low.wrapping_add(bound as u64);
-            self.range -= bound;
-            *prob = (p - (p >> RC_MOVE_BITS)) as u16;
-        }
+        let one = bit != 0;
+        self.low = self.low.wrapping_add(if one { bound as u64 } else { 0 });
+        self.range = if one { self.range - bound } else { bound };
+        let up = p + ((RC_BIT_MODEL_TOTAL - p) >> RC_MOVE_BITS);
+        let down = p - (p >> RC_MOVE_BITS);
+        *prob = if one { down } else { up } as u16;
         self.normalize();
     }
 
@@ -1529,6 +1530,87 @@ fn parse_window(
             .copied()
             .filter(|&l| l >= MATCH_LEN_MIN)
             .fold(longest.max(1), u32::max) as usize;
+        // At the window's start with nothing but a literal to take — no
+        // match, no rep, not even a short rep — the parse is that literal
+        // (pricing it would only rank it against nothing). Most positions
+        // of incompressible data end here.
+        if cur == 0
+            && reach == 1
+            && !(rep_lens[0] >= 1 && (state >= LIT_STATES || out_pos >= COLD_START))
+        {
+            opt.decisions.clear();
+            opt.decisions.push(Decision::Literal);
+            return 1;
+        }
+        // A long match or rep starts here: the window is committed up to
+        // its end (see the early commit below) once this position is done,
+        // so of the arrivals this position offers, only the one at that end
+        // can be on the chosen path. Offer just those, in the order the
+        // full relaxation below would (literal and short rep reach no
+        // further than the next byte; then rep0..rep3; then the match whose
+        // band covers the length), and stop.
+        if reach >= params.nice_len as usize && (cur + reach).min(limit) >= cur + 2 {
+            let end = (cur + reach).min(limit);
+            let t = (end - cur) as u32;
+            if end > inited {
+                opt.opt[end].price = INFINITY_PRICE;
+            }
+            let offer = |opt: &mut Optimizer, price: u32, decision: Decision| {
+                if price < opt.opt[end].price {
+                    opt.opt[end] = OptNode {
+                        price,
+                        prev_pos: cur as u32,
+                        decision,
+                    };
+                }
+            };
+            let pos_state = (out_pos as u32) & core.pos_mask;
+            let im_idx = state * POS_STATES_MAX + pos_state as usize;
+            let match_flag = snap.is_match(im_idx, 1);
+            for rep_idx in 0..4u32 {
+                let rlen = rep_lens[rep_idx as usize];
+                if rlen < MATCH_LEN_MIN {
+                    continue;
+                }
+                let choice = match_flag + snap.rep_choice_price(state, rep_idx);
+                let rep0_long = if rep_idx == 0 {
+                    snap.is_rep0_long(im_idx, 1)
+                } else {
+                    0
+                };
+                let row = lpc.rep_row(core, prices, pos_state);
+                if rlen >= t {
+                    let len_price = row[(t - MATCH_LEN_MIN) as usize];
+                    let np = node.price.saturating_add(choice + rep0_long + len_price);
+                    offer(opt, np, Decision::Rep(rep_idx, t));
+                }
+            }
+            if longest >= MATCH_LEN_MIN {
+                let match_choice = match_flag + snap.is_rep(state, 0);
+                if !lpc.dist_valid {
+                    lpc.fill_dist(core, prices);
+                }
+                lpc.match_row(core, prices, pos_state);
+                let mut prev_len = MATCH_LEN_MIN - 1;
+                for mi in 0..opt.matches.len() {
+                    let (mlen, mdist) = opt.matches[mi];
+                    if prev_len < t && t <= mlen {
+                        let len_price =
+                            lpc.match_len[pos_state as usize][(t - MATCH_LEN_MIN) as usize];
+                        let dist_price = lpc.dist_price(t, mdist);
+                        let np = node
+                            .price
+                            .saturating_add(match_choice + len_price + dist_price);
+                        offer(opt, np, Decision::Match(mdist, t));
+                        break;
+                    }
+                    prev_len = mlen;
+                }
+            }
+            reached = reached.max(end);
+            commit_end = Some(end);
+            break;
+        }
         let need = (cur + reach).min(limit);
         while inited < need {
             inited += 1;
