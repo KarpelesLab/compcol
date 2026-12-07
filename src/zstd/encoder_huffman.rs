@@ -154,15 +154,14 @@ pub fn build_huff_encoder(lengths: &HuffLengths) -> HuffEncoder {
         next_code[l as usize] = (next_code[(l + 1) as usize] + counts[(l + 1) as usize]) >> 1;
     }
 
+    // Within a length the codes go up with the symbol: one pass in symbol
+    // order hands them out (each length counts on independently).
     let mut codes = [0u16; 256];
-    for current_len in (1..=max_len).rev() {
-        for (sym, &len) in lengths.iter().enumerate() {
-            if len != current_len {
-                continue;
-            }
-            let code = next_code[len as usize];
-            next_code[len as usize] += 1;
-            codes[sym] = code as u16;
+    for (code, &len) in codes.iter_mut().zip(lengths) {
+        if len > 0 {
+            let l = usize::from(len) % next_code.len();
+            *code = next_code[l] as u16;
+            next_code[l] += 1;
         }
     }
     HuffEncoder {
