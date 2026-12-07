@@ -500,40 +500,45 @@ impl LzmaDec {
                 }
             }};
         }
-        // The arithmetic of one branch-free bit with probability `pr`
-        // (normalized already): updates `range` and `code`, gives whether
-        // the bit is a 0 and the updated probability. Returning the 0
-        // rather than the bit lets the tree index take it with one
-        // subtract-with-borrow. The update is the usual one written as a
-        // single shift: `pr - pr / 32` after a 1, and after a 0
+        // One probability-coded bit without a branch on the result, for
+        // bits that are hard to predict (literals, tree bits), with the
+        // probability's value `$pr` already loaded; the updated value is
+        // stored to `$slot`. Each `$out = $v0, $v1` then sets `$out` to
+        // `$v0` after a 0 and to `$v1` after a 1 (the next node, the next
+        // probability, ...). Gives whether the bit is a 0.
+        //
+        // All the values that depend on the bit are picked by one select
+        // of a tuple, which the compiler turns into one comparison and a
+        // row of conditional moves on its flags; picked one by one, it
+        // compares again for each.
+        //
+        // The probability update is the usual one written as a single
+        // shift: `pr - pr / 32` after a 1, and after a 0
         // `pr - (pr - PROB_ZERO_BIAS) / 32` with the division rounding
         // toward minus infinity, which is `pr + (RC_BIT_MODEL_TOTAL - pr) /
         // 32`; in wrapping `u32` arithmetic a negative `pr -
         // PROB_ZERO_BIAS` shifts to that value plus a multiple of `1 << 16`,
         // which the truncation to `u16` drops.
-        macro_rules! sel_step {
-            ($pr:expr) => {{
-                let pr: u32 = $pr;
-                let bound = (range >> RC_BIT_MODEL_TOTAL_BITS) * pr;
-                let r1 = range.wrapping_sub(bound);
-                let (c1, zero) = code.overflowing_sub(bound);
-                range = sel(zero, bound, r1);
-                code = sel(zero, code, c1);
-                let t = sel(zero, pr.wrapping_sub(PROB_ZERO_BIAS), pr);
-                let np = pr.wrapping_sub(t >> RC_MOVE_BITS) as u16;
-                (zero, np)
-            }};
-        }
-        // One probability-coded bit without a branch on the result, for
-        // bits that are hard to predict (literals, tree bits), with the
-        // probability's value `$pr` already loaded; the updated value is
-        // stored to `$slot`.
         macro_rules! bitsel_p {
-            ($pr:expr, $slot:expr) => {{
+            ($pr:expr, $slot:expr $(; $out:ident = $v0:expr, $v1:expr)*) => {{
                 normalize!();
                 let pr: u32 = $pr;
-                let (zero, np) = sel_step!(pr);
-                $slot = np;
+                let bound = (range >> RC_BIT_MODEL_TOTAL_BITS) * pr;
+                let zero = code < bound;
+                let (r, c, t, outs) = sel(
+                    zero,
+                    (bound, code, pr.wrapping_sub(PROB_ZERO_BIAS), ($($v0,)*)),
+                    (
+                        range.wrapping_sub(bound),
+                        code.wrapping_sub(bound),
+                        pr,
+                        ($($v1,)*),
+                    ),
+                );
+                range = r;
+                code = c;
+                $slot = pr.wrapping_sub(t >> RC_MOVE_BITS) as u16;
+                ($($out,)*) = outs;
                 zero
             }};
         }
@@ -553,12 +558,11 @@ impl LzmaDec {
                     let c = 2 * i;
                     let p0 = t[c] as u32;
                     let p1 = t[c | 1] as u32;
-                    let z = bitsel_p!(pr, t[i]);
-                    i = 2 * i + 1 - z as usize;
-                    pr = sel(z, p0, p1);
+                    let z = bitsel_p!(pr, t[i]; pr = p0, p1);
+                    i = (c | 1) - z as usize;
                 }
                 let z = bitsel_p!(pr, t[i]);
-                2 * i + 1 - z as usize - (1 << $bits)
+                (2 * i | 1) - z as usize - (1 << $bits)
             }};
         }
         macro_rules! length {
@@ -652,12 +656,12 @@ impl LzmaDec {
                             let i1 = (offs1 + (mb & offs1) + 2 * s + 1) as usize;
                             let p0 = probs[i0] as u32;
                             let p1 = probs[i1] as u32;
-                            let z = bitsel_p!(pr, probs[idx]);
-                            s = 2 * s + 1 - z as u32;
-                            offs = sel(z, offs0, offs1);
+                            bitsel_p!(pr, probs[idx];
+                                s = 2 * s, 2 * s + 1;
+                                offs = offs0, offs1;
+                                idx = i0, i1;
+                                pr = p0, p1);
                             mbit = mb & offs;
-                            idx = sel(z, i0, i1);
-                            pr = sel(z, p0, p1);
                         }
                         sym = s;
                     }
@@ -720,9 +724,7 @@ impl LzmaDec {
                             for _ in 0..nd {
                                 let p0 = ds[i + m] as u32;
                                 let p1 = ds[i + 2 * m] as u32;
-                                let z = bitsel_p!(pr, ds[i]);
-                                i += sel(z, m, 2 * m);
-                                pr = sel(z, p0, p1);
+                                bitsel_p!(pr, ds[i]; i = i + m, i + 2 * m; pr = p0, p1);
                                 m <<= 1;
                             }
                             (i - m) as u32
@@ -746,12 +748,9 @@ impl LzmaDec {
                                 let c = 2 * i;
                                 let p0 = da[c] as u32;
                                 let p1 = da[c | 1] as u32;
-                                let z = bitsel_p!(pr, da[i]);
-                                i = 2 * i + 1 - z as usize;
-                                pr = sel(z, p0, p1);
-                                a |= (!z as u32) << k;
+                                bitsel_p!(pr, da[i]; i = c, c | 1; pr = p0, p1; a = a, a | 1 << k);
                             }
-                            a |= (!bitsel_p!(pr, da[i]) as u32) << (ALIGN_BITS - 1);
+                            bitsel_p!(pr, da[i]; a = a, a | 1 << (ALIGN_BITS - 1));
                             base.wrapping_add(direct << ALIGN_BITS).wrapping_add(a)
                         }
                     };
