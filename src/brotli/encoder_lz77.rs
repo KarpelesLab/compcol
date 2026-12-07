@@ -433,12 +433,20 @@ impl MatchFinder {
             if dist > max_dist {
                 break;
             }
-            // Cheap reject: this candidate can only beat the incumbent if
-            // it matches at least one byte past the current best length
-            // (a shorter match would need an implausibly tiny distance to
-            // win on gain; the explicit gain check below is the arbiter,
-            // but extending the compare to `best_len` first is wasted work
-            // when even a full-length match here would lose).
+            // Cheap reject: the chain runs newest first, so this candidate
+            // is no closer than the incumbent and costs at least as many
+            // distance bits; it can only have a higher gain by being
+            // longer, i.e. by matching the byte at `best_len`.
+            if best_len > 0 {
+                if best_len >= max_len {
+                    break;
+                }
+                if buffer[cur_pos + best_len] != target[best_len] {
+                    cur = prev[cur_pos];
+                    steps += 1;
+                    continue;
+                }
+            }
             let cand = &buffer[cur_pos..cur_pos + max_len];
             let mut len = 0usize;
             while len + 8 <= max_len {

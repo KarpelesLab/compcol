@@ -135,6 +135,37 @@ pub(crate) fn literal_context(mode: ContextMode, p1: u8, p2: u8) -> u8 {
     }
 }
 
+/// `(lut1, lut2)` for `mode`, so that `literal_context(mode, p1, p2) ==
+/// lut1[p1] | lut2[p2]`; lets the encoder's per-literal loops skip the
+/// match on the mode.
+pub(crate) fn literal_context_luts(mode: ContextMode) -> (&'static [u8; 256], &'static [u8; 256]) {
+    static LSB6_LUT: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[i] = (i & 0x3F) as u8;
+            i += 1;
+        }
+        t
+    };
+    static MSB6_LUT: [u8; 256] = {
+        let mut t = [0u8; 256];
+        let mut i = 0;
+        while i < 256 {
+            t[i] = (i >> 2) as u8;
+            i += 1;
+        }
+        t
+    };
+    static ZERO_LUT: [u8; 256] = [0; 256];
+    match mode {
+        ContextMode::Lsb6 => (&LSB6_LUT, &ZERO_LUT),
+        ContextMode::Msb6 => (&MSB6_LUT, &ZERO_LUT),
+        ContextMode::Utf8 => (&UTF8_LUT1, &UTF8_LUT2),
+        ContextMode::Signed => (&SIGNED_LUT1, &SIGNED_LUT2),
+    }
+}
+
 /// Compute the distance context ID (0..=3) from the current copy length.
 /// `copy_len` is the actual decoded copy length (≥ 2). Mapping:
 /// 2 → 0, 3 → 1, 4 → 2, ≥5 → 3.

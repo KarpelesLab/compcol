@@ -555,4 +555,19 @@ mod tests {
             .collect();
         assert!(!literals_look_random(&text, 0, 0));
     }
+
+    #[test]
+    fn context_luts_match_literal_context() {
+        for &mode in &CANDIDATE_MODES {
+            let (lut1, lut2) = context::literal_context_luts(mode);
+            for p1 in 0..=255u8 {
+                for p2 in 0..=255u8 {
+                    assert_eq!(
+                        lut1[p1 as usize] | lut2[p2 as usize],
+                        context_id(mode, p1, p2)
+                    );
+                }
+            }
+        }
+    }
 }

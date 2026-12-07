@@ -197,8 +197,9 @@ impl Algorithm for Brotli {
 // decoder buffers raw stream bytes and decodes from them with a
 // `BitSource` (defined in `huffman.rs`).
 
-/// LSB-first bit writer that accumulates into a u64 and drains whole
-/// bytes into a `Vec<u8>`. Used only by the encoder.
+/// LSB-first bit writer that accumulates into a u64 and drains it into a
+/// `Vec<u8>` 32 bits at a time (so fewer than 32 bits are ever pending
+/// between calls). Used only by the encoder.
 #[derive(Debug, Clone, Default)]
 struct BitWriter {
     acc: u64,
@@ -211,25 +212,36 @@ impl BitWriter {
     }
     fn write(&mut self, value: u32, n: u32, out: &mut Vec<u8>) {
         debug_assert!(n <= 32);
-        let masked: u64 = if n == 0 {
-            0
-        } else {
-            (value as u64) & ((1u64 << n) - 1)
-        };
-        self.acc |= masked << self.nbits;
+        let masked: u64 = (value as u64) & ((1u64 << n) - 1);
+        self.put(masked, n, out);
+    }
+
+    /// Write a prefix code from a [`CodeTable`] entry.
+    #[inline]
+    fn write_code(&mut self, packed: u32, out: &mut Vec<u8>) {
+        self.put((packed & 0xFFFF) as u64, packed >> 16, out);
+    }
+
+    /// Append `n` bits of `value`, which has no bits set above them.
+    #[inline]
+    fn put(&mut self, value: u64, n: u32, out: &mut Vec<u8>) {
+        debug_assert!(n <= 32 && value >> n == 0 && self.nbits < 32);
+        self.acc |= value << self.nbits;
         self.nbits += n;
-        while self.nbits >= 8 {
-            out.push(self.acc as u8);
-            self.acc >>= 8;
-            self.nbits -= 8;
+        if self.nbits >= 32 {
+            out.extend_from_slice(&(self.acc as u32).to_le_bytes());
+            self.acc >>= 32;
+            self.nbits -= 32;
         }
     }
+
     fn align(&mut self, out: &mut Vec<u8>) {
-        if self.nbits > 0 {
+        while self.nbits > 0 {
             out.push(self.acc as u8);
-            self.acc = 0;
-            self.nbits = 0;
+            self.acc >>= 8;
+            self.nbits = self.nbits.saturating_sub(8);
         }
+        self.acc = 0;
     }
     const fn pending_bits(&self) -> u32 {
         self.nbits
@@ -1519,7 +1531,7 @@ fn write_context_map(bw: &mut BitWriter, out: &mut Vec<u8>, map: &[u8], ntrees: 
     let codes = emit_prefix_code(bw, out, &strategy, ntrees);
     // Emit each map entry as a symbol.
     for &m in map {
-        write_symbol(bw, out, &strategy, &codes, m as u32);
+        write_symbol(bw, out, &codes, m as u32);
     }
     // IMTF = 0.
     bw.write(0, 1, out);
@@ -1684,7 +1696,7 @@ fn encode_meta_block(
             let cmds_len = scratch_view.cmds.len();
             for i in 0..cmds_len {
                 let sym = scratch_view.ic_sym[i];
-                write_symbol(bw, out, &ic_strategy, &ic_codes, sym);
+                write_symbol(bw, out, &ic_codes, sym);
                 let (ieb, iev) = scratch_view.ins_extra[i];
                 if ieb > 0 {
                     bw.write(iev, ieb, out);
@@ -1693,25 +1705,11 @@ fn encode_meta_block(
                 if ceb > 0 {
                     bw.write(cev, ceb, out);
                 }
-                let insert = &scratch_view.cmds[i].insert;
-                match &lit_strategy {
-                    HuffStrategy::Complex(lengths) => {
-                        for &b in insert {
-                            let len = lengths[b as usize] as u32;
-                            debug_assert!(len > 0);
-                            let code = lit_codes[b as usize];
-                            let rev = reverse_bits(code as u32, len);
-                            bw.write(rev, len, out);
-                        }
-                    }
-                    _ => {
-                        for &b in insert {
-                            write_symbol(bw, out, &lit_strategy, &lit_codes, b as u32);
-                        }
-                    }
+                for &b in &scratch_view.cmds[i].insert {
+                    write_symbol(bw, out, &lit_codes, b as u32);
                 }
                 if let Some((dcode, ndb, dextra)) = scratch_view.dist_enc[i] {
-                    write_symbol(bw, out, &dist_strategy, &dist_codes, dcode);
+                    write_symbol(bw, out, &dist_codes, dcode);
                     if ndb > 0 {
                         bw.write(dextra, ndb, out);
                     }
@@ -1762,20 +1760,15 @@ fn build_literal_context_model(
     const NMODES: usize = encoder_ctx::CANDIDATE_MODES.len();
     let mut histograms: [Vec<[u32; 256]>; NMODES] =
         core::array::from_fn(|_| alloc::vec![[0u32; 256]; NUM_CONTEXTS]);
+    let luts: [_; NMODES] =
+        core::array::from_fn(|m| context::literal_context_luts(encoder_ctx::CANDIDATE_MODES[m]));
     let mut g: usize = 0;
     for c in &scratch.cmds {
         for &b in &c.insert {
-            let p1 = if g >= 1 { payload[g - 1] } else { prev1 };
-            let p2 = if g >= 2 {
-                payload[g - 2]
-            } else if g == 1 {
-                prev1
-            } else {
-                prev2
-            };
-            for (h, &mode) in histograms.iter_mut().zip(&encoder_ctx::CANDIDATE_MODES) {
-                let cid = encoder_ctx::context_id(mode, p1, p2) as usize;
-                h[cid][b as usize] += 1;
+            let (p1, p2) = prev_bytes(payload, g, prev1, prev2);
+            for (h, (lut1, lut2)) in histograms.iter_mut().zip(&luts) {
+                let cid = (lut1[p1 as usize] | lut2[p2 as usize]) as usize;
+                h[cid & 63][b as usize] += 1;
             }
             g += 1;
         }
@@ -1815,6 +1808,17 @@ fn build_literal_context_model(
     match best {
         Some(model) if model.num_trees >= 2 => Some(model),
         _ => None,
+    }
+}
+
+/// The two output bytes before position `g` of the block (`p1`, `p2`),
+/// falling back to the bytes before the block (`prev1`, `prev2`).
+#[inline]
+fn prev_bytes(payload: &[u8], g: usize, prev1: u8, prev2: u8) -> (u8, u8) {
+    match g {
+        0 => (prev1, prev2),
+        1 => (payload[0], prev1),
+        _ => (payload[g - 1], payload[g - 2]),
     }
 }
 
@@ -1859,7 +1863,7 @@ fn encode_meta_block_with_contexts(
     write_literal_context_header(bw, out, model.mode as u32, model.num_trees, &model.cmap);
 
     // Literal prefix codes (one per tree), in tree-index order.
-    let mut lit_codes: Vec<Vec<u16>> = Vec::with_capacity(num_trees);
+    let mut lit_codes: Vec<CodeTable> = Vec::with_capacity(num_trees);
     for strat in &lit_strategies {
         lit_codes.push(emit_prefix_code(bw, out, strat, 256));
     }
@@ -1871,10 +1875,11 @@ fn encode_meta_block_with_contexts(
     // context. `g` tracks the output position so we can read p1/p2 from
     // `payload` (output == payload for this block).
     let cmds_len = scratch.cmds.len();
+    let (lut1, lut2) = context::literal_context_luts(model.mode);
     let mut g: usize = 0;
     for i in 0..cmds_len {
         let sym = scratch.ic_sym[i];
-        write_symbol(bw, out, ic_strategy, &ic_codes, sym);
+        write_symbol(bw, out, &ic_codes, sym);
         let (ieb, iev) = scratch.ins_extra[i];
         if ieb > 0 {
             bw.write(iev, ieb, out);
@@ -1883,22 +1888,30 @@ fn encode_meta_block_with_contexts(
         if ceb > 0 {
             bw.write(cev, ceb, out);
         }
-        for &b in &scratch.cmds[i].insert {
-            let p1 = if g >= 1 { payload[g - 1] } else { prev1 };
-            let p2 = if g >= 2 {
-                payload[g - 2]
-            } else if g == 1 {
-                prev1
-            } else {
-                prev2
-            };
-            let cid = encoder_ctx::context_id(model.mode, p1, p2) as usize;
-            let t = model.cmap[cid] as usize;
-            write_symbol(bw, out, &lit_strategies[t], &lit_codes[t], b as u32);
+        let insert = &scratch.cmds[i].insert;
+        let mut lits = insert.iter();
+        // The first two literals of the block may look back past its start.
+        while g < 2 {
+            let Some(&b) = lits.next() else { break };
+            let (p1, p2) = prev_bytes(payload, g, prev1, prev2);
+            let t = model.cmap[(lut1[p1 as usize] | lut2[p2 as usize]) as usize & 63] as usize;
+            write_symbol(bw, out, &lit_codes[t], b as u32);
             g += 1;
         }
+        let rest = lits.as_slice();
+        if !rest.is_empty() {
+            // Output bytes g-2 .. g+len-1, of which each literal looks at
+            // the two before it.
+            let window = &payload[g - 2..g + rest.len()];
+            for (w, &b) in window.windows(2).zip(rest) {
+                let cid = (lut1[w[1] as usize] | lut2[w[0] as usize]) as usize;
+                let t = model.cmap[cid & 63] as usize;
+                write_symbol(bw, out, &lit_codes[t], b as u32);
+            }
+            g += rest.len();
+        }
         if let Some((dcode, ndb, dextra)) = scratch.dist_enc[i] {
-            write_symbol(bw, out, dist_strategy, &dist_codes, dcode);
+            write_symbol(bw, out, &dist_codes, dcode);
             if ndb > 0 {
                 bw.write(dextra, ndb, out);
             }
@@ -1912,36 +1925,41 @@ fn encode_meta_block_with_contexts(
     }
 }
 
-/// Emit the prefix-code header bits for one alphabet. Returns the
-/// per-symbol code values needed when later emitting data symbols.
-/// Caller uses these together with the original `HuffStrategy` to
-/// dispatch via `write_symbol`.
-///
-/// For NSYM=1 we return an empty vec — `write_symbol` ignores `codes`.
-/// For NSYM=2 we return a 2-entry vec aligned with `symbols` of the
-/// strategy. For complex codes we return the canonical (MSB-first)
-/// code table of size `alphabet_size`.
+/// Per-symbol prefix codes ready for [`BitWriter::write_code`]: the code
+/// bit-reversed into stream order in the low 16 bits, its length in bits
+/// above them (0 for unused symbols and for a one-symbol code).
+type CodeTable = Vec<u32>;
+
+/// Emit the prefix-code header bits for one alphabet and return the
+/// [`CodeTable`] to write its symbols with.
 fn emit_prefix_code(
     bw: &mut BitWriter,
     out: &mut Vec<u8>,
     strategy: &HuffStrategy,
     alphabet_size: u32,
-) -> Vec<u16> {
+) -> CodeTable {
+    let mut table = alloc::vec![0u32; alphabet_size as usize];
     match strategy {
         HuffStrategy::SingleSymbol(sym) => {
             encoder_huffman::emit_simple_nsym1(bw, out, *sym, alphabet_size);
-            Vec::new()
         }
-        HuffStrategy::TwoSymbols { symbols, .. } => {
-            let _codes = encoder_huffman::emit_simple_nsym2(bw, out, *symbols, alphabet_size);
-            // `codes` already matches `symbols` ordering; write_symbol
-            // looks them up directly from the strategy.
-            Vec::new()
+        HuffStrategy::TwoSymbols { symbols, codes } => {
+            encoder_huffman::emit_simple_nsym2(bw, out, *symbols, alphabet_size);
+            for (&sym, &code) in symbols.iter().zip(codes) {
+                table[sym as usize] = (1 << 16) | (code & 1);
+            }
         }
         HuffStrategy::Complex(lengths) => {
-            encoder_huffman::emit_complex_prefix_code(bw, out, lengths)
+            let codes = encoder_huffman::emit_complex_prefix_code(bw, out, lengths);
+            for ((t, &len), &code) in table.iter_mut().zip(lengths.iter()).zip(&codes) {
+                let len = len as u32;
+                if len > 0 {
+                    *t = (len << 16) | reverse_bits(code as u32, len);
+                }
+            }
         }
     }
+    table
 }
 
 /// Emit one data symbol via the appropriate prefix code.
@@ -1950,36 +1968,8 @@ fn emit_prefix_code(
 /// - NSYM=2: one bit, looked up via the symbol pair.
 /// - Complex: bit-reverse the canonical MSB-first code for LSB-first
 ///   emission.
-fn write_symbol(
-    bw: &mut BitWriter,
-    out: &mut Vec<u8>,
-    strategy: &HuffStrategy,
-    codes: &[u16],
-    sym: u32,
-) {
-    match strategy {
-        HuffStrategy::SingleSymbol(_) => { /* zero bits */ }
-        HuffStrategy::TwoSymbols { symbols, codes: tc } => {
-            // Find which slot `sym` occupies.
-            let slot = if sym == symbols[0] {
-                0
-            } else {
-                debug_assert!(sym == symbols[1], "symbol {sym} not in 2-symbol code");
-                1
-            };
-            bw.write(tc[slot], 1, out);
-        }
-        HuffStrategy::Complex(lengths) => {
-            let len = lengths[sym as usize] as u32;
-            debug_assert!(
-                len > 0,
-                "symbol {sym} has no complex-prefix-code entry (length 0)"
-            );
-            let code = codes[sym as usize];
-            let rev = reverse_bits(code as u32, len);
-            bw.write(rev, len, out);
-        }
-    }
+fn write_symbol(bw: &mut BitWriter, out: &mut Vec<u8>, codes: &[u32], sym: u32) {
+    bw.write_code(codes[sym as usize], out);
 }
 
 // ─── decoder ────────────────────────────────────────────────────────────
