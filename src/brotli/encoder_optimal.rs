@@ -471,9 +471,12 @@ impl ParseTables {
         // costs as much as a search.
         let mut skip_until = 0;
         let mut periodic = false;
+        // A position inside such a copy that is looked at all the same
+        // (see [`run_starts`]).
+        let mut open_at = usize::MAX;
         for p in 0..n {
             self.cand_off.push(self.cand.len() as u32);
-            if p < skip_until {
+            if p < skip_until && p != open_at {
                 if p + LONG_COPY_TAIL >= skip_until || (!periodic && p % LONG_COPY_STRIDE == 0) {
                     tree.insert_and_find(data, start + p, finder.max_chain, &mut []);
                 }
@@ -493,9 +496,12 @@ impl ParseTables {
             let mut longest = 0;
             if let Some(c) = self.cand[first..].last() {
                 longest = c.len().min(n - p);
-                if longest >= take_whole {
+                if longest >= take_whole && p != open_at {
                     skip_until = p + longest;
                     periodic = (c.dist as usize) < LONG_COPY;
+                    if run_starts(data, start + p) {
+                        open_at = p + 1;
+                    }
                 }
             }
             // A dictionary word is looked for only if it would be longer
@@ -602,6 +608,9 @@ fn forward_dp(
     // Positions before this lie inside a long copy taken whole (see
     // `LONG_COPY`): only the literal step is relaxed there.
     let mut skip_copies_until = 0usize;
+    // A position inside such a copy whose copies are relaxed all the same
+    // (see [`run_starts`]).
+    let mut open_at = usize::MAX;
     // The first dictionary candidate not at an earlier position.
     let mut next_dict = 0;
     for p in 0..n {
@@ -650,7 +659,7 @@ fn forward_dp(
         // have accumulated; its bits are already in `here.cost`.
         let insert_len = run_in;
         let copy_start_cost = here.cost;
-        if p < skip_copies_until {
+        if p < skip_copies_until && p != open_at {
             continue;
         }
         let (ins_code, _, _) = insert_to_code(insert_len);
@@ -681,8 +690,11 @@ fn forward_dp(
             // position costs up to 4 x MAX_MATCH relaxations per byte on
             // runs and periodic data.
             let long = longest >= opts.take_whole;
-            if long {
+            if long && p != open_at {
                 skip_copies_until = p + longest;
+                if run_starts(data, start + p) {
+                    open_at = p + 1;
+                }
             }
 
             // Repeat-distance candidates: cheap short codes 0..=3. We try
@@ -834,6 +846,24 @@ fn forward_dp(
         }
     }
 }
+
+/// Whether a run starts at `pos` (`data[pos]` differs from the byte before
+/// it and at least the next [`MIN_RUN`] repeat it), where the long copy
+/// the parse takes whole is often one from the last run of the same byte,
+/// far back: the byte as a literal and the rest of the run copied from one
+/// byte back may well cost less, so the parse looks at copies from
+/// `pos + 1` too (without taking a long one from there whole).
+#[inline]
+fn run_starts(data: &[u8], pos: usize) -> bool {
+    let b = data[pos];
+    pos + MIN_RUN < data.len()
+        && data[pos + 1] == b
+        && (pos == 0 || data[pos - 1] != b)
+        && super::encoder_lz77::match_len_at_cold(data, pos + 1, 1) >= MIN_RUN
+}
+
+/// Shortest run [`run_starts`] looks at (after its first byte).
+const MIN_RUN: usize = 32;
 
 /// Return the short distance code (0..=15) for `dist` given the ring
 /// `slots` (most recent first), or `None` if `dist` needs a full distance

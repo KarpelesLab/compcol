@@ -392,6 +392,31 @@ fn quality_1_does_less_work_than_quality_11() {
 }
 
 #[test]
+fn low_qualities_gather_runs_into_one_meta_block() {
+    // 1 MiB of zeros is 16 of the 64 KiB blocks of qualities 0-3; each a
+    // meta-block of its own took ~180 bytes in all.
+    let zeros = vec![0u8; 1 << 20];
+    // Runs of a few hundred bytes of one value, then zeros, then text
+    // whose blocks are coded on their own, then zeros again.
+    let mut mixed: Vec<u8> = (0..2000u32)
+        .flat_map(|i| core::iter::repeat_n((i * 37 % 251) as u8, 200 + (i * 7 % 300) as usize))
+        .collect();
+    mixed.resize(mixed.len() + 300_000, 0);
+    mixed.extend_from_slice(&mixed_corpus());
+    mixed.resize(mixed.len() + 200_000, 0);
+    for q in 0..=3u8 {
+        let out = encode_at_quality(&zeros, q);
+        assert!(out.len() <= 16, "q{q}: {} bytes", out.len());
+        assert_eq!(decode_chunked(&out, 4096, 4096).unwrap(), zeros);
+        for in_chunk in [1000, 1 << 20] {
+            let mut enc = Encoder::with_config(EncoderConfig { quality: q });
+            let out = encode_chunked(&mut enc, &mixed, in_chunk, 4096);
+            assert_eq!(decode_chunked(&out, 777, 4096).unwrap(), mixed, "q{q}");
+        }
+    }
+}
+
+#[test]
 fn out_of_range_quality_is_clamped() {
     // Quality 250 should be clamped to 11 and still produce a valid
     // stream — we don't expose a fallible constructor.

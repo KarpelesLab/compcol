@@ -7,7 +7,9 @@
 //! - **Encoder**: parses the input 64 KiB (qualities 0–3) or 256 KiB
 //!   at a time. Qualities 0–3 emit a meta-block per such block, with one
 //!   block type per category, a literal context map over a few trees,
-//!   and the simplest distance parameters (NPOSTFIX = 0, NDIRECT = 0).
+//!   and the simplest distance parameters (NPOSTFIX = 0, NDIRECT = 0) —
+//!   except for blocks that are a few long copies (runs, repeated data),
+//!   which are gathered as from quality 4.
 //!   From quality 4 the commands of several blocks are gathered into
 //!   meta-blocks of up to 4 MiB, with literal and distance context maps
 //!   over up to 256 trees and the distance parameters that cost least;
@@ -353,6 +355,11 @@ const MAX_BLOCK: usize = 1 << 18;
 const MB_MAX_LEN: usize = 4 << 20;
 const MB_MAX_LITERALS: usize = 1 << 20;
 
+/// Qualities 0-3 gather blocks with at most a command per this many bytes
+/// and a literal per [`RUN_BLOCK_BYTES_PER_LITERAL`] into one meta-block.
+const RUN_BLOCK_BYTES_PER_CMD: usize = 2048;
+const RUN_BLOCK_BYTES_PER_LITERAL: usize = 256;
+
 /// Window size (`log2`) the encoder uses unless told otherwise
 /// ([`Encoder::with_window_bits`]); the reference encoder's default.
 pub const DEFAULT_WINDOW_BITS: u8 = 22;
@@ -404,8 +411,9 @@ enum EncStage {
 /// text: about 7 MiB in all at quality 1, 21 MiB at quality 6 and 63 MiB
 /// at quality 11 (plus the encoded output not yet handed out). The
 /// encoder never needs more of the input than that: it compresses a block
-/// at a time as input comes (at quality 4 and above, the output of a
-/// meta-block appears once it is complete: every 4 MiB, or at a flush).
+/// at a time as input comes (at quality 4 and above, and below it for
+/// blocks of runs, the output of a meta-block appears once it is
+/// complete: every 4 MiB, or at a flush).
 #[derive(Debug, Clone)]
 pub struct Encoder {
     /// Input already compressed (`buf[..hist]`, the window the next block
@@ -831,12 +839,8 @@ impl Encoder {
         let block = &data[start..];
         let prev_out1 = self.prev_out1;
         let prev_out2 = self.prev_out2;
-        // Where the block starts, to fall back to a stored block below.
-        let start_bytes = self.out.len();
-        let start_bw = self.bw.clone();
-        let start_ring = self.ring;
         // Incompressible input (random, already compressed) would go
-        // through the whole pipeline only to lose to a stored block below;
+        // through the whole pipeline only to lose to a stored block;
         // spot it up front from a quick match scan and the literal
         // entropy, and store it straight away — unless it repeats what
         // came before.
@@ -852,18 +856,27 @@ impl Encoder {
             self.finish_block(mlen);
             return;
         }
-        if let Some(effort) = self.params.mb {
-            let max_dist = encoder_lz77::max_distance(wbits);
-            parse_commands(
-                data,
-                start,
-                self.ring,
-                self.prev_total_out,
-                max_dist,
-                dict_index.as_deref(),
-                self.params,
-                scratch,
-            );
+        let max_dist = encoder_lz77::max_distance(wbits);
+        parse_commands(
+            data,
+            start,
+            self.ring,
+            self.prev_total_out,
+            max_dist,
+            dict_index.as_deref(),
+            self.params,
+            scratch,
+        );
+        // From quality 4 every block is gathered into a larger meta-block.
+        // Below, only blocks that are a few long copies (a run, a repeated
+        // pattern), which cost next to nothing but their meta-block's
+        // header and prefix codes.
+        let gather = self.params.mb.is_some() || {
+            let literals: usize = scratch.cmds.iter().map(|c| c.insert.len()).sum();
+            scratch.cmds.len() * RUN_BLOCK_BYTES_PER_CMD <= mlen
+                && literals * RUN_BLOCK_BYTES_PER_LITERAL <= mlen
+        };
+        if gather {
             let EncScratch { cmds, mb, .. } = scratch;
             mb.push_chunk(
                 cmds,
@@ -875,14 +888,29 @@ impl Encoder {
                 prev_out1,
                 prev_out2,
             );
-            let full = mb.len + MAX_BLOCK > MB_MAX_LEN || mb.literals >= MB_MAX_LITERALS;
+            let full = mb.len + self.params.block > MB_MAX_LEN || mb.literals >= MB_MAX_LITERALS;
             self.finish_block(mlen);
             if is_last || full {
-                let _ = effort;
                 self.flush_mb(is_last);
             }
             return;
         }
+        // Blocks gathered before this one go first.
+        self.flush_mb(false);
+        self.emit_parsed_block(mlen, is_last);
+    }
+
+    /// Code the next `mlen` pending bytes, parsed into the scratch commands
+    /// (qualities 0-3), as one meta-block, or stored if that is smaller.
+    fn emit_parsed_block(&mut self, mlen: usize, is_last: bool) {
+        let start_bytes = self.out.len();
+        let start_bw = self.bw.clone();
+        let start_ring = self.ring;
+        let wbits = self.wbits as u32;
+        let start = self.hist;
+        let data = &self.buf[..start + mlen];
+        let block = &data[start..];
+        let scratch = self.scratch.as_mut().expect("set up by the caller");
         encode_meta_block(
             &mut self.bw,
             &mut self.out,
@@ -892,9 +920,8 @@ impl Encoder {
             &mut self.ring,
             self.prev_total_out,
             wbits,
-            prev_out1,
-            prev_out2,
-            dict_index.as_deref(),
+            self.prev_out1,
+            self.prev_out2,
             self.params,
             scratch,
         );
@@ -914,12 +941,13 @@ impl Encoder {
         self.finish_block(mlen);
     }
 
-    /// Write the meta-block gathered so far (top qualities), if any: as a
+    /// Write the meta-block gathered so far, if any: as a
     /// compressed meta-block, or stored if that is smaller.
     fn flush_mb(&mut self, is_last: bool) {
-        let Some(effort) = self.params.mb else {
-            return;
-        };
+        let effort = self
+            .params
+            .mb
+            .unwrap_or(encoder_mb::MbEffort { split_iters: 0 });
         let Some(scratch) = self.scratch.as_mut() else {
             return;
         };
@@ -1512,6 +1540,31 @@ fn lz77_to_commands(
             // copy at a ring distance (cheap already; looking past those
             // costs time and, on binaries, ratio) or a long one.
             let mut first_insert = pos + 1;
+            // A copy from farther back that starts a run: see `run_start`.
+            let mut best = best;
+            if let CopyKind::Backref { distance } = best.kind
+                && distance > 1
+                && pos + 1 + MIN_MATCH <= payload_len
+                && data[pos + 1] == data[pos]
+                && (pos == 0 || data[pos - 1] != data[pos])
+            {
+                let min_run = if level.lazy {
+                    LAZY_MIN_RUN
+                } else {
+                    GREEDY_MIN_RUN
+                };
+                match run_start(data, pos, best, distance, &ring, max_dist, min_run) {
+                    RunStart::Keep => {}
+                    RunStart::Aligned(c) => best = c,
+                    RunStart::Literal(run) => {
+                        finder.insert(data, pos + 1);
+                        pending.push(data[pos]);
+                        pos += 1;
+                        carried = Some(run);
+                        continue;
+                    }
+                }
+            }
             if level.lazy
                 && matches!(best.kind, CopyKind::Backref { distance }
                     if !ring.try_short_code(distance).is_some_and(|c| c < 4))
@@ -1603,6 +1656,61 @@ fn lz77_to_commands(
 /// a copy one position later has to be worth this much more than the
 /// copy here to be preferred.
 const LAZY_LITERAL_COST: i64 = 3;
+/// Runs this long or shorter (or [`LAZY_MIN_RUN`] with lazy matching)
+/// are left to the greedy parse as they are by [`run_start`].
+const GREEDY_MIN_RUN: usize = 8;
+const LAZY_MIN_RUN: usize = 32;
+
+/// What the greedy parse does with a copy found where a run starts.
+enum RunStart {
+    /// Takes it.
+    Keep,
+    /// Takes this one instead, from the same source run.
+    Aligned(Candidate),
+    /// Takes the run's first byte as a literal, then this copy of the
+    /// rest of the run from one byte back.
+    Literal(Candidate),
+}
+
+/// The copy `best`, at `distance`, found at `pos` where a run starts (the
+/// byte differs from the one before it and the next repeats it): such a
+/// copy, from the last run of the same byte, is beaten by the byte as a
+/// literal and the rest of the run copied from one byte back, whose
+/// distance costs next to nothing. Unless the copy goes on past the run —
+/// tried too from where the source run ends with this one, should the
+/// finder's source stop short of the end of the run (the finders keep
+/// only a few of the positions of a long copy). Runs up to `min_run`
+/// bytes long are left alone.
+#[inline(never)]
+fn run_start(
+    data: &[u8],
+    pos: usize,
+    best: Candidate,
+    distance: u32,
+    ring: &DistRing,
+    max_dist: usize,
+    min_run: usize,
+) -> RunStart {
+    use encoder_lz77::{MAX_MATCH, match_len_at_cold as match_len_at};
+    let run_len = match_len_at(data, pos + 1, 1).min(MAX_MATCH - 1) + 1;
+    if run_len <= min_run || best.len > run_len {
+        return RunStart::Keep;
+    }
+    let last1 = ring.nth_last(1);
+    let aligned = distance as usize + (run_len - best.len);
+    if best.len < run_len && aligned <= max_dist {
+        let len = match_len_at(data, pos, aligned).min(MAX_MATCH);
+        if len > run_len {
+            return RunStart::Aligned(Candidate::backref(len, aligned as u32, last1, false));
+        }
+    }
+    let run = Candidate::backref(run_len - 1, 1, last1, ring.try_short_code(1).is_some());
+    if run.gain > best.gain + LAZY_LITERAL_COST {
+        RunStart::Literal(run)
+    } else {
+        RunStart::Keep
+    }
+}
 /// Bucket candidates the lazy look-ahead tries (the newest).
 const LAZY_CANDIDATES: usize = 16;
 
@@ -2175,7 +2283,6 @@ fn encode_meta_block(
     wbits: u32,
     prev1: u8,
     prev2: u8,
-    dict_index: Option<&DictIndex>,
     level: LevelParams,
     scratch: &mut EncScratch,
 ) {
@@ -2184,17 +2291,7 @@ fn encode_meta_block(
     debug_assert!(mlen >= 1 && mlen <= MAX_BLOCK as u32);
     let max_dist = encoder_lz77::max_distance(wbits);
 
-    // 1. Parse.
-    parse_commands(
-        data,
-        start,
-        *ring,
-        prev_total_out,
-        max_dist,
-        dict_index,
-        level,
-        scratch,
-    );
+    // 1. The block was parsed into `scratch.cmds` by `parse_commands`.
     // 2. Plan + tally frequencies in a single pass.
     plan_commands(mlen, ring, prev_total_out, max_dist, scratch);
 
@@ -2281,6 +2378,7 @@ fn encode_meta_block(
 /// distance ring so their repeat-distance preference matches what the
 /// decoder will see.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn parse_commands(
     data: &[u8],
     start: usize,

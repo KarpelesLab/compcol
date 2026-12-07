@@ -854,6 +854,13 @@ pub(crate) fn match_len_at(buffer: &[u8], pos: usize, dist: usize) -> usize {
     common_prefix(&buffer[src..src + max_len], &buffer[pos..pos + max_len])
 }
 
+/// [`match_len_at`] for the rare callers, kept out of line (inlining it
+/// there too made the compiler stop inlining it into the hot ones).
+#[inline(never)]
+pub(crate) fn match_len_at_cold(buffer: &[u8], pos: usize, dist: usize) -> usize {
+    match_len_at(buffer, pos, dist)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
