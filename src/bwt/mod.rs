@@ -267,10 +267,11 @@ impl RawEncoder for Encoder {
 
 /// Streaming BWT decoder (inverse of [`Encoder`]).
 ///
-/// Buffers the whole encoded stream, then decodes every block in one pass on
-/// `finish` and drains the reconstructed bytes into the caller's output across
-/// calls. Output size per block is bounded by that block's declared `len`, so
-/// a crafted small input cannot expand without limit.
+/// Buffers the whole encoded stream, then on `finish` checks every block
+/// header and inverts the blocks one at a time, each straight into the
+/// caller's output when it fits there, or else into a block-sized buffer
+/// drained across calls. Output size per block is bounded by that block's
+/// declared `len`, so a crafted small input cannot expand without limit.
 ///
 /// With an output limit set
 /// ([`Decoder::set_output_limit`](crate::Decoder::set_output_limit), which
@@ -282,9 +283,14 @@ impl RawEncoder for Encoder {
 #[derive(Debug)]
 pub struct Decoder {
     input: Vec<u8>,
+    /// One inverted block that did not fit the caller's buffer, being
+    /// drained from `out_cursor`.
     output: Vec<u8>,
     out_cursor: usize,
+    /// Every block header of the stream has been checked.
     decoded: bool,
+    /// Offset in `input` of the next block to invert.
+    next_block: usize,
     /// Most bytes the caller will take; `u64::MAX` means no limit.
     /// Configuration: survives `reset`.
     output_limit: u64,
@@ -317,6 +323,7 @@ impl Decoder {
             output: Vec::new(),
             out_cursor: 0,
             decoded: false,
+            next_block: 0,
             output_limit: u64::MAX,
             scan_next: 0,
             scan_total: 0,
@@ -370,8 +377,9 @@ impl Decoder {
         Ok(())
     }
 
-    /// Decode the buffered block stream into `self.output`. Idempotent.
-    fn decode_all(&mut self) -> Result<(), Error> {
+    /// Check every block of the buffered stream, before any is inverted.
+    /// Idempotent.
+    fn check_all(&mut self) -> Result<(), Error> {
         if self.over_limit {
             return Err(Error::OutputLimitExceeded);
         }
@@ -383,29 +391,16 @@ impl Decoder {
         // Bytes the blocks before this one decode to (the scan in `decode`
         // normally refuses first; this covers a limit set after buffering).
         let mut total = 0u64;
-        // The blocks decode to at most the buffered size (each is its
-        // header plus as many bytes as it decodes to), bounded by the
-        // output limit: one allocation instead of repeated growth.
-        let cap = (buf.len() as u64).min(self.output_limit);
-        self.output.reserve(usize::try_from(cap).unwrap_or(0));
         while pos < buf.len() {
-            // Each block header is 8 bytes: len (u32-LE) + primary (u32-LE).
-            if buf.len() - pos < 8 {
-                return Err(Error::UnexpectedEnd);
-            }
-            let len =
-                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
-            let primary =
-                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]])
-                    as usize;
+            let (len, primary) = header(&buf[pos..]).ok_or(Error::UnexpectedEnd)?;
             pos += 8;
 
             // A zero-length block is never emitted by the encoder.
             if len == 0 {
                 return Err(Error::Corrupt);
             }
-            // Refuse the block that crosses the output limit before
-            // building it (same order of checks as `scan_headers`).
+            // Refuse the block that crosses the output limit (same order
+            // of checks as `scan_headers`).
             total += len as u64;
             if total > self.output_limit {
                 self.over_limit = true;
@@ -419,26 +414,61 @@ impl Decoder {
             if buf.len() - pos < len {
                 return Err(Error::UnexpectedEnd);
             }
-            let last_col = &buf[pos..pos + len];
             pos += len;
-
-            transform::inverse(last_col, primary, &mut self.output, &mut self.bufs)?;
         }
         self.decoded = true;
         Ok(())
     }
 
-    fn drain(&mut self, output: &mut [u8]) -> RawProgress {
-        let remaining = self.output.len() - self.out_cursor;
-        let take = remaining.min(output.len());
-        output[..take].copy_from_slice(&self.output[self.out_cursor..self.out_cursor + take]);
+    /// Copy what is left of the pending block into `output`; returns how
+    /// much.
+    fn drain(&mut self, output: &mut [u8]) -> usize {
+        let rest = &self.output[self.out_cursor..];
+        let take = rest.len().min(output.len());
+        output[..take].copy_from_slice(&rest[..take]);
         self.out_cursor += take;
-        RawProgress {
-            consumed: 0,
-            written: take,
-            done: self.out_cursor >= self.output.len(),
-        }
+        take
     }
+
+    /// Invert the checked blocks into `output`, as many as it takes.
+    fn emit(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
+        let mut written = self.drain(output);
+        while self.out_cursor == self.output.len() && self.next_block < self.input.len() {
+            let pos = self.next_block;
+            // `check_all` vouched for the headers and the columns.
+            let (len, primary) = header(&self.input[pos..]).ok_or(Error::Corrupt)?;
+            let last_col = self
+                .input
+                .get(pos + 8..pos + 8 + len)
+                .ok_or(Error::Corrupt)?;
+            self.next_block = pos + 8 + len;
+            let room = &mut output[written..];
+            if room.len() >= len {
+                transform::inverse(last_col, primary, &mut room[..len], &mut self.bufs)?;
+                written += len;
+            } else {
+                self.output.clear();
+                self.output.resize(len, 0);
+                self.out_cursor = 0;
+                transform::inverse(last_col, primary, &mut self.output, &mut self.bufs)?;
+                written += self.drain(&mut output[written..]);
+            }
+        }
+        Ok(RawProgress {
+            consumed: 0,
+            written,
+            done: self.out_cursor == self.output.len() && self.next_block >= self.input.len(),
+        })
+    }
+}
+
+/// The `len` and `primary` fields of the block header at the start of
+/// `buf` (two u32-LE), or `None` if it is shorter than a header.
+fn header(buf: &[u8]) -> Option<(usize, usize)> {
+    let (h, _) = buf.split_first_chunk::<8>()?;
+    let len = u32::from_le_bytes([h[0], h[1], h[2], h[3]]) as usize;
+    let primary = u32::from_le_bytes([h[4], h[5], h[6], h[7]]) as usize;
+    Some((len, primary))
 }
 
 impl RawDecoder for Decoder {
@@ -453,17 +483,12 @@ impl RawDecoder for Decoder {
                 done: false,
             });
         }
-        let p = self.drain(output);
-        Ok(RawProgress {
-            consumed: 0,
-            written: p.written,
-            done: p.done,
-        })
+        self.emit(output)
     }
 
     fn raw_finish(&mut self, output: &mut [u8]) -> Result<RawProgress, Error> {
-        self.decode_all()?;
-        Ok(self.drain(output))
+        self.check_all()?;
+        self.emit(output)
     }
 
     fn raw_reset(&mut self) {
@@ -471,6 +496,7 @@ impl RawDecoder for Decoder {
         self.output.clear();
         self.out_cursor = 0;
         self.decoded = false;
+        self.next_block = 0;
         // `output_limit` is configuration and is kept.
         self.scan_next = 0;
         self.scan_total = 0;

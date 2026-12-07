@@ -4,7 +4,6 @@
 //! permutation logic can be unit-tested in isolation.
 
 extern crate alloc;
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::error::Error;
@@ -81,6 +80,8 @@ fn rank_of(sa: &[u32], origin: u32) -> usize {
 #[derive(Debug, Default)]
 pub(super) struct InverseBufs {
     links: Vec<u32>,
+    /// The LF mapping, for the two-way walk.
+    lf: Vec<u32>,
     lanes: LaneBufs,
 }
 
@@ -94,8 +95,8 @@ fn at_least(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
 }
 
 /// Inverse BWT: reconstruct the original block from its last column and
-/// primary index, appending the result to `out`, with `bufs` as working
-/// memory.
+/// primary index into `out` (as long as the column), with `bufs` as
+/// working memory.
 ///
 /// `last_col.len()` is the block length `n`; `primary < n` is guaranteed by
 /// the caller (the framing layer validates it). Uses the standard LF-mapping
@@ -103,13 +104,13 @@ fn at_least(v: &mut Vec<u32>, n: usize) -> &mut [u32] {
 pub(super) fn inverse(
     last_col: &[u8],
     primary: usize,
-    out: &mut Vec<u8>,
+    out: &mut [u8],
     bufs: &mut InverseBufs,
 ) -> Result<(), Error> {
     let n = last_col.len();
     // Defensive: the framing layer already checks these, but the transform
     // must be safe in isolation and never panic on bad arguments.
-    if n == 0 || primary >= n {
+    if n == 0 || primary >= n || out.len() != n {
         return Err(Error::Corrupt);
     }
 
@@ -137,9 +138,6 @@ pub(super) fn inverse(
     let runs = !few_runs(last_col);
     let many = (LANES_MIN..=u32::MAX as usize).contains(&n) && runs;
     let two_way = !many && runs;
-    let base = out.len();
-    out.resize(base + n, 0);
-    let out = &mut out[base..];
     // Keep the current byte's cursor in a register through a run of it,
     // instead of each step waiting on the previous one's store.
     let mut cursor = start;
@@ -155,8 +153,8 @@ pub(super) fn inverse(
         // Short blocks only (`n < LANES_MIN`): each link carries the
         // byte to emit in its top 8 bits.
         const M: u32 = 0x00FF_FFFF;
-        let mut next = vec![0u32; n];
-        let mut lf = vec![0u32; n];
+        let next = at_least(&mut bufs.links, n);
+        let lf = at_least(&mut bufs.lf, n);
         for (i, (t, &b)) in lf.iter_mut().zip(last_col).enumerate() {
             if b != cur_b {
                 cursor[cur_b as usize] = cur;
@@ -242,7 +240,24 @@ fn few_runs(col: &[u8]) -> bool {
 #[cfg(test)]
 mod transform_tests {
     use super::*;
+    use alloc::vec;
     use alloc::vec::Vec;
+
+    /// [`super::inverse`], appending to `out`.
+    fn inverse(
+        last_col: &[u8],
+        primary: usize,
+        out: &mut Vec<u8>,
+        bufs: &mut InverseBufs,
+    ) -> Result<(), Error> {
+        let base = out.len();
+        out.resize(base + last_col.len(), 0);
+        let r = super::inverse(last_col, primary, &mut out[base..], bufs);
+        if r.is_err() {
+            out.truncate(base);
+        }
+        r
+    }
 
     fn forward(block: &[u8]) -> (Vec<u8>, usize) {
         let mut out = vec![0u8; block.len()];

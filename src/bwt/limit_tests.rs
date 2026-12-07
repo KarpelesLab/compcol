@@ -202,9 +202,9 @@ fn limit_set_after_buffering_is_enforced_by_finish() {
             dec.finish(&mut buf).unwrap_err(),
             Error::OutputLimitExceeded
         );
-        // The two blocks that fit were inverted; the third never was, and
-        // repeated calls do not build more.
-        assert_eq!(dec.output.len(), 2 * BLOCK);
+        // Every header is checked before any block is inverted, and
+        // repeated calls do not build anything.
+        assert_eq!(dec.output.capacity(), 0);
     }
 }
 

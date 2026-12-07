@@ -284,3 +284,48 @@ fn encode_all_inplace(enc: &mut Encoder, input: &[u8]) -> Vec<u8> {
     }
     out
 }
+
+/// Blocks go straight into the caller's buffer when they fit and through
+/// the codec's own buffer when they do not; every buffer size, around
+/// the block size especially, gives the same streams.
+#[test]
+fn any_output_buffer_size() {
+    let block = 300usize;
+    let input: Vec<u8> = (0..4 * block as u32 + 77)
+        .map(|i| (i * i % 251) as u8 ^ (i >> 7) as u8)
+        .collect();
+    let cfg = EncoderConfig::default().with_block_size(block);
+    let want = encode_all(Bwt::encoder_with(cfg), &input);
+    for size in [
+        1usize, 2, 8, 9, 299, 300, 301, 307, 308, 309, 600, 616, 617, 5000,
+    ] {
+        let mut buf = vec![0u8; size];
+        let mut enc = Bwt::encoder_with(cfg);
+        let (p, _) = enc.encode(&input, &mut buf).unwrap();
+        assert_eq!(p.consumed, input.len());
+        let mut got = Vec::new();
+        loop {
+            let (p, status) = enc.finish(&mut buf).unwrap();
+            assert!(p.written > 0 || matches!(status, Status::StreamEnd));
+            got.extend_from_slice(&buf[..p.written]);
+            if matches!(status, Status::StreamEnd) {
+                break;
+            }
+        }
+        assert!(got == want, "encoder, buffer of {size}");
+
+        let mut dec = Bwt::decoder();
+        let (p, _) = dec.decode(&want, &mut buf).unwrap();
+        assert_eq!((p.consumed, p.written), (want.len(), 0));
+        let mut got = Vec::new();
+        loop {
+            let (p, status) = dec.finish(&mut buf).unwrap();
+            assert!(p.written > 0 || matches!(status, Status::StreamEnd));
+            got.extend_from_slice(&buf[..p.written]);
+            if matches!(status, Status::StreamEnd) {
+                break;
+            }
+        }
+        assert!(got == input, "decoder, buffer of {size}");
+    }
+}
