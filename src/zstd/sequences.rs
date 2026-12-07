@@ -649,8 +649,9 @@ fn run_batch<const MIXED_REPEATS: bool>(
     let t = &*tb.entries;
     // Bounds, relative to the view. The caller keeps `lo <= pos <= limit`,
     // `wide_limit <= limit` and `wide_limit + WILDCOPY_SLACK <= out.len()`.
-    let wide = ((x.wide_limit.max(lo) - lo) as u32 as usize)
-        .min(view.len().saturating_sub(WILDCOPY_SLACK));
+    // The view ends `WILDCOPY_SLACK` bytes past `wide_limit` (see
+    // `Exec::view`), or where `out` does.
+    let wide = view.len().saturating_sub(WILDCOPY_SLACK);
     let lim = (x.limit - lo) as u32 as usize;
     let max_offset = x.max_offset;
     let lit_end = x.literals_len as u32 as usize;
@@ -760,7 +761,6 @@ fn run_batch<const MIXED_REPEATS: bool>(
             // `wide + 32 <= view.len()`, `p <= end <= wide` and
             // `lp <= lit_next <= lit_end`, the compiler drops most of their
             // bounds checks.
-            let view = &mut view[..wide + WILDCOPY_SLACK];
             // Short literals and matches are copied 32 bytes at a time
             // whatever their length, rather than 16 or 32 on a branch that
             // a mix of lengths keeps mispredicting.
