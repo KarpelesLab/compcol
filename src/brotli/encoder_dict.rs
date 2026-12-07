@@ -172,34 +172,41 @@ impl DictIndex {
                 ));
             }
         }
-        // Stable: within a key, words stay in (length, index) order, and
-        // are then reversed so the longest come first.
-        all.sort_by_key(|&(k, _)| k);
+        // Bucket the words by key without sorting: claim a slot per key
+        // and count its words, lay the slots' runs out one after another,
+        // then fill each run walking the words backwards so the longest
+        // (then highest index) come first.
         let mut slots = alloc::vec![KeySlot::default(); KEY_SLOTS].into_boxed_slice();
         let mut filter = Box::new([0u64; FILTER_WORDS]);
-        let mut words: Vec<WordRef> = Vec::with_capacity(all.len());
-        let mut i = 0;
-        while i < all.len() {
-            let key = all[i].0;
-            let mut j = i;
-            while j < all.len() && all[j].0 == key {
-                j += 1;
-            }
-            let start = words.len();
-            words.extend(all[i..j].iter().rev().map(|&(_, w)| w));
-            let count = (j - i).min(MAX_WORDS_PER_KEY);
-            let f = filter_hash(key);
-            filter[f / 64] |= 1 << (f % 64);
+        let mut total = alloc::vec![0u16; KEY_SLOTS];
+        let mut slot_of: Vec<u16> = Vec::with_capacity(all.len());
+        for &(key, _) in &all {
             let mut h = key_hash(key);
-            while slots[h].count != 0 {
+            while total[h] != 0 && slots[h].key != key {
                 h = (h + 1) & (KEY_SLOTS - 1);
             }
-            slots[h] = KeySlot {
-                key,
-                start: start as u16,
-                count: count as u16,
-            };
-            i = j;
+            if total[h] == 0 {
+                slots[h].key = key;
+                let f = filter_hash(key);
+                filter[f / 64] |= 1 << (f % 64);
+            }
+            total[h] += 1;
+            slot_of.push(h as u16);
+        }
+        let mut next = 0usize;
+        for (slot, &t) in slots.iter_mut().zip(&total) {
+            if t != 0 {
+                slot.start = next as u16;
+                slot.count = t.min(MAX_WORDS_PER_KEY as u16);
+                next += t as usize;
+            }
+        }
+        let mut fill = alloc::vec![0u16; KEY_SLOTS];
+        let mut words = alloc::vec![all[0].1; all.len()];
+        for (&(_, w), &h) in all.iter().zip(&slot_of).rev() {
+            let h = h as usize;
+            words[slots[h].start as usize + fill[h] as usize] = w;
+            fill[h] += 1;
         }
 
         let transforms = identity_transforms();
