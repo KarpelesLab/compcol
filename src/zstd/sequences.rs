@@ -18,6 +18,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::hint::select_unpredictable;
 
 use crate::error::Error;
 use crate::huff0::bitreader::BackBits;
@@ -97,6 +98,10 @@ struct SeqTables {
     entries: Box<[SeqEntry; TABLES_LEN + MASKS]>,
     /// Accuracy log of each slot's table.
     log: [u8; 3],
+    /// Whether the offset table gives repeat codes and new offsets in
+    /// mixed proportions (each to an eighth of its states or more), which
+    /// makes a branch on the kind of offset a poor bet.
+    mixed_repeats: bool,
 }
 
 impl SeqTables {
@@ -109,6 +114,7 @@ impl SeqTables {
                 ..SeqEntry::default()
             })),
             log: [0; 3],
+            mixed_repeats: false,
         }
     }
 
@@ -192,6 +198,11 @@ impl SeqTables {
             };
         }
         self.log[k] = accuracy_log;
+        if let TableKind::Offset = kind {
+            // Codes 0 and 1 are the repeat codes (offset values 1 to 3).
+            let repeats = symbol_at[..size].iter().filter(|&&c| c <= 1).count();
+            self.mixed_repeats = (size / 8..=size - size / 8).contains(&repeats);
+        }
         Ok(())
     }
 
@@ -201,6 +212,9 @@ impl SeqTables {
         let start = k * TABLE_CAP;
         self.entries[start] = SeqEntry::new(base, extra, 0, start as u16);
         self.log[k] = 0;
+        if let TableKind::Offset = kind {
+            self.mixed_repeats = false;
+        }
         Ok(())
     }
 
@@ -210,6 +224,9 @@ impl SeqTables {
         let end = start + (1usize << other.log[k]);
         self.entries[start..end].copy_from_slice(&other.entries[start..end]);
         self.log[k] = other.log[k];
+        if k == 1 {
+            self.mixed_repeats = other.mixed_repeats;
+        }
     }
 
     #[inline(always)]
@@ -541,9 +558,15 @@ pub fn decode_execute(
                 }
                 left -= batch;
                 let mut es = [ll_s, of_s, ml_s];
-                run_batch(
-                    &mut br, tb, &mut es, &mut reps, &mut x, out, literals, batch,
-                )?;
+                if tb.mixed_repeats {
+                    run_batch::<true>(
+                        &mut br, tb, &mut es, &mut reps, &mut x, out, literals, batch,
+                    )?;
+                } else {
+                    run_batch::<false>(
+                        &mut br, tb, &mut es, &mut reps, &mut x, out, literals, batch,
+                    )?;
+                }
                 [ll_s, of_s, ml_s] = es;
             }
         }
@@ -609,7 +632,7 @@ pub fn decode_execute(
 /// arithmetic on them cannot overflow, which saves a check per access.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn run_batch(
+fn run_batch<const MIXED_REPEATS: bool>(
     br_out: &mut BackBits<'_>,
     tb: &SeqTables,
     es: &mut [usize; 3],
@@ -682,16 +705,22 @@ fn run_batch(
         of_s = usize::from(of.next) + rot(used + (nl + nm + no), of.nb) as usize;
         used += nl + nm + no;
 
-        // Repeat offsets (see `apply_offset`).
-        let offset = if offset_value > 3 {
+        // Repeat offsets (see `apply_offset`). Repeat codes select from
+        // `[r0, r1, r2, r0 - 1]`, one slot further along with no literals
+        // (a literal length is 0 just when its baseline is); the chosen
+        // offset moves to the front. (An offset value is at least 1: its
+        // baseline is `1 << code`.)
+        let offset = if MIXED_REPEATS {
+            // Where repeats and new offsets mix, which one comes next is
+            // as good as random: selects rather than branches. (A literal
+            // length is 0 just when its baseline is.)
+            (r0, r12) = select_offset(offset_value, lle.base == 0, r0, r12);
+            r0
+        } else if offset_value > 3 {
             r12 = r12 << 32 | u64::from(r0);
             r0 = offset_value - 3;
             r0
         } else {
-            // Repeat codes select from `[r0, r1, r2, r0 - 1]`, one slot
-            // further along with no literals; the chosen offset moves to
-            // the front. (An offset value is at least 1: its baseline is
-            // `1 << code`.)
             let idx = offset_value
                 .wrapping_sub(1)
                 .wrapping_add(u32::from(ll == 0));
@@ -701,8 +730,6 @@ fn run_batch(
                     2 => (r12 >> 32) as u32,
                     _ => r0.wrapping_sub(1),
                 };
-                // The second slot moves to the front with the third left
-                // alone; anything else pushes.
                 r12 = if idx == 1 {
                     r12 & !0xFFFF_FFFF | u64::from(r0)
                 } else {
@@ -775,6 +802,37 @@ fn run_batch(
     // through the loop.
     br_out.window = load_window(data, bpos as usize);
     res
+}
+
+/// [`apply_offset`] without branches, for [`run_batch`]: the offset that
+/// `offset_value` stands for after a literal length that is or is not 0
+/// (`ll0`), given the repeat offsets `r0` and `r12` (the second in the low
+/// half, the third in the high half), with the repeat offsets after it.
+/// The offset is the new `r0`; a repeat code that resolves to 0 yields 0,
+/// which the caller rejects.
+#[inline(always)]
+fn select_offset(offset_value: u32, ll0: bool, r0: u32, r12: u64) -> (u32, u64) {
+    let new = offset_value > 3;
+    // Repeat codes select from `[r0, r1, r2, r0 - 1]`, one slot further
+    // along with no literals. (An offset value is at least 1: its baseline
+    // is `1 << code`.)
+    let idx = offset_value.wrapping_sub(1).wrapping_add(u32::from(ll0));
+    let (r1, r2) = (r12 as u32, (r12 >> 32) as u32);
+    let odd = idx & 1 != 0;
+    let repeat = select_unpredictable(
+        idx & 2 != 0,
+        select_unpredictable(odd, r0.wrapping_sub(1), r2),
+        select_unpredictable(odd, r1, r0),
+    );
+    // The chosen offset moves to the front: a new offset, the third slot or
+    // `r0 - 1` pushes, the second slot swaps with the first, and the first
+    // stays put.
+    let push = r12 << 32 | u64::from(r0);
+    let swap = r12 & !0xFFFF_FFFF | u64::from(r0);
+    let kept = select_unpredictable(idx == 0, r12, swap);
+    let r12 = select_unpredictable(new || idx >= 2, push, kept);
+    let offset = select_unpredictable(new, offset_value.wrapping_sub(3), repeat);
+    (offset, r12)
 }
 
 /// Slide [`run_batch`]'s window at `data[*pos..]` down by the whole bytes
@@ -1364,6 +1422,35 @@ mod tests {
     use super::*;
     use crate::zstd::fse::FseTable;
     use alloc::vec::Vec;
+
+    /// The branch-free repeat-offset update against `apply_offset`.
+    #[test]
+    fn select_offset_matches_apply_offset() {
+        let stacks = [
+            [1u32, 4, 8],
+            [5, 9, 2],
+            [1, 1, 1],
+            [7, 3, 3],
+            [1000, 1, 70000],
+        ];
+        for reps in stacks {
+            for ov in 1..=6u32 {
+                for ll in [0u32, 1, 17] {
+                    let mut expect = reps;
+                    let r12 = u64::from(reps[1]) | u64::from(reps[2]) << 32;
+                    let (o, r12) = select_offset(ov, ll == 0, reps[0], r12);
+                    match apply_offset(ov, ll, &mut expect) {
+                        Ok(e) => {
+                            assert_eq!(o, e, "{reps:?} {ov} {ll}");
+                            assert_eq!([o, r12 as u32, (r12 >> 32) as u32], expect);
+                        }
+                        // Only `r0 - 1` with `r0 == 1` resolves to 0.
+                        Err(_) => assert_eq!(o, 0, "{reps:?} {ov} {ll}"),
+                    }
+                }
+            }
+        }
+    }
 
     /// `SeqTables::build` against the generic FSE table construction, over
     /// random distributions with and without "less-than-1" symbols.
