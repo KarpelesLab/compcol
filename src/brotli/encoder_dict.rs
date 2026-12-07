@@ -48,12 +48,25 @@ const fn compute_num_words() -> usize {
 }
 
 /// One dictionary word: its byte offset in [`dictionary::DATA`], its
-/// index within its length class, and its length.
+/// index within its length class, its length, and its bytes 4..8 (as a
+/// little-endian `u32`, zero past the end of the word) so most
+/// candidates are told apart with one comparison.
 #[derive(Clone, Copy, Debug)]
 struct WordRef {
     off: u32,
+    next4: u32,
     idx: u16,
     len: u8,
+}
+
+/// Bytes `at..at + 4` of `b` as a little-endian `u32`, zero past its end.
+#[inline(always)]
+fn le_u32_padded(b: &[u8], at: usize) -> u32 {
+    let mut v = 0u32;
+    for (i, &x) in b.iter().skip(at).take(4).enumerate() {
+        v |= (x as u32) << (8 * i);
+    }
+    v
 }
 
 impl WordRef {
@@ -85,6 +98,8 @@ struct TransformGroup {
     first: usize,
     /// Bit `i`: member `first + i` has an empty suffix.
     empty_suffix: u64,
+    /// Longest suffix among the members.
+    max_suffix: usize,
     /// `by_first[b]` bit `i`: member `first + i` has a suffix starting
     /// with byte `b`.
     by_first: [u64; 256],
@@ -94,10 +109,17 @@ struct TransformGroup {
 /// exact 4-byte prefix behind an open-addressing table, plus the
 /// identity/uppercase-first transforms grouped by prefix.
 pub(crate) struct DictIndex {
+    /// Bit `filter_hash(key)` is set for every key in `slots`: most
+    /// lookups miss, and this (8 KiB) answers them without touching the
+    /// slot table.
+    filter: Box<[u64; FILTER_WORDS]>,
     slots: Box<[KeySlot]>,
     words: Box<[WordRef]>,
     transforms: Vec<IdTransform>,
     groups: Vec<TransformGroup>,
+    /// `groups_by_first[b]` bit `i`: group `i` could match input starting
+    /// with byte `b` (its prefix is empty or starts with `b`).
+    groups_by_first: [u32; 256],
 }
 
 impl core::fmt::Debug for DictIndex {
@@ -107,6 +129,14 @@ impl core::fmt::Debug for DictIndex {
             .field("transforms", &self.transforms.len())
             .finish()
     }
+}
+
+const FILTER_BITS: u32 = 16;
+const FILTER_WORDS: usize = 1 << (FILTER_BITS - 6);
+
+#[inline(always)]
+fn filter_hash(key: u32) -> usize {
+    (key.wrapping_mul(0x2F0F_1A8B) >> (32 - FILTER_BITS)) as usize
 }
 
 #[inline(always)]
@@ -135,6 +165,7 @@ impl DictIndex {
                     key,
                     WordRef {
                         off,
+                        next4: le_u32_padded(w, 4),
                         idx: idx as u16,
                         len: len as u8,
                     },
@@ -145,6 +176,7 @@ impl DictIndex {
         // are then reversed so the longest come first.
         all.sort_by_key(|&(k, _)| k);
         let mut slots = alloc::vec![KeySlot::default(); KEY_SLOTS].into_boxed_slice();
+        let mut filter = Box::new([0u64; FILTER_WORDS]);
         let mut words: Vec<WordRef> = Vec::with_capacity(all.len());
         let mut i = 0;
         while i < all.len() {
@@ -156,6 +188,8 @@ impl DictIndex {
             let start = words.len();
             words.extend(all[i..j].iter().rev().map(|&(_, w)| w));
             let count = (j - i).min(MAX_WORDS_PER_KEY);
+            let f = filter_hash(key);
+            filter[f / 64] |= 1 << (f % 64);
             let mut h = key_hash(key);
             while slots[h].count != 0 {
                 h = (h + 1) & (KEY_SLOTS - 1);
@@ -179,9 +213,11 @@ impl DictIndex {
                 body: t0.body,
                 first,
                 empty_suffix: 0,
+                max_suffix: 0,
                 by_first: [0; 256],
             };
             for (i, t) in transforms[first..first + len].iter().enumerate() {
+                g.max_suffix = g.max_suffix.max(t.suffix.len());
                 match t.suffix.first() {
                     None => g.empty_suffix |= 1 << i,
                     Some(&b) => g.by_first[b as usize] |= 1 << i,
@@ -191,17 +227,32 @@ impl DictIndex {
             first += len;
         }
 
+        assert!(groups.len() <= 32, "transform groups must fit a u32 mask");
+        let mut groups_by_first = [0u32; 256];
+        for (i, g) in groups.iter().enumerate() {
+            match g.prefix.first() {
+                None => groups_by_first.iter_mut().for_each(|m| *m |= 1 << i),
+                Some(&b) => groups_by_first[b as usize] |= 1 << i,
+            }
+        }
+
         Self {
+            filter,
             slots,
             words: words.into_boxed_slice(),
             transforms,
             groups,
+            groups_by_first,
         }
     }
 
     /// The words whose first four bytes are `key`, longest first.
     #[inline]
     fn words_with_key(&self, key: u32) -> &[WordRef] {
+        let f = filter_hash(key);
+        if self.filter[f / 64] & (1 << (f % 64)) == 0 {
+            return &[];
+        }
         let mut h = key_hash(key);
         loop {
             let s = self.slots[h];
@@ -365,8 +416,15 @@ pub(crate) fn find_dict_match(
     let mut best: Option<DictMatch> = None;
     let mut best_len: u32 = min_emit_len.saturating_sub(1);
 
-    for group in &index.groups {
+    let mut group_mask = index.groups_by_first[tail[0] as usize];
+    while group_mask != 0 {
+        let group = &index.groups[group_mask.trailing_zeros() as usize];
+        group_mask &= group_mask - 1;
         let pre = group.prefix;
+        // Nothing in this group can beat `best_len`.
+        if pre.len() + MAX_DICTIONARY_WORD_LENGTH + group.max_suffix < best_len as usize {
+            continue;
+        }
         // Need at least prefix + MIN_DICTIONARY_WORD_LENGTH bytes; each
         // suffix is checked against what is left per candidate word.
         if tail.len() < pre.len() + MIN_DICTIONARY_WORD_LENGTH {
@@ -401,8 +459,20 @@ pub(crate) fn find_dict_match(
 
         // Every candidate's first four bytes equal the (case-folded)
         // input, so the body comparison starts at byte 4.
-        for &w in index.words_with_key(key) {
+        let words = index.words_with_key(key);
+        if words.is_empty() {
+            continue;
+        }
+        let in_next4 = le_u32_padded(after_pre, 4);
+        for &w in words {
             let wl = w.len as usize;
+            // Words come longest first: once even the longest suffix
+            // cannot lift one past `best_len`, none of the rest can either
+            // (an equal length only wins with a lower transform id, which
+            // needs `best_len` to be a match from this same search).
+            if pre.len() + wl + group.max_suffix < best_len as usize {
+                break;
+            }
             let body_len = match body_kind {
                 BodyKind::Identity | BodyKind::UppercaseFirstAscii => wl,
                 BodyKind::OmitLast(n) => {
@@ -416,7 +486,15 @@ pub(crate) fn find_dict_match(
             if after_pre.len() < body_len {
                 continue;
             }
-            if body_len > 4 && !bytes_eq(&after_pre[4..body_len], &w.bytes()[4..body_len]) {
+            // Bytes 4..8 of the body in one go, then the rest.
+            let mask = if body_len >= 8 {
+                u32::MAX
+            } else {
+                (1u32 << (8 * (body_len - 4))) - 1
+            };
+            if (in_next4 ^ w.next4) & mask != 0
+                || (body_len > 8 && !bytes_eq(&after_pre[8..body_len], &w.bytes()[8..body_len]))
+            {
                 continue;
             }
             let after_body = &after_pre[body_len..];
