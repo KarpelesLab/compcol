@@ -416,14 +416,8 @@ impl Encoder {
                     .map(|(&l, &c)| (u32::from(l) << 24) | c)
             })
             .collect();
-        // At most 17 bits a symbol.
-        bw.reserve(symbols.len() * 17 / 8 + 8);
         for (&sel, group) in selectors.iter().zip(symbols.chunks(HUFF_GROUP_SIZE)) {
-            let table = &packed[sel as usize * alpha_size..][..alpha_size];
-            for &s in group {
-                let e = table[s as usize];
-                bw.put(e >> 24, u64::from(e & 0x00FF_FFFF));
-            }
+            bw.write_codes(&packed[sel as usize * alpha_size..][..alpha_size], group);
         }
     }
 

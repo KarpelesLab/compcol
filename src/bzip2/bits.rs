@@ -192,9 +192,37 @@ impl BitWriter {
         self.last_n = n;
     }
 
-    /// Make room for `bytes` more output bytes.
-    pub(crate) fn reserve(&mut self, bytes: usize) {
-        self.out.reserve(bytes);
+    /// Write the codes of `symbols`, `codes[s]` for symbol `s` holding
+    /// its length in the top byte and the code below.
+    ///
+    /// Branch-free: after each code, the eight bytes at the output
+    /// position are overwritten with the pending bits and the position
+    /// moves past the whole bytes among them.
+    pub(crate) fn write_codes(&mut self, codes: &[u32], symbols: &[u16]) {
+        let Some(&last) = symbols.last() else {
+            return;
+        };
+        self.spill();
+        let start = self.out.len();
+        // At most 24 bits a code, and 8 bytes written past the end.
+        self.out.resize(start + symbols.len() * 3 + 8, 0);
+        let buf = &mut self.out[start..];
+        let (mut acc, mut nbits, mut pos) = (self.acc, self.nbits, 0usize);
+        for &s in symbols {
+            let e = codes[s as usize];
+            let n = e >> 24;
+            debug_assert!((1..=24).contains(&n));
+            acc = (acc << n) | u64::from(e & 0x00FF_FFFF);
+            // 1..=31 bits pending.
+            nbits += n;
+            let top = acc << (64 - nbits);
+            buf[pos..pos + 8].copy_from_slice(&top.to_be_bytes());
+            pos += (nbits >> 3) as usize;
+            nbits &= 7;
+        }
+        self.out.truncate(start + pos);
+        (self.acc, self.nbits) = (acc, nbits);
+        self.last_n = codes[last as usize] >> 24;
     }
 
     /// Move the whole bytes of the accumulator to `out`.
