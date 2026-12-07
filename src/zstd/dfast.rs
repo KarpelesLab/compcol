@@ -204,8 +204,13 @@ impl DoubleFast {
 
             loop {
                 let mut len = known + extend(buf, c + known, p + known);
-                // Grow the match backwards over the pending literals.
-                let back = extend_back(buf, p, c, (p - anchor).min(c));
+                // Grow the match backwards over the pending literals, if
+                // any.
+                let back = if p > anchor {
+                    extend_back(buf, p, c, (p - anchor).min(c))
+                } else {
+                    0
+                };
                 len = (len + back).min(MAX_MATCH);
                 let s = p - back;
                 let ll = s - anchor;
@@ -216,20 +221,21 @@ impl DoubleFast {
                 if ip >= ilimit {
                     break 'search;
                 }
-                // Index a couple of positions inside the match.
-                for at in [s + 2, ip - 2] {
-                    let v = read8(buf, at);
-                    long[hl(v)] = at as u32;
-                    short[hs(v)] = at as u32;
-                }
-                let v = read8(buf, ip - 1);
-                let hs = hs(v);
-                short[hs] = (ip - 1) as u32;
+                // Index a couple of positions inside the match. The bytes
+                // from `ip - 2` on come in one read.
+                let v = read8(buf, s + 2);
+                long[hl(v)] = (s + 2) as u32;
+                short[hs(v)] = (s + 2) as u32;
+                let x = read16(buf, ip - 2);
+                let (v, v1) = (x as u64, (x >> 8) as u64);
+                long[hl(v)] = (ip - 2) as u32;
+                short[hs(v)] = (ip - 2) as u32;
+                short[hs(v1)] = (ip - 1) as u32;
 
                 // An immediate repeat with the second offset (literal run 0,
                 // so it codes as repeat 1) is taken straight away.
                 let r1 = rp[1] as usize;
-                if r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1) {
+                if r1 > ip || r1 > max_dist || read4(buf, ip - r1) != (x >> 16) as u32 {
                     break;
                 }
                 p = ip;
