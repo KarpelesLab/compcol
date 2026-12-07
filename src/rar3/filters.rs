@@ -29,9 +29,11 @@
 //! LZX-style whole-output transform, *not* the same arithmetic as the
 //! in-band x86 filter; it is kept for callers that relied on it.
 
+use alloc::vec::Vec;
+
 use crate::checksum::Crc32;
 use crate::error::Error;
-use crate::rar_filters::{delta_decode, find_x86_opcode, x86_e8_decode};
+use crate::rar_filters::{delta_decode_into, find_x86_opcode, x86_e8_decode};
 
 /// A standard RarVM filter program we recognize and can run natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,12 +89,17 @@ pub(super) struct PendingFilter {
 const MAX_DELTA_CHANNELS: u32 = 1024;
 
 /// Run a scheduled filter over its region (already sliced by the caller).
+/// `scratch` is reusable working space (Delta reads a copy of its source).
 ///
 /// The x86 transforms use the **unmasked** 32-bit position base (RAR3 VM
 /// semantics — see [`x86_e8_decode`]); `filter.start` is file-relative,
 /// which for solid archives means member-relative (unrar seeds the VM with
 /// its per-member written-size counter).
-pub(super) fn apply_pending(filter: &PendingFilter, region: &mut [u8]) -> Result<(), Error> {
+pub(super) fn apply_pending(
+    filter: &PendingFilter,
+    region: &mut [u8],
+    scratch: &mut Vec<u8>,
+) -> Result<(), Error> {
     match filter.program {
         StdProgram::Delta => {
             if filter.channels == 0 || filter.channels > MAX_DELTA_CHANNELS {
@@ -100,7 +107,9 @@ pub(super) fn apply_pending(filter: &PendingFilter, region: &mut [u8]) -> Result
             }
             // More channels than bytes is well-defined (trailing planes are
             // empty) and unrar runs it; no length-based bound here.
-            delta_decode(filter.channels as usize, region);
+            scratch.clear();
+            scratch.extend_from_slice(region);
+            delta_decode_into(filter.channels as usize, scratch, region);
         }
         StdProgram::X86Call => x86_e8_decode(filter.start, region, false, false),
         StdProgram::X86CallJmp => x86_e8_decode(filter.start, region, true, false),

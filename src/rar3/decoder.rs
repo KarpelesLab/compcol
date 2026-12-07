@@ -624,6 +624,9 @@ struct RunCtx {
     /// popped from the front) as soon as their windows are fully decoded —
     /// see [`RunCtx::flush_completed_filters`].
     pending_filters: VecDeque<PendingFilter>,
+    /// Reusable copy of a Delta filter's source bytes (the transform reads
+    /// them while it rewrites its window).
+    filter_scratch: Vec<u8>,
     /// The live PPMd model, if any block has created one. Persists across
     /// blocks and solid members: a later PPMd block header without the
     /// reset flag reuses it (with a freshly initialised range coder).
@@ -708,6 +711,7 @@ impl RunCtx {
             programs: Vec::new(),
             last_filter_slot: 0,
             pending_filters: VecDeque::new(),
+            filter_scratch: Vec::new(),
             ppmd: None,
             ppmd_coder: None,
             max_ppmd_memory: crate::ppmd::MAX_MEMORY,
@@ -1114,7 +1118,7 @@ impl RunCtx {
             }
             let lo = (f.start - self.out_base) as usize;
             let hi = (end - self.out_base) as usize;
-            apply_pending(&f, &mut self.out[lo..hi])?;
+            apply_pending(&f, &mut self.out[lo..hi], &mut self.filter_scratch)?;
             self.pending_filters.pop_front();
         }
         Ok(())
@@ -2225,6 +2229,7 @@ mod tests {
             programs: vec![],
             last_filter_slot: 0,
             pending_filters: VecDeque::new(),
+            filter_scratch: Vec::new(),
             ppmd: None,
             ppmd_coder: None,
             max_ppmd_memory: crate::ppmd::MAX_MEMORY,
