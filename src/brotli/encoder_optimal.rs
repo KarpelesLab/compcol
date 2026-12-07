@@ -25,7 +25,7 @@ use super::encoder_iac::{
     COPY_BASE, COPY_EXTRA, INS_EXTRA, copy_to_code, distance_to_normal_code, ic_command_sym,
     insert_to_code,
 };
-use super::encoder_lz77::{FinderParams, MAX_MATCH, MIN_MATCH, MatchFinder, match_len_at};
+use super::encoder_lz77::{FinderParams, MAX_MATCH, MIN_MATCH, TreeFinder, match_len_at};
 use super::{Command, CopyKind, DistRing, dictionary};
 
 /// Copies at least this long are taken whole by the forward DP: shorter
@@ -261,7 +261,7 @@ fn dist_ring_at(nodes: &[Node], mut pos: usize, out: &mut [u32; 4]) {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn optimal_parse(
     payload: &[u8],
-    mf: &mut MatchFinder,
+    tree: &mut TreeFinder,
     dict_index: Option<&DictIndex>,
     prev_total_out: u64,
     ring_start: DistRing,
@@ -281,8 +281,8 @@ pub(crate) fn optimal_parse(
     // hash chains as we go. The candidates don't change between passes (only
     // the cost model does), so caching them makes the extra iterations
     // nearly free — the per-pass work is just the DP relaxation.
-    mf.reset();
-    let cache = MatchCache::build(payload, mf, dict_index, prev_total_out, use_dict, finder);
+    tree.reset();
+    let cache = MatchCache::build(payload, tree, dict_index, prev_total_out, use_dict, finder);
 
     let mut model = CostModel::estimate(payload);
     let mut nodes: Vec<Node> = vec![Node::INF; n + 1];
@@ -332,7 +332,7 @@ struct MatchCache {
 impl MatchCache {
     fn build(
         payload: &[u8],
-        mf: &mut MatchFinder,
+        tree: &mut TreeFinder,
         dict_index: Option<&DictIndex>,
         prev_total_out: u64,
         use_dict: bool,
@@ -344,25 +344,15 @@ impl MatchCache {
         let mut cand_off: Vec<u32> = Vec::with_capacity(n + 1);
         let mut dict: Vec<Option<DictCand>> = Vec::with_capacity(n);
 
-        let mut buf = [(0u32, 0u32); 8];
-        // What `find_matches` returned at `p - 1`.
-        let mut prev_buf = [(0u32, 0u32); 8];
-        let mut prev_cnt = 0usize;
+        let mut buf = [(0u32, 0u32); 16];
         for p in 0..n {
             cand_off.push(cand.len() as u32);
-            // Chains hold positions up to `p` only: had every position
-            // been inserted up front, a probe on a run would spend its
-            // whole chain budget stepping over positions after `p`.
-            mf.insert(payload, p);
-            if p + MIN_MATCH <= n {
-                let cnt = mf.find_matches(payload, p, finder, &prev_buf[..prev_cnt], &mut buf);
-                prev_buf = buf;
-                prev_cnt = cnt;
-                for &(clen, cdist) in &buf[..cnt] {
-                    if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
-                        cand.push((clen, cdist));
-                        cand_dcode.push((dcode, ndb));
-                    }
+            let cnt =
+                tree.insert_and_find(payload, p, finder.nice_match, finder.max_chain, &mut buf);
+            for &(clen, cdist) in &buf[..cnt] {
+                if let Some((dcode, ndb, _)) = distance_to_normal_code(cdist) {
+                    cand.push((clen, cdist));
+                    cand_dcode.push((dcode, ndb));
                 }
             }
             dict.push(dict_candidate(

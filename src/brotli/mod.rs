@@ -89,7 +89,7 @@ use huffman::{BitSource, HuffmanDecoder};
 
 use encoder_dict::DictIndex;
 use encoder_huffman::reverse_bits;
-use encoder_lz77::{BucketFinder, MatchFinder};
+use encoder_lz77::{BucketFinder, MatchFinder, TreeFinder};
 
 /// Zero-sized marker type implementing [`Algorithm`] for Brotli.
 #[derive(Debug, Clone, Copy, Default)]
@@ -357,6 +357,8 @@ struct EncScratch {
     mf: MatchFinder,
     /// Bucketed match finder of the middle qualities, built on first use.
     bf: Option<BucketFinder>,
+    /// Binary-tree match finder of the optimal parse, built on first use.
+    tree: Option<TreeFinder>,
     /// Commands produced by the LZ77 pass — each carries an
     /// `insert: Vec<u8>`.
     cmds: Vec<Command>,
@@ -397,6 +399,7 @@ impl EncScratch {
         Self {
             mf: MatchFinder::new(),
             bf: None,
+            tree: None,
             cmds: Vec::new(),
             insert_pool: Vec::new(),
             ic_sym: Vec::new(),
@@ -1667,7 +1670,7 @@ fn encode_meta_block(
     let mut used_optimal = false;
     if level.opt_passes > 0 {
         let EncScratch {
-            mf,
+            tree,
             cmds,
             insert_pool,
             ..
@@ -1681,7 +1684,7 @@ fn encode_meta_block(
         };
         encoder_optimal::optimal_parse(
             payload,
-            mf,
+            tree.get_or_insert_with(TreeFinder::new),
             dict_index,
             prev_total_out,
             *ring,
