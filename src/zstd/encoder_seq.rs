@@ -65,6 +65,20 @@ pub fn ll_code(value: u32) -> (u8, u32, u32) {
     (code, u32::from(LL_EXTRA[c]), value - LL_BASE[c])
 }
 
+/// Baseline and extra-bit count of literal-length code `code` (< 36).
+#[inline]
+pub fn ll_base_bits(code: u8) -> (u32, u32) {
+    let c = code as usize;
+    (LL_BASE[c], u32::from(LL_EXTRA[c]))
+}
+
+/// Baseline and extra-bit count of match-length code `code` (< 53).
+#[inline]
+pub fn ml_base_bits(code: u8) -> (u32, u32) {
+    let c = code as usize;
+    (ML_BASE[c], u32::from(ML_EXTRA[c]))
+}
+
 /// Convert a match-length value to its FSE code, extra-bit count, and
 /// extra-bit payload. ML in zstd starts at 3 (encoded as code 0).
 #[inline]

@@ -29,9 +29,10 @@
 //!     - `RLE_Block` (Block_Type=1) when every byte in the block is identical
 //!       (single payload byte; biggest win on long zero/one-byte runs).
 //!     - `Compressed_Block` (Block_Type=2) otherwise, with:
-//!         - **LZ77** match finding: a double-fast matcher (8- and 5-byte
-//!           position tables, one probe each) at levels 3 and below, a
-//!           4-byte hash-chain matcher above.
+//!         - **LZ77** match finding: a single-table matcher (one 6-byte
+//!           position table, one probe per position) at level 1 and below,
+//!           a double-fast matcher (8- and 5-byte position tables, one probe
+//!           each) at levels 2 and 3, a 4-byte hash-chain matcher above.
 //!         - **Repeat offsets** (offset_value ∈ 1..=3) tracked in a ring
 //!           buffer carried across blocks per RFC 8478 §3.1.1.5.
 //!         - **Huffman literals** (RFC §4.2) — direct nibble-packed weight
@@ -72,6 +73,12 @@
 //! 128 MiB) with [`crate::Error::Unsupported`]. Use
 //! [`Decoder::with_config`] to pick a tighter limit such as the RFC 8878
 //! recommended [`RECOMMENDED_WINDOW_SIZE`] (8 MiB).
+//!
+//! The encoder's frames declare libzstd's windows for the fast levels —
+//! 512 KiB at level 1 and below, 1 MiB at level 2, 2 MiB at level 3 — and
+//! 16 MiB above, so a decoder of a low-level stream of unknown size needs
+//! little history. (Inputs of at most 128 KiB, finished before their first
+//! block, get a single-segment frame whose window is the content size.)
 //!
 //! # Decoding into one buffer
 //!
@@ -142,6 +149,7 @@ mod encoder_bitwriter;
 mod encoder_fse;
 mod encoder_huffman;
 mod encoder_seq;
+mod fast;
 mod literals;
 mod matcher;
 mod sequences;

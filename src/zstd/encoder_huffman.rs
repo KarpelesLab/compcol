@@ -44,160 +44,90 @@ pub struct HuffEncoder {
 /// [`HUF_MAX_BITS`] (11). Returns `None` if fewer than 2 distinct symbols
 /// appear in the histogram — that case is unsuitable for Huffman coding and
 /// should be handled with an RLE or raw literal block by the caller.
+///
+/// The tree is built with the two-queue method over the symbols sorted by
+/// frequency (leaves in one queue, merged nodes — created in nondecreasing
+/// weight order — in the other), so it costs a sort and a linear pass. Codes
+/// longer than the cap are then shortened on the per-length counts: each
+/// step moves a leaf from the deepest level above the cap one level down,
+/// pairing it with a leaf brought up from the cap level, which takes one
+/// unit off the Kraft sum; the lengths are finally handed out by frequency.
 pub fn build_huff_lengths(freq: &[u32; 256]) -> Option<HuffLengths> {
-    let present: Vec<usize> = (0..256).filter(|&s| freq[s] > 0).collect();
-    if present.len() < 2 {
+    // Present symbols by increasing frequency (ties by symbol, so the result
+    // is deterministic).
+    let mut syms = [0u8; 256];
+    let mut n = 0usize;
+    for (s, &f) in freq.iter().enumerate() {
+        if f > 0 {
+            syms[n] = s as u8;
+            n += 1;
+        }
+    }
+    if n < 2 {
         return None;
     }
+    let syms = &mut syms[..n];
+    syms.sort_unstable_by_key(|&s| (freq[s as usize], s));
 
-    // Build the unconstrained Huffman tree with a sorted-vector "heap".
-    // Tree node: (weight, parent_id). Parent of u32::MAX means root.
-    #[derive(Clone, Copy)]
-    struct Node {
-        parent: u32,
+    // Nodes 0..n are the leaves in that order, n..2n-1 the merged nodes.
+    let mut weight = [0u64; 512];
+    let mut parent = [0u16; 512];
+    for (w, &s) in weight.iter_mut().zip(syms.iter()) {
+        *w = u64::from(freq[s as usize]);
     }
-    let mut nodes: Vec<Node> = Vec::with_capacity(2 * present.len());
-    // Heap stores (weight, id) sorted with largest LAST → pop = swap_remove last.
-    let mut heap: Vec<(u64, u32)> = Vec::with_capacity(present.len());
-    let mut leaf_id_of_sym = [u32::MAX; 256];
-    for &s in &present {
-        let id = nodes.len() as u32;
-        nodes.push(Node { parent: u32::MAX });
-        heap.push((freq[s] as u64, id));
-        leaf_id_of_sym[s] = id;
+    let (mut leaf, mut merged, mut next) = (0usize, n, n);
+    for _ in 0..n - 1 {
+        let mut pick = || {
+            if leaf < n && (merged == next || weight[leaf] <= weight[merged]) {
+                leaf += 1;
+                leaf - 1
+            } else {
+                merged += 1;
+                merged - 1
+            }
+        };
+        let (a, b) = (pick(), pick());
+        weight[next] = weight[a] + weight[b];
+        parent[a] = next as u16;
+        parent[b] = next as u16;
+        next += 1;
     }
-    heap.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-
-    while heap.len() >= 2 {
-        let (w1, id1) = heap.pop().unwrap();
-        let (w2, id2) = heap.pop().unwrap();
-        let new_id = nodes.len() as u32;
-        let new_weight = w1.saturating_add(w2);
-        nodes.push(Node { parent: u32::MAX });
-        nodes[id1 as usize].parent = new_id;
-        nodes[id2 as usize].parent = new_id;
-        let entry = (new_weight, new_id);
-        // Insert maintaining sort.
-        let pos = heap
-            .iter()
-            .rposition(|x| x.0 > new_weight || (x.0 == new_weight && x.1 > new_id))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        heap.insert(pos, entry);
+    // Depths, from the root (the last node) down: parents come after their
+    // children.
+    let root = 2 * n - 2;
+    let mut depth = [0u8; 512];
+    for i in (0..root).rev() {
+        depth[i] = depth[parent[i] as usize].saturating_add(1);
     }
 
-    // Compute leaf depths.
+    // Leaves per length, everything past the cap counted at the cap.
+    let max = HUF_MAX_BITS as usize;
+    let mut count = [0u32; HUF_MAX_BITS as usize + 1];
+    for &d in &depth[..n] {
+        count[(d as usize).min(max)] += 1;
+    }
+    let mut kraft: u64 = (1..=max).map(|l| u64::from(count[l]) << (max - l)).sum();
+    while kraft > 1 << max {
+        let mut l = max - 1;
+        while count[l] == 0 {
+            l -= 1;
+        }
+        count[l] -= 1;
+        count[l + 1] += 2;
+        count[max] -= 1;
+        kraft -= 1;
+    }
+
+    // The rarest symbols get the longest codes.
     let mut lengths: HuffLengths = [0u8; 256];
-    for s in 0..256 {
-        let leaf = leaf_id_of_sym[s];
-        if leaf == u32::MAX {
-            continue;
+    let mut k = 0;
+    for l in (1..=max).rev() {
+        for _ in 0..count[l] {
+            lengths[syms[k] as usize] = l as u8;
+            k += 1;
         }
-        let mut depth = 0u32;
-        let mut cur = nodes[leaf as usize].parent;
-        while cur != u32::MAX {
-            depth += 1;
-            cur = nodes[cur as usize].parent;
-        }
-        if depth == 0 {
-            depth = 1;
-        }
-        lengths[s] = if depth > 255 { 255 } else { depth as u8 };
     }
-
-    cap_code_lengths(&mut lengths, HUF_MAX_BITS);
     Some(lengths)
-}
-
-/// Cap code lengths at `max_len`, re-distributing slots to keep the Kraft
-/// equality `Σ 2^-len == 1` satisfied for a complete tree.
-fn cap_code_lengths(lengths: &mut HuffLengths, max_len: u8) {
-    // Clamp anything > max_len down to max_len. May overflow the Kraft budget.
-    for l in lengths.iter_mut() {
-        if *l > max_len {
-            *l = max_len;
-        }
-    }
-    // Kraft total in units of 2^(-max_len). Budget = 2^max_len.
-    let mut total: u64 = 0;
-    for &l in lengths.iter() {
-        if l > 0 {
-            total += 1u64 << (max_len - l);
-        }
-    }
-    let budget: u64 = 1u64 << max_len;
-
-    // Phase 1: reduce total if it exceeds budget by lengthening shorter codes
-    // (largest "savings" go to the shortest codes since they contribute the
-    // most). Repeatedly lengthen the SHORTEST present code by 1.
-    while total > budget {
-        // Find the shortest present code with length < max_len.
-        let mut best_sym = usize::MAX;
-        let mut best_len = u8::MAX;
-        for (s, &l) in lengths.iter().enumerate() {
-            if l > 0 && l < max_len && l < best_len {
-                best_sym = s;
-                best_len = l;
-            }
-        }
-        if best_sym == usize::MAX {
-            break;
-        }
-        let old_contrib = 1u64 << (max_len - best_len);
-        let new_contrib = 1u64 << (max_len - best_len - 1);
-        let delta = old_contrib - new_contrib;
-        lengths[best_sym] = best_len + 1;
-        total -= delta;
-    }
-
-    // Phase 2: if we over-corrected and total < budget, top up by shortening
-    // max-length codes (each shortening doubles its contribution).
-    while total < budget {
-        let mut best_sym = usize::MAX;
-        for (s, &l) in lengths.iter().enumerate() {
-            if l == max_len {
-                best_sym = s;
-                break;
-            }
-        }
-        if best_sym == usize::MAX {
-            // Try any code; shortening adds contribution.
-            for (s, &l) in lengths.iter().enumerate() {
-                if l > 1 {
-                    best_sym = s;
-                    break;
-                }
-            }
-            if best_sym == usize::MAX {
-                break;
-            }
-        }
-        let cur = lengths[best_sym];
-        let cur_contrib = 1u64 << (max_len - cur);
-        if total + cur_contrib > budget {
-            // Try a longer code instead.
-            let mut alt = usize::MAX;
-            for (s, &l) in lengths.iter().enumerate() {
-                if l > cur {
-                    let lc = 1u64 << (max_len - l);
-                    if total + lc <= budget {
-                        alt = s;
-                        break;
-                    }
-                }
-            }
-            if alt == usize::MAX {
-                break;
-            }
-            let alt_len = lengths[alt];
-            let alt_contrib = 1u64 << (max_len - alt_len);
-            lengths[alt] = alt_len - 1;
-            total += alt_contrib;
-        } else {
-            lengths[best_sym] = cur - 1;
-            total += cur_contrib;
-        }
-    }
 }
 
 /// Build the canonical Huffman codes from per-symbol lengths.
@@ -416,19 +346,77 @@ pub fn encode_huff_tree_fse(weights: &[u8]) -> Option<Vec<u8>> {
 
 // ─── Stream encoding ──────────────────────────────────────────────────────
 
-/// Encode a slice of bytes as a single Huffman bitstream using `enc`.
+/// Encode a slice of bytes as a single Huffman bitstream using `enc`, one
+/// [`RevBitWriter`] call at a time: the reference [`append_huff_stream`] is
+/// tested against.
 ///
 /// Symbols are written in REVERSE order so the decoder (which reads from the
 /// end via [`RevBitReader`](crate::zstd::bitreader::RevBitReader)) recovers
 /// them in the original order.
+#[cfg(test)]
 pub fn encode_huff_stream(enc: &HuffEncoder, data: &[u8]) -> Vec<u8> {
     let mut codes = [0u32; 256];
     for (c, (&code, &len)) in codes.iter_mut().zip(enc.codes.iter().zip(&enc.lengths)) {
         *c = u32::from(code) | u32::from(len) << 16;
     }
     let mut writer = RevBitWriter::with_capacity(data.len() + 16);
-    writer.write_huff_reversed(&codes, data);
+    for &b in data.iter().rev() {
+        let e = codes[b as usize];
+        writer.write_bits(u64::from(e & 0xFFFF), e >> 16);
+    }
     writer.finish()
+}
+
+/// Append the Huffman stream of `data` to `out` and return its length.
+/// Symbols are written last to first, so the decoder (which reads from the
+/// end via [`RevBitReader`](crate::zstd::bitreader::RevBitReader)) recovers
+/// them in order.
+///
+/// The bits go straight into `out`, whose tail is first grown to the
+/// longest the stream can be: four codes (at most 44 bits) are gathered
+/// between two stores of the whole accumulator.
+pub fn append_huff_stream(enc: &HuffEncoder, data: &[u8], out: &mut Vec<u8>) -> usize {
+    let mut codes = [0u64; 256];
+    for (c, (&code, &len)) in codes.iter_mut().zip(enc.codes.iter().zip(&enc.lengths)) {
+        *c = u64::from(code) | u64::from(len) << 32;
+    }
+    let start = out.len();
+    // At most 11 bits per symbol, the end marker, and room for the last
+    // 8-byte store.
+    out.resize(start + data.len() * 11 / 8 + 16, 0);
+    let buf = &mut out[start..];
+    let mut pos = 0usize;
+    let mut acc = 0u64;
+    let mut n_bits = 0u32;
+    let put = |acc: &mut u64, n_bits: &mut u32, b: u8| {
+        let e = codes[b as usize];
+        *acc |= (e & 0xFFFF) << *n_bits;
+        *n_bits += (e >> 32) as u32;
+    };
+    // Symbols go in last to first, so the decoder (reading backwards)
+    // recovers them in order.
+    let (head, chunks) = data.as_rchunks::<4>();
+    for c in chunks.iter().rev() {
+        put(&mut acc, &mut n_bits, c[3]);
+        put(&mut acc, &mut n_bits, c[2]);
+        put(&mut acc, &mut n_bits, c[1]);
+        put(&mut acc, &mut n_bits, c[0]);
+        buf[pos..pos + 8].copy_from_slice(&acc.to_le_bytes());
+        let whole = n_bits >> 3;
+        pos += whole as usize;
+        acc >>= whole * 8;
+        n_bits &= 7;
+    }
+    for &b in head.iter().rev() {
+        put(&mut acc, &mut n_bits, b);
+    }
+    // The start marker: a single 1 bit above the last code.
+    acc |= 1 << n_bits;
+    n_bits += 1;
+    buf[pos..pos + 8].copy_from_slice(&acc.to_le_bytes());
+    pos += n_bits.div_ceil(8) as usize;
+    out.truncate(start + pos);
+    pos
 }
 
 /// Encode `data` as a 4-stream Huffman payload, returning
@@ -437,6 +425,7 @@ pub fn encode_huff_stream(enc: &HuffEncoder, data: &[u8]) -> Vec<u8> {
 ///
 /// Streams 1..=3 each handle `ceil(data.len() / 4)` bytes; stream 4 handles
 /// the remainder.
+#[cfg(test)]
 pub fn encode_huff_4streams(
     enc: &HuffEncoder,
     data: &[u8],
@@ -467,10 +456,24 @@ pub fn predicted_bits(lengths: &HuffLengths, freq: &[u32; 256]) -> u64 {
 }
 
 /// Histogram bytes from `data` into a 256-bin frequency array.
+///
+/// Four interleaved tables, so runs of one byte value do not serialise on
+/// a single counter.
 pub fn histogram(data: &[u8]) -> [u32; 256] {
+    let mut t = [[0u32; 256]; 4];
+    let (chunks, rest) = data.as_chunks::<4>();
+    for c in chunks {
+        t[0][c[0] as usize] += 1;
+        t[1][c[1] as usize] += 1;
+        t[2][c[2] as usize] += 1;
+        t[3][c[3] as usize] += 1;
+    }
+    for &b in rest {
+        t[0][b as usize] += 1;
+    }
     let mut freq = [0u32; 256];
-    for &b in data {
-        freq[b as usize] += 1;
+    for (i, f) in freq.iter_mut().enumerate() {
+        *f = t[0][i] + t[1][i] + t[2][i] + t[3][i];
     }
     freq
 }
@@ -609,27 +612,55 @@ mod tests {
     }
 
     #[test]
-    fn cap_code_lengths_idempotent_under_limit() {
-        let mut lengths = [0u8; 256];
-        // Two symbols, both length 1 — already a valid complete tree.
-        lengths[0] = 1;
-        lengths[1] = 1;
-        cap_code_lengths(&mut lengths, 11);
-        assert_eq!(lengths[0], 1);
-        assert_eq!(lengths[1], 1);
+    fn append_matches_bit_writer() {
+        let mut s = 0x1234_5678u32;
+        let mut data = Vec::new();
+        for _ in 0..5000 {
+            s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            // Skewed, so code lengths vary.
+            data.push(((s >> 24) as u8) & ((s >> 16) as u8));
+        }
+        let lengths = build_huff_lengths(&histogram(&data)).unwrap();
+        let enc = build_huff_encoder(&lengths);
+        for len in [1, 2, 3, 4, 5, 7, 8, 9, 100, 1023, 5000] {
+            let part = &data[..len];
+            let mut out = alloc::vec![0xAA; 3];
+            let n = append_huff_stream(&enc, part, &mut out);
+            assert_eq!(n, out.len() - 3);
+            assert_eq!(&out[3..], &encode_huff_stream(&enc, part)[..], "len {len}");
+        }
     }
 
     #[test]
-    fn cap_code_lengths_caps_long_codes() {
-        let mut lengths = [0u8; 256];
-        // Construct an over-length tree: two length-15 codes + a length-1 code.
-        lengths[0] = 1;
-        lengths[1] = 15;
-        lengths[2] = 15;
-        // Kraft = 0.5 + 2*(1/32768) = 0.500061 — but with length-1 + 2 longs
-        // this isn't actually a valid complete tree. We're just stressing
-        // the capping function: after capping at 11, lengths[1..3] become 11.
-        cap_code_lengths(&mut lengths, 11);
-        assert!(lengths[1] <= 11 && lengths[2] <= 11);
+    fn lengths_are_capped_and_complete() {
+        // Fibonacci frequencies give the deepest possible tree: unlimited,
+        // the rarest symbols would sit 39 levels down.
+        let mut freq = [0u32; 256];
+        let (mut a, mut b) = (1u32, 1u32);
+        for f in freq.iter_mut().take(40) {
+            *f = a;
+            (a, b) = (b, a + b);
+        }
+        let lengths = build_huff_lengths(&freq).unwrap();
+        let kraft: u64 = lengths
+            .iter()
+            .filter(|&&l| l > 0)
+            .map(|&l| 1u64 << (11 - l))
+            .sum();
+        assert_eq!(kraft, 1 << 11);
+        assert!(lengths.iter().all(|&l| l <= 11));
+        assert!((0..40).all(|s| lengths[s] > 0));
+        // More frequent symbols never get longer codes.
+        assert!((1..40).all(|s| lengths[s] <= lengths[s - 1]));
+    }
+
+    #[test]
+    fn two_symbols_get_one_bit_each() {
+        let mut freq = [0u32; 256];
+        freq[7] = 1000;
+        freq[200] = 1;
+        let lengths = build_huff_lengths(&freq).unwrap();
+        assert_eq!((lengths[7], lengths[200]), (1, 1));
+        assert_eq!(lengths.iter().filter(|&&l| l > 0).count(), 2);
     }
 }

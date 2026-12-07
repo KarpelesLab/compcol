@@ -17,7 +17,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::zstd::encoder::{Seq, assign_offset};
+use crate::zstd::encoder::{SeqStore, assign_offset};
 use crate::zstd::matcher::{MAX_MATCH, match_extend};
 
 /// Table sizes (log2 of the entry count) for one level.
@@ -100,25 +100,29 @@ impl DoubleFast {
     }
 
     /// Parse `buf[start..]` (with `buf[..start]` as match history) into
-    /// sequences appended to `seqs`, updating the repeat offsets `reps` as
-    /// the decoder will. `accel` is the acceleration of the negative levels
-    /// (0 otherwise). Bytes after the last sequence are trailing literals.
+    /// sequences and literals appended to `out`, updating the repeat offsets
+    /// `reps` as the decoder will. No match reaches back more than
+    /// `max_dist` bytes. Returns where the trailing literals (the bytes
+    /// after the last sequence) start.
     pub(crate) fn parse(
         &mut self,
         buf: &[u8],
         start: usize,
         reps: &mut [u32; 3],
-        accel: usize,
-        seqs: &mut Vec<Seq>,
-    ) {
+        max_dist: usize,
+        out: &mut SeqStore,
+    ) -> usize {
         let n = buf.len();
         if n < start + 16 {
-            return;
+            return start;
         }
         // Every probe reads 8 bytes at `ip` and `ip + 1`.
         let ilimit = n - 9;
         let mut anchor = start;
         let mut ip = start;
+        // `cand` (taken from a table at position `at`) is usable when it is
+        // behind `at` and within the window.
+        let in_window = |cand: usize, at: usize| at.wrapping_sub(cand).wrapping_sub(1) < max_dist;
 
         while ip < ilimit {
             let v = read8(buf, ip);
@@ -133,25 +137,29 @@ impl DoubleFast {
             // Repeat offset at ip + 1 (the literal run is then non-empty, so
             // `reps[0]` codes as repeat 1).
             let r0 = reps[0] as usize;
-            if r0 != 0 && r0 <= ip + 1 && read4(buf, ip + 1) == read4(buf, ip + 1 - r0) {
+            if r0 != 0
+                && r0 <= ip + 1
+                && r0 <= max_dist
+                && read4(buf, ip + 1) == read4(buf, ip + 1 - r0)
+            {
                 let max = (n - (ip + 1)).min(MAX_MATCH);
                 mstart = ip + 1;
                 mlen = 4 + match_extend(buf, ip + 1 - r0 + 4, ip + 1 + 4, max - 4);
                 dist = r0;
-            } else if cand_l < ip && read8(buf, cand_l) == v {
+            } else if in_window(cand_l, ip) && read8(buf, cand_l) == v {
                 let max = (n - ip).min(MAX_MATCH);
                 let l = 8 + match_extend(buf, cand_l + 8, ip + 8, max - 8);
                 let (s, _, l) = catch_up(buf, anchor, ip, cand_l, l);
                 mstart = s;
                 mlen = l;
                 dist = ip - cand_l;
-            } else if cand_s < ip && read4(buf, cand_s) == v as u32 {
+            } else if in_window(cand_s, ip) && read4(buf, cand_s) == v as u32 {
                 // A short hit: a long match one byte on is usually better.
                 let v1 = read8(buf, ip + 1);
                 let hl1 = self.hl(v1);
                 let cand_l1 = self.long[hl1] as usize;
                 self.long[hl1] = (ip + 1) as u32;
-                if cand_l1 < ip + 1 && read8(buf, cand_l1) == v1 {
+                if in_window(cand_l1, ip + 1) && read8(buf, cand_l1) == v1 {
                     let max = (n - (ip + 1)).min(MAX_MATCH);
                     let l = 8 + match_extend(buf, cand_l1 + 8, ip + 1 + 8, max - 8);
                     let (s, _, l) = catch_up(buf, anchor, ip + 1, cand_l1, l);
@@ -167,17 +175,16 @@ impl DoubleFast {
                     dist = ip - cand_s;
                 }
             } else {
-                ip += step(accel, ip - anchor);
+                // One byte on, plus one per 256 bytes of literal run
+                // (libzstd's `kSearchStrength`), so incompressible stretches
+                // are crossed quickly.
+                ip += 1 + ((ip - anchor) >> 8);
                 continue;
             }
 
             let ll = mstart - anchor;
             let offset_value = assign_offset(dist as u32, ll as u32, reps);
-            seqs.push(Seq {
-                literal_length: ll as u32,
-                match_length: mlen as u32,
-                offset_value,
-            });
+            out.push(buf, anchor, ll, mlen, offset_value);
             ip = mstart + mlen;
             anchor = ip;
 
@@ -193,23 +200,21 @@ impl DoubleFast {
                 // it codes as repeat 1).
                 while ip < ilimit {
                     let r1 = reps[1] as usize;
-                    if r1 == 0 || r1 > ip || read4(buf, ip) != read4(buf, ip - r1) {
+                    if r1 == 0 || r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1)
+                    {
                         break;
                     }
                     let max = (n - ip).min(MAX_MATCH);
                     let l = 4 + match_extend(buf, ip - r1 + 4, ip + 4, max - 4);
                     let offset_value = assign_offset(r1 as u32, 0, reps);
-                    seqs.push(Seq {
-                        literal_length: 0,
-                        match_length: l as u32,
-                        offset_value,
-                    });
+                    out.push(buf, ip, 0, l, offset_value);
                     self.insert(buf, ip);
                     ip += l;
                     anchor = ip;
                 }
             }
         }
+        anchor
     }
 }
 
@@ -230,12 +235,4 @@ fn catch_up(
         len += 1;
     }
     (ip, cand, len)
-}
-
-/// Bytes to move on after a miss: 1, plus one per 256 bytes of literal run
-/// (libzstd's `kSearchStrength`), scaled by the acceleration of the
-/// negative levels.
-#[inline(always)]
-fn step(accel: usize, run: usize) -> usize {
-    1 + (run >> 8) + accel.saturating_mul(1 + (run >> 8))
 }

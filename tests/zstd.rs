@@ -354,9 +354,13 @@ fn negative_levels_round_trip() {
 
 #[test]
 fn negative_levels_trade_ratio_monotonically() {
-    // Each more negative level strides further past misses, so it can only
-    // find fewer matches: output grows (non-strictly) as the level drops,
-    // and a strongly negative level must be measurably worse than level 1.
+    // Each more negative level strides further past misses, so it finds
+    // fewer matches: output grows (non-strictly) as the level drops, and a
+    // strongly negative level must be measurably worse than level 1. Level
+    // 1 and level -1 run the same greedy parser with strides of 1 and 2,
+    // and on very regular input the stride's alignment against the
+    // repetitions can favour either by a few percent, so that one step only
+    // has to stay within 3%.
     let input = gen_words(100_000);
     let mut text = Vec::new();
     for i in 0..3_000 {
@@ -364,7 +368,7 @@ fn negative_levels_trade_ratio_monotonically() {
     }
     for input in [input, mixed_corpus(), text] {
         let l1 = encode_at_level(&input, 1).len();
-        let mut prev = l1;
+        let mut prev = l1 - l1 * 3 / 100;
         for level in FAST_LEVELS {
             let n = encode_at_level(&input, level).len();
             assert!(
@@ -829,23 +833,76 @@ fn incompressible_stretches_and_their_repeats() {
     }
 }
 
-/// Past the retained window (8 MiB plus slack) the encoder cuts the front of
-/// its history and rebases the match finder instead of re-indexing; matches
-/// found after the cut must still point at the right bytes.
+/// Past the retained window the encoder cuts the front of its history and
+/// rebases the match finder instead of re-indexing; matches found after the
+/// cut must still point at the right bytes. Level 1 keeps 512 KiB (cut past
+/// 1 MiB), level 3 2 MiB (cut past 4 MiB) and level 4 8 MiB (cut past
+/// 10 MiB).
 #[test]
 fn history_cut_keeps_matches_valid() {
-    // 1 MiB of noise repeated: every copy is a match ~1 MiB back, and the
-    // stream crosses the cut point (10 MiB) more than once.
-    let unit = lcg_bytes(5, 1 << 20);
-    let mut input = Vec::with_capacity(13 << 20);
-    for i in 0..13u8 {
-        input.extend_from_slice(&unit);
-        // A marker byte per copy shifts the alignment against block borders.
-        input.push(i);
+    for (level, unit_len, copies) in [(1, 256 << 10, 13u8), (3, 1 << 20, 13), (4, 1 << 20, 13)] {
+        // Noise repeated: every copy is a match one unit back, and the
+        // stream crosses the cut point more than once.
+        let unit = lcg_bytes(5, unit_len);
+        let mut input = Vec::with_capacity(unit_len * copies as usize + 16);
+        for i in 0..copies {
+            input.extend_from_slice(&unit);
+            // A marker byte per copy shifts the alignment against block
+            // borders.
+            input.push(i);
+        }
+        let encoded = encode_at_level(&input, level);
+        assert!(
+            encoded.len() < unit_len * 3 / 2,
+            "level {level}: {} bytes",
+            encoded.len()
+        );
+        assert_eq!(
+            decode_chunked(&encoded, 1 << 16, 1 << 16).unwrap(),
+            input,
+            "level {level}"
+        );
     }
-    let encoded = encode_at_level(&input, 1);
-    assert!(encoded.len() < (3 << 20) / 2, "{} bytes", encoded.len());
-    assert_eq!(decode_chunked(&encoded, 1 << 16, 1 << 16).unwrap(), input);
+}
+
+/// The low levels advertise libzstd's windows for them (512 KiB at level 1
+/// and below, 1 MiB at 2, 2 MiB at 3) instead of 16 MiB, so decoders need
+/// far less memory, and never reach further back: a decoder capped at that
+/// window takes the frame, even when the input repeats from further back.
+#[test]
+fn low_levels_advertise_and_respect_small_windows() {
+    let unit = lcg_bytes(9, 3 << 20);
+    let mut input = unit.clone();
+    // Repeats from 3 MiB back (beyond every small window), then from 300 KiB
+    // back (inside all of them).
+    input.extend_from_slice(&unit[..400_000]);
+    let near = input[input.len() - 300_000..].to_vec();
+    input.extend_from_slice(&near);
+    for (level, wd, window) in [
+        (-5, 0x48u8, 512u64 << 10),
+        (1, 0x48, 512 << 10),
+        (2, 0x50, 1 << 20),
+        (3, 0x58, 2 << 20),
+        (4, 0x70, 16 << 20),
+    ] {
+        let encoded = encode_at_level(&input, level);
+        assert_eq!(&encoded[4..6], &[0x00, wd], "level {level}");
+        let mut dec = Decoder::with_config(
+            compcol::zstd::DecoderConfig::default().with_max_window_size(window),
+        );
+        assert_eq!(
+            decode_chunked_with(&mut dec, &encoded).unwrap(),
+            input,
+            "level {level}"
+        );
+        // The near repeat is found (the negative levels stride over
+        // incompressible input too fast to be sure to).
+        assert!(
+            level < 0 || encoded.len() < input.len() - 250_000,
+            "level {level}: {} bytes",
+            encoded.len()
+        );
+    }
 }
 
 // ─── factory lookup ─────────────────────────────────────────────────────
@@ -1118,10 +1175,11 @@ fn encoder_writes_frame_content_size_for_single_block_inputs() {
         );
     }
     // Multi-block inputs: size unknown when the first block is emitted, so
-    // the encoder keeps the windowed header (no FCS).
+    // the encoder keeps the windowed header (no FCS), advertising the
+    // default level's 2 MiB window (Window_Descriptor 0x58).
     let input = gen_words(300_000);
     let encoded = compcol::vec::compress_to_vec::<Zstd>(&input).unwrap();
-    assert_eq!(&encoded[4..6], &[0x00, 0x70]);
+    assert_eq!(&encoded[4..6], &[0x00, 0x58]);
     assert_eq!(
         compcol::vec::decompress_to_vec::<Zstd>(&encoded).unwrap(),
         input
@@ -1987,7 +2045,8 @@ fn flushed_frame_uses_windowed_header() {
     let mut wire = Vec::new();
     flush_test_encode(&mut enc, b"hello", 64, &mut wire);
     flush_test_flush(&mut enc, Flush::Sync, 64, &mut wire);
-    assert_eq!(&wire[4..6], &[0x00, 0x70]);
+    // Windowed header with the default level's 2 MiB window.
+    assert_eq!(&wire[4..6], &[0x00, 0x58]);
     flush_test_encode(&mut enc, b" world", 64, &mut wire);
     flush_test_finish(&mut enc, 64, &mut wire);
     assert_eq!(decode_chunked(&wire, 4096, 4096).unwrap(), b"hello world");
