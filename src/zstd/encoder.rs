@@ -1156,10 +1156,14 @@ fn encode_sequences_bitstream(seqs: &[CodedSeq], encs: [&FseEncoder; 3], out: &m
         ll_state = st;
         acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
         n_bits += nb;
-        flush(buf, &mut pos, &mut acc, &mut n_bits);
-        // At most 7 + 55 bits.
+        // At most 33 bits are pending, and the extra bits are at most 55:
+        // they usually fit as they are.
+        let n_extra = c >> 24;
+        if n_bits + n_extra > 63 {
+            flush(buf, &mut pos, &mut acc, &mut n_bits);
+        }
         acc |= x << n_bits;
-        n_bits += c >> 24;
+        n_bits += n_extra;
         flush(buf, &mut pos, &mut acc, &mut n_bits);
     }
     let ll_state = ll_state - (1 << ll_enc.accuracy_log);
