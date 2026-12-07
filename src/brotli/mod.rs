@@ -1645,7 +1645,7 @@ fn encode_meta_block(
     //    headers. Below that threshold the single-tree path wins on
     //    overhead.
     let lit_model = if level.use_dict && payload.len() >= 1024 {
-        build_literal_context_model(payload, prev1, prev2, scratch)
+        build_literal_context_model(payload, prev1, prev2, scratch, level.opt_passes > 0)
     } else {
         None
     };
@@ -1745,6 +1745,7 @@ fn build_literal_context_model(
     prev1: u8,
     prev2: u8,
     scratch: &EncScratch,
+    all_modes: bool,
 ) -> Option<encoder_ctx::LiteralContextModel> {
     use encoder_ctx::NUM_CONTEXTS;
 
@@ -1755,34 +1756,56 @@ fn build_literal_context_model(
         return None;
     }
 
-    // Evaluate each candidate context mode: tally per-context histograms,
-    // cluster, and keep the model with the lowest estimated cost. The
-    // histogram pass is O(literals) per mode and cheap next to LZ77.
-    let mut best: Option<encoder_ctx::LiteralContextModel> = None;
-    for &mode in &encoder_ctx::CANDIDATE_MODES {
-        let mut histograms: Vec<[u32; 256]> = alloc::vec![[0u32; 256]; NUM_CONTEXTS];
-        let mut g: usize = 0;
-        for c in &scratch.cmds {
-            for &b in &c.insert {
-                let p1 = if g >= 1 { payload[g - 1] } else { prev1 };
-                let p2 = if g >= 2 {
-                    payload[g - 2]
-                } else if g == 1 {
-                    prev1
-                } else {
-                    prev2
-                };
+    // Tally the per-context histograms of every candidate mode in one walk
+    // over the literals (the context ids of all modes come from the same
+    // two preceding bytes).
+    const NMODES: usize = encoder_ctx::CANDIDATE_MODES.len();
+    let mut histograms: [Vec<[u32; 256]>; NMODES] =
+        core::array::from_fn(|_| alloc::vec![[0u32; 256]; NUM_CONTEXTS]);
+    let mut g: usize = 0;
+    for c in &scratch.cmds {
+        for &b in &c.insert {
+            let p1 = if g >= 1 { payload[g - 1] } else { prev1 };
+            let p2 = if g >= 2 {
+                payload[g - 2]
+            } else if g == 1 {
+                prev1
+            } else {
+                prev2
+            };
+            for (h, &mode) in histograms.iter_mut().zip(&encoder_ctx::CANDIDATE_MODES) {
                 let cid = encoder_ctx::context_id(mode, p1, p2) as usize;
-                histograms[cid][b as usize] += 1;
-                g += 1;
+                h[cid][b as usize] += 1;
             }
-            match c.kind {
-                CopyKind::Backref { .. } => g += c.copy_len as usize,
-                CopyKind::Dict { emit_len, .. } => g += emit_len as usize,
-                CopyKind::None => {}
-            }
+            g += 1;
         }
-        let model = encoder_ctx::cluster(mode, histograms, encoder_ctx::MAX_LITERAL_TREES);
+        match c.kind {
+            CopyKind::Backref { .. } => g += c.copy_len as usize,
+            CopyKind::Dict { emit_len, .. } => g += emit_len as usize,
+            CopyKind::None => {}
+        }
+    }
+
+    // Clustering is the expensive part. Below the top tiers, cluster only
+    // UTF8 (whose many sparse contexts the estimate below judges too
+    // harshly; it wins on most text) and whichever other mode has the
+    // lowest unclustered cost estimate; on the top tiers cluster every
+    // mode. The model with the lowest estimated cost wins.
+    let mut cluster_mode = [true; NMODES];
+    if !all_modes {
+        debug_assert!(encoder_ctx::CANDIDATE_MODES[0] == ContextMode::Utf8);
+        let other = (1..NMODES)
+            .min_by_key(|&m| encoder_ctx::unclustered_cost_estimate(&histograms[m]))
+            .unwrap_or(0);
+        cluster_mode = core::array::from_fn(|m| m == 0 || m == other);
+    }
+    let mut best: Option<encoder_ctx::LiteralContextModel> = None;
+    for (m, hist) in histograms.into_iter().enumerate() {
+        if !cluster_mode[m] {
+            continue;
+        }
+        let mode = encoder_ctx::CANDIDATE_MODES[m];
+        let model = encoder_ctx::cluster(mode, hist, encoder_ctx::MAX_LITERAL_TREES);
         match &best {
             Some(b) if b.est_cost_bits <= model.est_cost_bits => {}
             _ => best = Some(model),

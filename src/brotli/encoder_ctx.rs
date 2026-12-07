@@ -133,29 +133,23 @@ fn sym_mask(hist: &[u32; 256]) -> SymMask {
 
 /// Combined bit cost of two histograms merged into one (same identity as
 /// [`histogram_bits`]). `used` must cover every symbol non-zero in `a`
-/// or `b` (e.g. the union of their [`sym_mask`]s): sparse histograms —
-/// few literals spread over 64 contexts — are summed over those symbols
-/// only, which gives the same integer as the full 256-symbol sum.
+/// or `b` (e.g. the union of their [`sym_mask`]s): the sum runs over
+/// those symbols only, which gives the same integer as the full
+/// 256-symbol sum and is faster even for fairly dense histograms.
 fn merged_bits(a: &[u32; 256], at: u32, b: &[u32; 256], bt: u32, used: &SymMask) -> u64 {
     let total = at + bt;
     if total == 0 {
         return 0;
     }
-    let nused: u32 = used.iter().map(|w| w.count_ones()).sum();
-    let sum: u64 = if nused > 64 {
-        a.iter().zip(b).map(|(&x, &y)| count_log2(x + y)).sum()
-    } else {
-        let mut sum = 0u64;
-        for (wi, &word) in used.iter().enumerate() {
-            let mut w = word;
-            while w != 0 {
-                let s = wi * 64 + w.trailing_zeros() as usize;
-                sum += count_log2(a[s] + b[s]);
-                w &= w - 1;
-            }
+    let mut sum = 0u64;
+    for (wi, &word) in used.iter().enumerate() {
+        let mut w = word;
+        while w != 0 {
+            let s = wi * 64 + w.trailing_zeros() as usize;
+            sum += count_log2(a[s] + b[s]);
+            w &= w - 1;
         }
-        sum
-    };
+    }
     count_log2(total) - sum
 }
 
@@ -275,6 +269,25 @@ pub(crate) fn literals_look_random(payload: &[u8], prev1: u8, prev2: u8) -> bool
         }
     }
     true
+}
+
+/// Cheap stand-in for [`cluster`]'s `est_cost_bits`, used to pick a
+/// context mode without clustering every candidate: the (bias-corrected)
+/// data bits with every context coded on its own tree, plus a header
+/// allowance for as many trees as could survive clustering. It is
+/// pessimistic for modes with many sparsely used contexts, which
+/// clustering helps most.
+pub(crate) fn unclustered_cost_estimate(histograms: &[[u32; 256]]) -> u64 {
+    let mut data_bits = 0u64;
+    let mut used = 0u64;
+    for h in histograms {
+        let total: u32 = h.iter().sum();
+        if total > 0 {
+            data_bits += corrected_bits_q16(h, total);
+            used += 1;
+        }
+    }
+    data_bits / 65536 + used.min(MAX_LITERAL_TREES as u64) * (HEADER_COST_BITS / 256)
 }
 
 /// Cluster the per-context histograms (already tallied for `mode`) into
