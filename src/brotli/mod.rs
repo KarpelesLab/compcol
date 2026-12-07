@@ -1100,6 +1100,25 @@ impl RawEncoder for Encoder {
 /// Low-entropy payloads are exactly the ones read to the end, so chunks
 /// that only repeat the byte before them are skipped with one
 /// vectorisable comparison instead of a table probe per byte.
+/// Whether at least an eighth of `payload` is ASCII letters and spaces:
+/// the static dictionary's words are English text and markup, and a block
+/// with fewer letters (machine code, binary data) gets next to nothing out
+/// of them, so the encoder does not look them up there.
+fn mostly_text(payload: &[u8]) -> bool {
+    let need = payload.len() / 8;
+    let mut letters = 0;
+    for chunk in payload.chunks(4096) {
+        letters += chunk
+            .iter()
+            .map(|&b| u32::from((b | 0x20).wrapping_sub(b'a') < 26 || b == b' '))
+            .sum::<u32>() as usize;
+        if letters >= need {
+            return true;
+        }
+    }
+    false
+}
+
 fn has_distinct_bytes(payload: &[u8], k: usize) -> bool {
     let mut seen = [false; 256];
     let mut n = 0usize;
@@ -1180,7 +1199,7 @@ fn lz77_to_commands(
     //
     // We also disable it when the caller passed no dictionary index
     // (low quality tier).
-    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5);
+    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5) && mostly_text(payload);
 
     // Pre-reserve enough capacity for a worst-case command-count
     // estimate (one per ~8 input bytes is generous for compressible
@@ -2067,7 +2086,7 @@ fn encode_meta_block(
             start,
             tree.as_mut().expect("built above"),
             parse,
-            dict_index,
+            dict_index.filter(|_| mostly_text(&data[start..])),
             prev_total_out,
             max_dist,
             *ring,
