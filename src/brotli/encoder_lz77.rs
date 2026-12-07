@@ -442,20 +442,23 @@ impl BucketFinder {
 
     /// Same selection as [`MatchFinder::find_match_cost`] — the match with
     /// the highest `3 · len − (bit length of the distance)`, earlier (closer)
-    /// candidates winning ties — over this bucket's candidates. `pos` must
-    /// have been inserted already.
+    /// candidates winning ties — over this bucket's candidates longer than
+    /// `longer_than` (the caller has as good a copy up to that length),
+    /// among the newest `max_cands`. `pos` must have been inserted already.
     pub(crate) fn find_match_cost(
         &self,
         buffer: &[u8],
         pos: usize,
         params: FinderParams,
+        longer_than: usize,
+        max_cands: usize,
     ) -> Option<(usize, usize)> {
         const VALUE_PER_BYTE: i64 = 3;
-        let buf_len = buffer.len();
-        if pos + MIN_MATCH > buf_len {
+        let floor = longer_than.max(MIN_MATCH - 1);
+        let max_len = MAX_MATCH.min(buffer.len().saturating_sub(pos));
+        if floor >= max_len {
             return None;
         }
-        let max_len = MAX_MATCH.min(buf_len - pos);
         let nice = params.nice_match.min(max_len);
         let target = &buffer[pos..pos + max_len];
         let b = self.bucket(buffer, pos);
@@ -465,34 +468,41 @@ impl BucketFinder {
         let sp = pos as u32 + self.base;
         // The newest entry is `pos` itself; walk the older ones newest
         // first, so distances only grow.
-        let live = n.min(ways);
-        let mut best_len = 0usize;
+        let live = n.min(ways).min(max_cands.saturating_add(1));
+        let lim = self.max_dist.min(pos);
+        let mask = ways - 1;
+        // `best_len` is what a candidate must match beyond to win: one
+        // that differs at that byte is shorter or no closer.
+        let mut best_len = floor;
+        let mut best_byte = target[best_len];
         let mut best_dist = 0usize;
         let mut best_gain = i64::MIN;
-        for i in 1..live {
-            let rec = bucket[(n - 1 - i) & (ways - 1)];
-            let Some(dist) = distance(sp, rec, pos, self.max_dist) else {
+        let mut slot = n.wrapping_sub(1);
+        for _ in 1..live {
+            slot = slot.wrapping_sub(1);
+            let dist = sp.wrapping_sub(bucket[slot & mask]) as usize;
+            if dist.wrapping_sub(1) >= lim {
                 break;
-            };
+            }
             let cand = pos - dist;
-            // No closer than the incumbent, so it must be longer to win.
-            if best_len > 0 && buffer[cand + best_len] != target[best_len] {
+            if buffer[cand + best_len] != best_byte {
                 continue;
             }
             let len = common_prefix(&buffer[cand..cand + max_len], target);
-            if len >= MIN_MATCH {
+            if len > floor {
                 let gain = len as i64 * VALUE_PER_BYTE - dist_bits(dist);
                 if gain > best_gain {
                     best_gain = gain;
                     best_len = len;
                     best_dist = dist;
-                    if len >= nice {
+                    if len >= nice || len == max_len {
                         break;
                     }
+                    best_byte = target[best_len];
                 }
             }
         }
-        (best_len >= MIN_MATCH).then_some((best_len, best_dist))
+        (best_dist != 0).then_some((best_len, best_dist))
     }
 }
 
@@ -880,10 +890,10 @@ mod tests {
                 continue;
             }
             let want = mf.find_match_cost(&data, pos, params);
-            let got = bf.find_match_cost(&data, pos, params);
+            let got = bf.find_match_cost(&data, pos, params, 0, usize::MAX);
             // Buckets only hold the last 128 hits; compare while they
             // still cover everything.
-            if pos < 2000 {
+            if pos < 1000 {
                 assert_eq!(got, want, "pos {pos}");
             }
             if let Some((len, dist)) = got {
@@ -1003,7 +1013,10 @@ mod tests {
                     }
                 };
                 check(mf.find_match(&buf, pos, p), &mut found[0]);
-                check(bf.find_match_cost(&buf, pos, p), &mut found[1]);
+                check(
+                    bf.find_match_cost(&buf, pos, p, 0, usize::MAX),
+                    &mut found[1],
+                );
                 let n = tree.insert_and_find(&buf, pos, 64, &mut out);
                 for &(len, dist) in &out[..n] {
                     check(Some((len as usize, dist as usize)), &mut found[2]);

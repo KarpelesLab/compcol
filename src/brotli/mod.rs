@@ -129,6 +129,9 @@ struct LevelParams {
     /// pass's histograms each round. Only enabled at the top quality
     /// tiers where the extra parse time is worth the ratio.
     opt_passes: u32,
+    /// Whether the greedy parse looks one position ahead before taking a
+    /// copy (lazy matching).
+    lazy: bool,
 }
 
 impl LevelParams {
@@ -165,7 +168,7 @@ impl LevelParams {
         // hash chains (0 = chains).
         let bucket_ways = match q {
             4 => 32,
-            5 => 64,
+            5 => 32,
             6 => 64,
             7 => 128,
             8 => 128,
@@ -188,6 +191,7 @@ impl LevelParams {
             },
             use_dict,
             opt_passes,
+            lazy: q >= 5,
         }
     }
 }
@@ -614,7 +618,7 @@ mod finder_shape {
 
     /// log2 of the number of buckets of the bucket finder.
     pub(super) fn bucket_bits(wbits: u32) -> u32 {
-        if wbits <= 16 { 12 } else { 14 }
+        if wbits <= 16 { 12 } else { 15 }
     }
 
     /// log2 of the number of hash heads of the tree.
@@ -1181,9 +1185,12 @@ fn lz77_to_commands(
         insert_pool,
         ..
     } = scratch;
-    // Exactly one of the two: the finder of the quality.
-    let mut mf = mf.as_mut().filter(|_| finder_params.bucket_ways == 0);
-    let mut bucket = bf.as_mut().filter(|_| finder_params.bucket_ways > 0);
+    // The finder of the quality.
+    let mut finder = match (bf.as_mut(), mf.as_mut()) {
+        (Some(b), _) if finder_params.bucket_ways > 0 => GreedyFinder::Buckets(b),
+        (_, Some(m)) => GreedyFinder::Chains(m),
+        _ => unreachable!("built above"),
+    };
 
     // Pending literal-run accumulator for the next command. Reuses an
     // existing `Vec<u8>` from the insert-buffer free list to keep the
@@ -1207,90 +1214,25 @@ fn lz77_to_commands(
     const LONG_COPY_EDGE: usize = 32;
     // Searches in a row that found nothing; see the end of the loop.
     const SKIP_AFTER_MISSES: usize = 128;
-    let skip_misses = bucket.is_some();
+    let skip_misses = matches!(finder, GreedyFinder::Buckets(_));
     let mut misses = 0usize;
 
-    // We mirror the decoder's `total_out`: it's `prev_total_out` plus
-    // the number of input bytes encoded so far in this meta-block. For
-    // dictionary references this drives `max_dist` so the chosen
-    // distance survives the magnitude comparison against `max_dist`.
-    while pos < payload_len {
-        match (bucket.as_deref_mut(), mf.as_deref_mut()) {
-            (Some(b), _) => b.insert(data, pos),
-            (None, Some(m)) => m.insert(data, pos),
-            (None, None) => {}
-        }
-
-        let mut best_len: usize = 0;
-        // 0 = none, 1 = match, 2 = dict
-        let mut best_kind: u8 = 0;
-        let mut best_match_dist: u32 = 0;
-        let mut best_dict_word_len: u8 = 0;
-        let mut best_dict_word_idx: u32 = 0;
-        let mut best_dict_tr_id: u8 = 0;
-        let mut best_dict_emit_len: u32 = 0;
-
-        // 1) In-window LZ77 match. At higher qualities we use the
-        //    cost-aware finder, which prefers closer (cheaper-distance)
-        //    matches over marginally longer far ones.
-        let found = if pos + MIN_MATCH <= payload_len {
-            match (bucket.as_deref(), mf.as_deref()) {
-                (Some(b), _) => b.find_match_cost(data, pos, finder_params),
-                (None, Some(m)) if finder_params.cost_match => {
-                    m.find_match_cost(data, pos, finder_params)
-                }
-                (None, Some(m)) => m.find_match(data, pos, finder_params),
-                (None, None) => None,
+    // The best copy at `pos`, `CopyKind::None` if none: a repeat
+    // distance, the finder's match, or a dictionary word. Matches up to
+    // `floor` bytes long are not looked for (but repeats are), nor
+    // dictionary words unless `dict`.
+    let best_at =
+        |finder: &GreedyFinder<'_>, pos: usize, ring: &DistRing, floor: usize, lookahead: bool| {
+            let mut best = Candidate::NONE;
+            if pos + MIN_MATCH > payload_len {
+                return best;
             }
-        } else {
-            None
-        };
-        if let Some((len, dist)) = found {
-            let len = len.min(MAX_MATCH).min(payload_len - pos);
-            if len >= MIN_MATCH {
-                best_len = len;
-                best_kind = 1;
-                best_match_dist = dist as u32;
-            }
-        }
-
-        // 1b) Repeat-distance preference. A match reachable at one of the
-        //     four most-recent distances encodes its distance as a cheap
-        //     short code (≈4 bits, no extra) instead of a full symbol plus
-        //     up to 24 extra bits, so even a shorter repeat-distance match
-        //     usually wins on total bits. Distance coding is ~58% of our
-        //     output, so this is the dominant ratio lever.
-        //
-        //     We compare candidates by an approximate *gain* model:
-        //       gain(len, dist) = len * VALUE_PER_BYTE - distance_cost(dist)
-        //     where a covered byte is worth ~`VALUE_PER_BYTE` bits and a
-        //     far distance costs ~log2(dist) extra bits plus its symbol.
-        //     The candidate with the highest gain is taken; ties favour the
-        //     longer match.
-        if pos + MIN_MATCH <= payload_len && best_kind != 2 {
-            // Bit cost of a distance: ring distances are short codes;
-            // everything else pays its symbol + extra bits (~log2(d)).
             let last1 = ring.nth_last(1);
-            let dist_cost = |d: u32, is_repeat: bool| -> i64 {
-                if is_repeat {
-                    // Short code: ~2 bits when it is the last distance
-                    // (code 0), ~5 bits for the other ring slots.
-                    if d as i32 == last1 { 2 } else { 5 }
-                } else {
-                    // Symbol (~6 bits) + extra (~floor(log2(d))).
-                    let lg = 31 - d.max(1).leading_zeros();
-                    (6 + lg) as i64
-                }
-            };
-            const VALUE_PER_BYTE: i64 = 6;
-
-            // Baseline gain from the longest match (if any).
-            let mut best_gain: i64 = if best_kind == 1 {
-                best_len as i64 * VALUE_PER_BYTE - dist_cost(best_match_dist, false)
-            } else {
-                i64::MIN
-            };
-
+            // 1) Repeat distances. A match reachable at one of the four
+            //    most-recent distances encodes its distance as a cheap short
+            //    code (≈4 bits, no extra) instead of a full symbol plus up to
+            //    24 extra bits, so even a shorter repeat-distance match
+            //    usually wins on total bits (see [`Candidate::gain`]).
             for n in 1u32..=4 {
                 let rd = ring.nth_last(n);
                 if rd <= 0 {
@@ -1304,98 +1246,155 @@ fn lz77_to_commands(
                 if rl < MIN_MATCH {
                     continue;
                 }
-                let gain = rl as i64 * VALUE_PER_BYTE - dist_cost(rd as u32, true);
-                if gain > best_gain {
-                    best_gain = gain;
-                    best_len = rl;
-                    best_kind = 1;
-                    best_match_dist = rd as u32;
+                let c = Candidate::backref(rl, rd as u32, last1, true);
+                if c.gain > best.gain {
+                    best = c;
                 }
             }
-        }
 
-        // 2) Static-dictionary reference. Heuristic: only consider dict
-        //    refs when emitted length is long enough to amortise the
-        //    distance-code cost (≥ 6 bytes with no LZ77 alternative,
-        //    ≥ best_len + 3 when LZ77 found something).
-        if use_dict {
-            let dict_min_emit = if best_len >= 4 {
-                (best_len + 3) as u32
-            } else {
-                6u32
+            // 1b) In-window LZ77 match. At higher qualities we use the
+            //     cost-aware finder, which prefers closer (cheaper-distance)
+            //     matches over marginally longer far ones. A match no longer
+            //     than the best repeat could not beat it: its distance costs
+            //     more.
+            let floor = floor.max(best.len);
+            let found = match finder {
+                GreedyFinder::Buckets(b) => {
+                    let cands = if lookahead {
+                        LAZY_CANDIDATES
+                    } else {
+                        usize::MAX
+                    };
+                    b.find_match_cost(data, pos, finder_params, floor, cands)
+                }
+                GreedyFinder::Chains(m) if finder_params.cost_match => {
+                    m.find_match_cost(data, pos, finder_params)
+                }
+                GreedyFinder::Chains(m) => m.find_match(data, pos, finder_params),
             };
-            if let Some(dm) =
-                encoder_dict::find_dict_match(dict_index.unwrap(), data, pos, dict_min_emit)
-            {
-                let total_out_at_pos: u64 = prev_total_out + (pos - start) as u64;
-                let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
-                let len = dm.word_len as usize;
-                let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[len] as u32;
-                let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
-                let distance = max_dist + 1 + off;
-                if distance <= u32::MAX as u64 && distance > 0 && (dm.emit_len as usize) > best_len
-                {
-                    best_len = dm.emit_len as usize;
-                    best_kind = 2;
-                    best_dict_word_len = dm.word_len;
-                    best_dict_word_idx = dm.word_idx;
-                    best_dict_tr_id = dm.transform_id;
-                    best_dict_emit_len = dm.emit_len;
+            if let Some((len, dist)) = found {
+                let len = len.min(MAX_MATCH).min(payload_len - pos);
+                if len >= MIN_MATCH {
+                    let c = Candidate::backref(len, dist as u32, last1, false);
+                    if c.gain > best.gain {
+                        best = c;
+                    }
                 }
             }
-        }
 
-        if best_kind != 0 {
+            // 2) Static-dictionary reference. Heuristic: only consider dict
+            //    refs when emitted length is long enough to amortise the
+            //    distance-code cost (≥ 6 bytes with no LZ77 alternative,
+            //    ≥ best_len + 3 when LZ77 found something).
+            if use_dict && !lookahead {
+                let longest = floor.max(best.len);
+                let dict_min_emit = if longest >= 4 {
+                    (longest + 3) as u32
+                } else {
+                    6u32
+                };
+                if let Some(dm) =
+                    encoder_dict::find_dict_match(dict_index.unwrap(), data, pos, dict_min_emit)
+                {
+                    let total_out_at_pos: u64 = prev_total_out + (pos - start) as u64;
+                    let max_dist: u64 = core::cmp::min(max_dist as u64, total_out_at_pos);
+                    let len = dm.word_len as usize;
+                    let nwords_bits = dictionary::SIZE_BITS_BY_LENGTH[len] as u32;
+                    let off = (dm.word_idx as u64) | ((dm.transform_id as u64) << nwords_bits);
+                    let distance = max_dist + 1 + off;
+                    if distance <= u32::MAX as u64 && (dm.emit_len as usize) > best.len {
+                        best = Candidate {
+                            len: dm.emit_len as usize,
+                            copy_len: dm.word_len as u32,
+                            kind: CopyKind::Dict {
+                                word_idx: dm.word_idx,
+                                transform_id: dm.transform_id,
+                                emit_len: dm.emit_len,
+                            },
+                            gain: Candidate::gain(dm.emit_len as usize, distance as u32, 0, false),
+                        };
+                    }
+                }
+            }
+            best
+        };
+
+    // A match found at the position after a previous one, which won (see
+    // below): taken up at that position without searching it again.
+    let mut carried: Option<Candidate> = None;
+    // We mirror the decoder's `total_out`: it's `prev_total_out` plus
+    // the number of input bytes encoded so far in this meta-block. For
+    // dictionary references this drives `max_dist` so the chosen
+    // distance survives the magnitude comparison against `max_dist`.
+    while pos < payload_len {
+        let best = match carried.take() {
+            Some(c) => c,
+            None => {
+                finder.insert(data, pos);
+                best_at(&finder, pos, &ring, 0, false)
+            }
+        };
+
+        if !matches!(best.kind, CopyKind::None) {
+            // Lazy matching: before taking a back-reference, look at the
+            // position after it. When a copy from there is worth more by
+            // more than the literal it leaves behind, that literal goes
+            // out and the later copy is taken instead (and looked past in
+            // turn). The look-ahead tries only the newest few bucket
+            // candidates and no dictionary words, and is skipped after a
+            // copy at a ring distance (cheap already; looking past those
+            // costs time and, on binaries, ratio) or a long one.
+            let mut first_insert = pos + 1;
+            if level.lazy
+                && matches!(best.kind, CopyKind::Backref { distance }
+                    if !ring.try_short_code(distance).is_some_and(|c| c < 4))
+                && best.len < finder_params.nice_match
+                && pos + 1 < payload_len
+            {
+                finder.insert(data, pos + 1);
+                first_insert = pos + 2;
+                let next = best_at(&finder, pos + 1, &ring, best.len, true);
+                if next.gain > best.gain + LAZY_LITERAL_COST {
+                    pending.push(data[pos]);
+                    pos += 1;
+                    carried = Some(next);
+                    continue;
+                }
+            }
+            let best_len = best.len;
             // Splice the covered positions into the hash chains. Inside
             // a long copy (runs, repeated blocks) the bucket finder keeps
             // only its first and last positions: the ones in between would
             // mostly evict each other from the buckets anyway.
             let end = (pos + best_len).min(payload_len.saturating_sub(MIN_MATCH - 1));
-            match (bucket.as_deref_mut(), mf.as_deref_mut()) {
-                (Some(b), _) if best_len > LONG_COPY_INSERT_ALL => {
+            match &mut finder {
+                GreedyFinder::Buckets(b) if best_len > LONG_COPY_INSERT_ALL => {
                     let tail = (end - LONG_COPY_EDGE).max(pos + LONG_COPY_EDGE);
-                    for p in (pos + 1..pos + LONG_COPY_EDGE).chain(tail..end) {
+                    for p in (first_insert..pos + LONG_COPY_EDGE).chain(tail..end) {
                         b.insert(data, p);
                     }
                 }
-                (Some(b), _) => (pos + 1..end).for_each(|p| b.insert(data, p)),
-                (None, Some(m)) => (pos + 1..end).for_each(|p| m.insert(data, p)),
-                (None, None) => {}
+                GreedyFinder::Buckets(b) => (first_insert..end).for_each(|p| b.insert(data, p)),
+                GreedyFinder::Chains(m) => (first_insert..end).for_each(|p| m.insert(data, p)),
+            }
+            // Mirror the ring update `plan_commands` will perform: a
+            // back-reference pushes its distance unless it equals the
+            // current last distance (short code 0, which does not push);
+            // dictionary references never push.
+            if let CopyKind::Backref { distance } = best.kind {
+                let d = distance as i32;
+                if d != ring.nth_last(1) {
+                    ring.push(d);
+                }
             }
             // Flush pending literals + this copy as a single Command.
             // Swap a fresh empty insert Vec in via the pool to keep
             // the next iteration's pending accumulator allocation-free.
             let next_pending = insert_pool.pop().unwrap_or_default();
-            let cmd_kind = if best_kind == 1 {
-                CopyKind::Backref {
-                    distance: best_match_dist,
-                }
-            } else {
-                CopyKind::Dict {
-                    word_idx: best_dict_word_idx,
-                    transform_id: best_dict_tr_id,
-                    emit_len: best_dict_emit_len,
-                }
-            };
-            let copy_len = if best_kind == 1 {
-                best_len as u32
-            } else {
-                best_dict_word_len as u32
-            };
-            // Mirror the ring update `plan_commands` will perform: a
-            // back-reference pushes its distance unless it equals the
-            // current last distance (short code 0, which does not push);
-            // dictionary references never push.
-            if best_kind == 1 {
-                let d = best_match_dist as i32;
-                if d != ring.nth_last(1) {
-                    ring.push(d);
-                }
-            }
             cmds.push(Command {
                 insert: core::mem::replace(&mut pending, next_pending),
-                copy_len,
-                kind: cmd_kind,
+                copy_len: best.copy_len,
+                kind: best.kind,
             });
             pos += best_len;
             misses = 0;
@@ -1430,6 +1429,74 @@ fn lz77_to_commands(
     } else {
         pending.clear();
         insert_pool.push(pending);
+    }
+}
+
+/// Bits a literal is taken to cost by the greedy parse's lazy matching:
+/// a copy one position later has to be worth this much more than the
+/// copy here to be preferred.
+const LAZY_LITERAL_COST: i64 = 3;
+/// Bucket candidates the lazy look-ahead tries (the newest).
+const LAZY_CANDIDATES: usize = 16;
+
+/// The match finder of the greedy parse.
+enum GreedyFinder<'a> {
+    Buckets(&'a mut BucketFinder),
+    Chains(&'a mut MatchFinder),
+}
+
+impl GreedyFinder<'_> {
+    #[inline]
+    fn insert(&mut self, data: &[u8], pos: usize) {
+        match self {
+            GreedyFinder::Buckets(b) => b.insert(data, pos),
+            GreedyFinder::Chains(m) => m.insert(data, pos),
+        }
+    }
+}
+
+/// A copy the greedy parse may take at some position.
+#[derive(Clone, Copy)]
+struct Candidate {
+    /// Input bytes covered.
+    len: usize,
+    /// The command's copy-length field (the word length for a dictionary
+    /// reference).
+    copy_len: u32,
+    kind: CopyKind,
+    /// [`Candidate::gain`].
+    gain: i64,
+}
+
+impl Candidate {
+    const NONE: Candidate = Candidate {
+        len: 0,
+        copy_len: 0,
+        kind: CopyKind::None,
+        gain: i64::MIN,
+    };
+
+    fn backref(len: usize, distance: u32, last: i32, is_repeat: bool) -> Self {
+        Candidate {
+            len,
+            copy_len: len as u32,
+            kind: CopyKind::Backref { distance },
+            gain: Self::gain(len, distance, last, is_repeat),
+        }
+    }
+
+    /// Approximate bits saved by a copy of `len` bytes at `distance`: a
+    /// covered byte is worth about 6 bits; a distance from the ring costs
+    /// a short code (≈2 bits for the last one, ≈5 for the others), any
+    /// other its symbol and extra bits (≈6 + log2).
+    fn gain(len: usize, distance: u32, last: i32, is_repeat: bool) -> i64 {
+        const VALUE_PER_BYTE: i64 = 6;
+        let dist_cost = if is_repeat {
+            if distance as i32 == last { 2 } else { 5 }
+        } else {
+            6 + (31 - distance.max(1).leading_zeros()) as i64
+        };
+        len as i64 * VALUE_PER_BYTE - dist_cost
     }
 }
 
