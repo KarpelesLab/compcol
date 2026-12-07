@@ -1294,7 +1294,7 @@ const PRICE_ONE: u32 = 1 << PRICE_SHIFT;
 /// without floating point (the crate is `no_std`).
 #[inline]
 fn log2_fp(x: u32) -> u32 {
-    let x = x | 1;
+    let x = x.max(1);
     let i = x.ilog2();
     // Fractional part: the PRICE_SHIFT mantissa bits below the leading 1,
     // which the shift puts at bit 31.
