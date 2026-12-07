@@ -20,6 +20,7 @@
 //! Structure cross-checked against libarchive (BSD); no code copied from
 //! RARLAB's unRAR or The Unarchiver.
 
+#[cfg(any(test, feature = "rar5"))]
 use alloc::vec::Vec;
 
 /// x86 call/jump filter, decode direction. Operates on a 16 MiB virtual
@@ -137,6 +138,7 @@ pub(crate) fn find_x86_opcode(buf: &[u8], from: usize, end: usize, also_e9: bool
 ///
 /// `channels == 0` is a caller error and leaves the buffer untouched
 /// (callers validate the channel count when parsing the declaration).
+#[cfg(any(test, feature = "rar5"))]
 pub(crate) fn delta_decode(channels: usize, data: &mut [u8]) {
     debug_assert!(channels >= 1);
     if channels == 0 || data.is_empty() {
@@ -160,11 +162,53 @@ pub(crate) fn delta_decode_into(channels: usize, src: &[u8], dst: &mut [u8]) {
     let (src, dst) = (&src[..len], &mut dst[..len]);
     match channels {
         0 => {}
-        1 => delta_rows::<1>(src, dst),
+        1 => delta_one(src, dst),
         2 => delta_rows::<2>(src, dst),
         3 => delta_rows::<3>(src, dst),
         4 => delta_rows::<4>(src, dst),
         _ => delta_wide(channels, src, dst),
+    }
+}
+
+/// Delta decode for a single channel: `dst` is the negated running sum of
+/// `src`, computed eight bytes at a time so that the only serial dependency
+/// is one add per word.
+///
+/// Each word's even and odd bytes go into 16-bit lanes as `256 - byte`
+/// (congruent to the negated byte mod 256). Multiplying by
+/// `0x0001_0001_0001_0001` leaves in lane `j` the sum of lanes `0..=j`; the
+/// even and odd sums then interleave into the prefix sum at every byte, and
+/// the carried total of the earlier words is added to every lane. No lane
+/// exceeds `4 · 256 + 3 · 256 + 255 < 2^16`, so lanes never carry into one
+/// another, and the low byte of each is the output byte.
+fn delta_one(src: &[u8], dst: &mut [u8]) {
+    const LO: u64 = 0x00FF_00FF_00FF_00FF;
+    const LANES: u64 = 0x0001_0001_0001_0001;
+    const BIAS: u64 = 0x0100 * LANES;
+    let len = src.len().min(dst.len());
+    let (src, dst) = (&src[..len], &mut dst[..len]);
+    let (src_words, src_tail) = src.as_chunks::<8>();
+    let (dst_words, dst_tail) = dst.as_chunks_mut::<8>();
+    // Negated sum of every byte so far; only its low byte matters. It grows
+    // by at most 2048 per word, so it cannot overflow.
+    let mut total: u64 = 0;
+    for (s, d) in src_words.iter().zip(dst_words.iter_mut()) {
+        let x = u64::from_le_bytes(*s);
+        let even = (BIAS - (x & LO)).wrapping_mul(LANES);
+        let odd = (BIAS - ((x >> 8) & LO)).wrapping_mul(LANES);
+        let both = even + odd;
+        let carry = (total & 0xFF) * LANES;
+        // Byte 2j sums even lanes 0..=j and odd lanes 0..j; byte 2j+1 sums
+        // the lanes 0..=j of both.
+        let at_even = even + (odd << 16) + carry;
+        let at_odd = both + carry;
+        *d = ((at_even & LO) | ((at_odd & LO) << 8)).to_le_bytes();
+        total += both >> 48;
+    }
+    let mut prev = total as u8;
+    for (d, &s) in dst_tail.iter_mut().zip(src_tail) {
+        prev = prev.wrapping_sub(s);
+        *d = prev;
     }
 }
 
@@ -323,6 +367,22 @@ mod tests {
         let mut data = vec![0u8, 0xFF, 0xFF];
         delta_decode(1, &mut data);
         assert_eq!(data, [0, 1, 2]);
+    }
+
+    #[test]
+    fn delta_single_channel_extreme_bytes() {
+        // Saturated inputs push the word-at-a-time lanes to their largest
+        // values.
+        for fill in [0x00u8, 0x01, 0x7F, 0x80, 0xFF] {
+            for len in [8usize, 15, 64, 1027] {
+                let src = vec![fill; len];
+                let mut want = src.clone();
+                delta_reference(1, &mut want);
+                let mut got = vec![0u8; len];
+                delta_decode_into(1, &src, &mut got);
+                assert_eq!(got, want, "fill {fill:#x} len {len}");
+            }
+        }
     }
 
     #[test]
