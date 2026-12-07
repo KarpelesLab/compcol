@@ -1190,24 +1190,27 @@ fn lz77_to_commands(
 ) {
     use encoder_lz77::{MAX_MATCH, MIN_MATCH};
     let payload = &data[start..];
-    let finder_params = level.finder;
+    let mut finder_params = level.finder;
+    // Blocks that are not text (machine code, binary data; see
+    // `mostly_text`) look for less: the hash chains of q0-3 are walked a
+    // quarter as far (the longest of more candidates is mostly a far copy
+    // that hardly pays), and the bucket finder of q4-8 tries the newer half
+    // of each bucket (they fill up with positions of a few common
+    // patterns, which seldom extend). The ELF sample comes out smaller,
+    // 10% faster at q1 and 4% at q6.
+    let text = mostly_text(payload);
+    let mut bucket_cands = usize::MAX;
+    if !text {
+        finder_params.max_chain = (finder_params.max_chain / 4).max(1);
+        bucket_cands = finder_params.bucket_ways / 2;
+    }
     // Disable dict-ref matching for inputs with very low literal
     // entropy (≤ 4 distinct bytes). On such inputs the literal
     // Huffman tree collapses to NSYM=1/2 (≤ 1 bit per literal) and
-    // any dict ref's IC+distance overhead is pure loss.
-    //
-    // We also disable it when the caller passed no dictionary index
-    // (low quality tier).
-    let text = mostly_text(payload);
-    let use_dict = dict_index.is_some() && has_distinct_bytes(payload, 5) && text;
-    // In blocks that are not text the buckets fill up with positions of
-    // a few common byte patterns, which seldom extend: only the newer half
-    // of each is tried (the ELF sample comes out the same size, 4% faster).
-    let bucket_cands = if text {
-        usize::MAX
-    } else {
-        finder_params.bucket_ways / 2
-    };
+    // any dict ref's IC+distance overhead is pure loss. Nor are words
+    // looked for in blocks that are not text, or when the caller passed
+    // no dictionary index (low quality tier).
+    let use_dict = dict_index.is_some() && text && has_distinct_bytes(payload, 5);
 
     // Pre-reserve enough capacity for a worst-case command-count
     // estimate (one per ~8 input bytes is generous for compressible
