@@ -135,7 +135,7 @@ impl DoubleFast {
         let mut sink = out.sink();
         // `cand` (taken from a table at position `at`) is usable when it is
         // behind `at` and within the window.
-        let in_window = |cand: usize, at: usize| at.wrapping_sub(cand).wrapping_sub(1) < max_dist;
+        let in_window = |cand: usize, at: usize| cand < at && at - cand <= max_dist;
         // The repeat offset `rp[0]` can be tried at `ip + 1` once
         // `ip >= rep_from`: it then stays inside the buffer, and it is never
         // tried if it reaches beyond the window.

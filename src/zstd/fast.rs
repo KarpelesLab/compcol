@@ -145,7 +145,7 @@ impl Fast {
         let mut r0_from = rep_from(rp[0]);
         // A table entry `c` read at position `p` is usable when it is behind
         // `p` and within the window.
-        let usable = |c: usize, p: usize| p.wrapping_sub(c).wrapping_sub(1) < max_dist;
+        let usable = |c: usize, p: usize| c < p && p - c <= max_dist;
         let table = &mut *self.table;
         let mut sink = out.sink();
 
