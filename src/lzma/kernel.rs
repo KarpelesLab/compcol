@@ -375,6 +375,12 @@ impl LzmaDec {
     /// Decode from `input` (from [`Self::in_pos`]) into `o` until one of
     /// the [`Stop`] conditions. On an error, `o.pos` still covers exactly
     /// the packets that were completed.
+    ///
+    /// Packets are decoded by one of two copies of the same code: while at
+    /// least [`FAST_IN`] input bytes and [`FAST_OUT`] bytes of output room
+    /// (and of the hard limit) are left, nothing a packet does can run out
+    /// of either, and the fast copy skips those checks; near the ends, the
+    /// checked copy decodes one packet at a time.
     #[inline(never)]
     pub fn run(&mut self, input: &[u8], o: &mut Out<'_>, lim: &Limits) -> Result<Stop, Error> {
         let mut hard_left = lim.hard_left;
@@ -407,8 +413,18 @@ impl LzmaDec {
         let dict_size = o.dict_size;
         let vfloor = o.vfloor;
         let pos_off = o.pos_off;
-
+        // Where the hard limit is reached.
+        let limit = pos.saturating_add(usize::try_from(hard_left).unwrap_or(usize::MAX));
         let in_len = input.len();
+        // The fast copy runs while `ip <= ip_fast && pos <= pos_fast`.
+        let fast = match (
+            in_len.checked_sub(FAST_IN),
+            end.min(limit).min(buf.len()).checked_sub(FAST_OUT),
+        ) {
+            (Some(i), Some(p)) => Some((i, p)),
+            _ => None,
+        };
+
         let mut ip = self.in_pos;
         let mut range = self.range;
         let mut code = self.code;
@@ -421,6 +437,26 @@ impl LzmaDec {
         let lit: &mut [u16] = &mut self.lit;
         let mut pending_lit = None;
         let mut pending_len = 0u32;
+
+        // The number of history bytes a match may reach back into.
+        macro_rules! valid {
+            () => {
+                pos.wrapping_sub(vfloor).min(dict_size)
+            };
+        }
+        // Index of the byte `dist1` back from `pos`.
+        macro_rules! back {
+            ($dist1:expr) => {{
+                let d1: usize = $dist1;
+                if d1 <= pos { pos - d1 } else { pos + ring - d1 }
+            }};
+        }
+        // The previous byte (the literal context).
+        let mut prev: u32 = if valid!() > 0 {
+            buf[back!(1)] as u32
+        } else {
+            0
+        };
 
         // One input byte; past the end of `input` a zero, the overrun
         // showing as `ip > in_len`.
@@ -472,22 +508,41 @@ impl LzmaDec {
                 bit
             }};
         }
-        // A packet cannot be completed: an overrun of the input takes
-        // precedence, as reading stopped there.
-        macro_rules! fail {
-            ($e:expr) => {
-                break Err(if ip > in_len {
-                    Error::UnexpectedEnd
-                } else {
-                    $e
-                })
-            };
+        // `bitsel!` with the probability's value `$pr` already loaded;
+        // the updated value is stored to `$slot`.
+        macro_rules! bitsel_p {
+            ($pr:expr, $slot:expr) => {{
+                normalize!();
+                let pr: u32 = $pr;
+                let bound = (range >> RC_BIT_MODEL_TOTAL_BITS) * pr;
+                let bit = (code >= bound) as u32;
+                let mask = bit.wrapping_neg();
+                range = (bound & !mask) | (range.wrapping_sub(bound) & mask);
+                code = code.wrapping_sub(bound & mask);
+                let up = pr + ((RC_BIT_MODEL_TOTAL - pr) >> RC_MOVE_BITS);
+                let down = pr - (pr >> RC_MOVE_BITS);
+                $slot = ((up & !mask) | (down & mask)) as u16;
+                bit
+            }};
         }
-        // Index of the byte `dist1` back from `pos`.
-        macro_rules! back {
-            ($dist1:expr) => {{
-                let d1: usize = $dist1;
-                if d1 <= pos { pos - d1 } else { pos + ring - d1 }
+        // A `$bits`-bit tree at `$arr[$base..]` (indices masked by
+        // `$mask`). Both children's probabilities are loaded while a bit is
+        // being decoded, so that the next bit does not wait for a load that
+        // depends on this one.
+        macro_rules! tree {
+            ($arr:expr, $base:expr, $mask:expr, $bits:expr) => {{
+                let arr = &mut $arr;
+                let base: usize = $base;
+                let mut i = 1usize;
+                let mut pr = arr[(base + 1) & $mask] as u32;
+                for _ in 0..$bits {
+                    let p0 = arr[(base + 2 * i) & $mask] as u32;
+                    let p1 = arr[(base + 2 * i + 1) & $mask] as u32;
+                    let b = bitsel_p!(pr, arr[(base + i) & $mask]) as usize;
+                    i = 2 * i + b;
+                    pr = if b != 0 { p1 } else { p0 };
+                }
+                i - (1 << $bits)
             }};
         }
         macro_rules! length {
@@ -495,29 +550,225 @@ impl LzmaDec {
                 let lp: &mut LenProbs = $lp;
                 let ps = $ps as usize;
                 if bit!(lp.choice) == 0 {
-                    let mut i = 1usize;
-                    for _ in 0..3 {
-                        i = (i << 1) | bitsel!(lp.low[(ps << 3 | i) & 127]) as usize;
-                    }
-                    (i - 8) as u32 + MATCH_LEN_MIN
+                    tree!(lp.low, ps << 3, 127, 3) as u32 + MATCH_LEN_MIN
                 } else if bit!(lp.choice2) == 0 {
-                    let mut i = 1usize;
-                    for _ in 0..3 {
-                        i = (i << 1) | bitsel!(lp.mid[(ps << 3 | i) & 127]) as usize;
-                    }
-                    (i - 8) as u32 + 8 + MATCH_LEN_MIN
+                    tree!(lp.mid, ps << 3, 127, 3) as u32 + 8 + MATCH_LEN_MIN
                 } else {
-                    let mut i = 1usize;
-                    for _ in 0..8 {
-                        i = (i << 1) | bitsel!(lp.high[i & 255]) as usize;
-                    }
-                    (i - 256) as u32 + 16 + MATCH_LEN_MIN
+                    tree!(lp.high, 0, 255, 8) as u32 + 16 + MATCH_LEN_MIN
                 }
             }};
         }
 
-        let result: Result<Stop, Error> = loop {
-            if hard_left == 0 && lim.stop_at_limit {
+        // One packet. `$fast`: the bounds of the fast copy hold, so input,
+        // room and hard limit cannot run out. A completed packet goes on
+        // with `continue $next`; anything else leaves the loop `$out`.
+        macro_rules! packet {
+            ($fast:expr, $next:lifetime, $out:lifetime) => {{
+                // A packet cannot be completed: an overrun of the input
+                // takes precedence, as reading stopped there.
+                macro_rules! fail {
+                    ($e:expr) => {
+                        break $out Err(if !$fast && ip > in_len {
+                            Error::UnexpectedEnd
+                        } else {
+                            $e
+                        })
+                    };
+                }
+                // The packet's bits are all read: was any of them missing?
+                macro_rules! check_input {
+                    () => {
+                        if !$fast && ip > in_len {
+                            break $out Err(Error::UnexpectedEnd);
+                        }
+                    };
+                }
+                // Write one byte (a literal or a short rep).
+                macro_rules! put {
+                    ($b:expr) => {{
+                        let b: u8 = $b;
+                        if !$fast && pos >= limit {
+                            fail!(Error::Corrupt);
+                        }
+                        if !$fast && pos >= end {
+                            pending_lit = Some(b);
+                            break $out Ok(Stop::Full);
+                        }
+                        buf[pos] = b;
+                        pos += 1;
+                        prev = b as u32;
+                        continue $next;
+                    }};
+                }
+
+                let ppos = pos.wrapping_add(pos_off) as u32;
+                let ps = (ppos & pb_mask) as usize;
+                let sp = (state << 4 | ps) & 255;
+
+                if bit!(p.is_match[sp]) == 0 {
+                    // ── literal ──
+                    let ctx = (((ppos & lp_mask) << lc) + (prev >> (8 - lc))) as usize;
+                    let base = ctx * LIT_CODER_SIZE;
+                    let Some(probs) = lit.get_mut(base..base + LIT_CODER_SIZE) else {
+                        fail!(Error::Corrupt);
+                    };
+                    let sym;
+                    if state < LIT_STATES {
+                        sym = tree!(*probs, 0, 0x3FF, 8) as u32 | 0x100;
+                    } else {
+                        if rep0 as usize >= valid!() {
+                            fail!(Error::Corrupt);
+                        }
+                        // Matched literal: while the bits agree with the
+                        // byte at rep0 (`offs` 0x100), the other half of
+                        // the probabilities is used. As in `tree!`, the
+                        // next probability is loaded for both outcomes.
+                        let mb0 = buf[back!(rep0 as usize + 1)] as u32;
+                        let mut s = 1u32;
+                        let mut offs = 0x100u32;
+                        let mut mbit = (mb0 << 1) & offs;
+                        let mut idx = (offs + mbit + s) as usize;
+                        let mut pr = probs[idx] as u32;
+                        for k in 2..=9u32 {
+                            let mb = mb0 << k;
+                            let offs0 = offs & !mbit;
+                            let offs1 = offs & mbit;
+                            let i0 = (offs0 + (mb & offs0) + 2 * s) as usize;
+                            let i1 = (offs1 + (mb & offs1) + 2 * s + 1) as usize;
+                            let p0 = probs[i0.min(LIT_CODER_SIZE - 1)] as u32;
+                            let p1 = probs[i1.min(LIT_CODER_SIZE - 1)] as u32;
+                            let b = bitsel_p!(pr, probs[idx]);
+                            s = 2 * s + b;
+                            offs = if b != 0 { offs1 } else { offs0 };
+                            mbit = mb & offs;
+                            idx = if b != 0 { i1 } else { i0 };
+                            pr = if b != 0 { p1 } else { p0 };
+                        }
+                        sym = s;
+                    }
+                    state = NEXT_LIT[state & 15] as usize;
+                    check_input!();
+                    put!(sym as u8);
+                }
+
+                // ── match family ──
+                let len;
+                if bit!(p.is_rep[state & 15]) != 0 {
+                    if bit!(p.is_rep0[state & 15]) == 0 {
+                        if bit!(p.is_rep0_long[sp]) == 0 {
+                            // Short rep: one byte from distance rep0.
+                            if rep0 as usize >= valid!() {
+                                fail!(Error::Corrupt);
+                            }
+                            state = if state < LIT_STATES { 9 } else { 11 };
+                            check_input!();
+                            put!(buf[back!(rep0 as usize + 1)]);
+                        }
+                    } else {
+                        let d;
+                        if bit!(p.is_rep1[state & 15]) == 0 {
+                            d = rep1;
+                        } else {
+                            if bit!(p.is_rep2[state & 15]) == 0 {
+                                d = rep2;
+                            } else {
+                                d = rep3;
+                                rep3 = rep2;
+                            }
+                            rep2 = rep1;
+                        }
+                        rep1 = rep0;
+                        rep0 = d;
+                    }
+                    len = length!(&mut p.rep_len, ps);
+                    state = if state < LIT_STATES { 8 } else { 11 };
+                } else {
+                    len = length!(&mut p.len, ps);
+                    // Distance.
+                    let ls = ((len - MATCH_LEN_MIN).min(3) as usize) << 6;
+                    let slot = tree!(p.dist_slot, ls, 255, 6) as u32;
+                    let dist = if slot < DIST_MODEL_START {
+                        slot
+                    } else {
+                        let nd = (slot >> 1) - 1;
+                        let base = (2 | (slot & 1)) << nd;
+                        if slot < DIST_MODEL_END {
+                            // Reverse bit tree; `i` runs from `base + 1`
+                            // and the distance bits accumulate inside it.
+                            let mut i = base as usize + 1;
+                            let mut m = 1usize;
+                            for _ in 0..nd {
+                                let b = bitsel!(p.dist_special[i & 127]) as usize;
+                                m <<= 1;
+                                // b = 0: i += m_old; b = 1: i += m_new.
+                                i += m >> (1 - b);
+                            }
+                            (i - m) as u32
+                        } else {
+                            // Direct bits, MSB first, then the 4 align
+                            // bits in reverse.
+                            let mut direct = 0u32;
+                            for _ in 0..nd - ALIGN_BITS {
+                                normalize!();
+                                range >>= 1;
+                                let t = code.wrapping_sub(range);
+                                let mask = (t as i32 >> 31) as u32;
+                                code = (code & mask) | (t & !mask);
+                                direct = (direct << 1) | (!mask & 1);
+                            }
+                            let mut i = 1usize;
+                            let mut a = 0u32;
+                            for k in 0..ALIGN_BITS {
+                                let b = bitsel!(p.dist_align[i & 15]);
+                                i = (i << 1) | b as usize;
+                                a |= b << k;
+                            }
+                            base.wrapping_add(direct << ALIGN_BITS).wrapping_add(a)
+                        }
+                    };
+                    if dist == 0xFFFF_FFFF {
+                        check_input!();
+                        if !lim.marker_ok || (lim.exact_end && pos != limit) {
+                            fail!(Error::Corrupt);
+                        }
+                        break $out Ok(Stop::Marker);
+                    }
+                    rep3 = rep2;
+                    rep2 = rep1;
+                    rep1 = rep0;
+                    rep0 = dist;
+                    state = if state < LIT_STATES { 7 } else { 10 };
+                }
+                check_input!();
+                if rep0 as usize >= valid!() || (!$fast && len as usize > limit - pos) {
+                    fail!(Error::Corrupt);
+                }
+                let len = len as usize;
+                let dist1 = rep0 as usize + 1;
+                if $fast {
+                    copy_fast(buf, pos, dist1, len, ring);
+                    pos += len;
+                } else {
+                    let n = len.min(end - pos);
+                    copy_match(buf, pos, dist1, n, ring);
+                    pos += n;
+                    if n < len {
+                        pending_len = (len - n) as u32;
+                        break $out Ok(Stop::Full);
+                    }
+                }
+                prev = buf[pos - 1] as u32;
+                continue $next;
+            }};
+        }
+
+        let result: Result<Stop, Error> = 'run: loop {
+            if let Some((ip_fast, pos_fast)) = fast {
+                'fast: while ip <= ip_fast && pos <= pos_fast {
+                    packet!(true, 'fast, 'run);
+                }
+            }
+            if pos >= limit && lim.stop_at_limit {
                 break Ok(Stop::Limit);
             }
             if in_len.saturating_sub(ip) < lim.margin {
@@ -526,177 +777,7 @@ impl LzmaDec {
             if pos >= end && !lim.decode_when_full {
                 break Ok(Stop::Full);
             }
-            let ppos = pos.wrapping_add(pos_off) as u32;
-            let ps = (ppos & pb_mask) as usize;
-            let valid = pos.wrapping_sub(vfloor).min(dict_size);
-            let sp = (state << 4 | ps) & 255;
-
-            if bit!(p.is_match[sp]) == 0 {
-                // ── literal ──
-                let prev = if valid > 0 { buf[back!(1)] as u32 } else { 0 };
-                let ctx = (((ppos & lp_mask) << lc) + (prev >> (8 - lc))) as usize;
-                let base = ctx * LIT_CODER_SIZE;
-                let Some(probs) = lit.get_mut(base..base + LIT_CODER_SIZE) else {
-                    fail!(Error::Corrupt);
-                };
-                let mut sym = 1u32;
-                if state < LIT_STATES {
-                    for _ in 0..8 {
-                        sym = (sym << 1) | bitsel!(probs[sym as usize]);
-                    }
-                } else {
-                    if rep0 as usize >= valid {
-                        fail!(Error::Corrupt);
-                    }
-                    let mut mb = buf[back!(rep0 as usize + 1)] as u32;
-                    let mut offs = 0x100u32;
-                    for _ in 0..8 {
-                        mb <<= 1;
-                        let mbit = mb & offs;
-                        let b = bitsel!(probs[(offs + mbit + sym) as usize]);
-                        sym = (sym << 1) | b;
-                        offs &= !(mbit ^ b.wrapping_neg());
-                    }
-                }
-                state = NEXT_LIT[state & 15] as usize;
-                if ip > in_len {
-                    fail!(Error::UnexpectedEnd);
-                }
-                if hard_left == 0 {
-                    fail!(Error::Corrupt);
-                }
-                let b = sym as u8;
-                if pos >= end {
-                    pending_lit = Some(b);
-                    break Ok(Stop::Full);
-                }
-                buf[pos] = b;
-                pos += 1;
-                hard_left -= 1;
-                continue;
-            }
-
-            // ── match family ──
-            let len;
-            if bit!(p.is_rep[state & 15]) != 0 {
-                if bit!(p.is_rep0[state & 15]) == 0 {
-                    if bit!(p.is_rep0_long[sp]) == 0 {
-                        // Short rep: one byte from distance rep0.
-                        if rep0 as usize >= valid {
-                            fail!(Error::Corrupt);
-                        }
-                        state = if state < LIT_STATES { 9 } else { 11 };
-                        if ip > in_len {
-                            fail!(Error::UnexpectedEnd);
-                        }
-                        if hard_left == 0 {
-                            fail!(Error::Corrupt);
-                        }
-                        let b = buf[back!(rep0 as usize + 1)];
-                        if pos >= end {
-                            pending_lit = Some(b);
-                            break Ok(Stop::Full);
-                        }
-                        buf[pos] = b;
-                        pos += 1;
-                        hard_left -= 1;
-                        continue;
-                    }
-                } else {
-                    let d;
-                    if bit!(p.is_rep1[state & 15]) == 0 {
-                        d = rep1;
-                    } else {
-                        if bit!(p.is_rep2[state & 15]) == 0 {
-                            d = rep2;
-                        } else {
-                            d = rep3;
-                            rep3 = rep2;
-                        }
-                        rep2 = rep1;
-                    }
-                    rep1 = rep0;
-                    rep0 = d;
-                }
-                len = length!(&mut p.rep_len, ps);
-                state = if state < LIT_STATES { 8 } else { 11 };
-            } else {
-                len = length!(&mut p.len, ps);
-                // Distance.
-                let ls = ((len - MATCH_LEN_MIN).min(3) as usize) << 6;
-                let mut slot = 1usize;
-                for _ in 0..6 {
-                    slot = (slot << 1) | bitsel!(p.dist_slot[(ls | slot) & 255]) as usize;
-                }
-                let slot = (slot - 64) as u32;
-                let dist = if slot < DIST_MODEL_START {
-                    slot
-                } else {
-                    let nd = (slot >> 1) - 1;
-                    let base = (2 | (slot & 1)) << nd;
-                    if slot < DIST_MODEL_END {
-                        // Reverse bit tree; `i` runs from `base + 1` and
-                        // the distance bits accumulate inside it.
-                        let mut i = base as usize + 1;
-                        let mut m = 1usize;
-                        for _ in 0..nd {
-                            let b = bit!(p.dist_special[i & 127]) as usize;
-                            m <<= 1;
-                            i += m >> (1 - b);
-                            // b = 0: i += m_old; b = 1: i += m_new.
-                        }
-                        (i - m) as u32
-                    } else {
-                        // Direct bits, MSB first, then the 4 align bits
-                        // in reverse.
-                        let mut direct = 0u32;
-                        for _ in 0..nd - ALIGN_BITS {
-                            normalize!();
-                            range >>= 1;
-                            let t = code.wrapping_sub(range);
-                            let mask = (t as i32 >> 31) as u32;
-                            code = (code & mask) | (t & !mask);
-                            direct = (direct << 1) | (!mask & 1);
-                        }
-                        let mut i = 1usize;
-                        let mut a = 0u32;
-                        for k in 0..ALIGN_BITS {
-                            let b = bitsel!(p.dist_align[i & 15]);
-                            i = (i << 1) | b as usize;
-                            a |= b << k;
-                        }
-                        base.wrapping_add(direct << ALIGN_BITS).wrapping_add(a)
-                    }
-                };
-                if dist == 0xFFFF_FFFF {
-                    if ip > in_len {
-                        fail!(Error::UnexpectedEnd);
-                    }
-                    if !lim.marker_ok || (lim.exact_end && hard_left != 0) {
-                        fail!(Error::Corrupt);
-                    }
-                    break Ok(Stop::Marker);
-                }
-                rep3 = rep2;
-                rep2 = rep1;
-                rep1 = rep0;
-                rep0 = dist;
-                state = if state < LIT_STATES { 7 } else { 10 };
-            }
-            if ip > in_len {
-                fail!(Error::UnexpectedEnd);
-            }
-            if rep0 as usize >= valid || len as u64 > hard_left {
-                fail!(Error::Corrupt);
-            }
-            let n = (len as usize).min(end - pos);
-            copy_match(buf, pos, rep0 as usize + 1, n, ring);
-            pos += n;
-            hard_left -= n as u64;
-            if n < len as usize {
-                pending_len = len - n as u32;
-                break Ok(Stop::Full);
-            }
+            packet!(false, 'run, 'run);
         };
 
         o.pos = pos;
@@ -715,9 +796,43 @@ impl LzmaDec {
     }
 }
 
+/// Input bytes the fast copy of the packet code needs left unread: more
+/// than one packet can read (21, see `IN_REQUIRED` of the LZMA2 decoder).
+const FAST_IN: usize = 24;
+
+/// Output room (and hard limit) the fast copy needs: the longest match
+/// plus the overrun of [`copy_fast`].
+const FAST_OUT: usize = MAX_MATCH_LEN + 16;
+
+/// [`copy_match`] for the fast copy of the packet code: `n` is at most
+/// [`MAX_MATCH_LEN`] and at least 16 more bytes of `buf` follow the match,
+/// dead ones that may be scribbled over.
+#[inline(always)]
+fn copy_fast(buf: &mut [u8], pos: usize, dist1: usize, n: usize, ring: usize) {
+    if dist1 >= 16 && dist1 <= pos {
+        let src = pos - dist1;
+        if n <= 16 {
+            let mut t = [0u8; 16];
+            t.copy_from_slice(&buf[src..src + 16]);
+            buf[pos..pos + 16].copy_from_slice(&t);
+            return;
+        }
+        // Each 16-byte step reads bytes already final.
+        let mut i = 0;
+        while i < n {
+            let mut t = [0u8; 16];
+            t.copy_from_slice(&buf[src + i..src + i + 16]);
+            buf[pos + i..pos + i + 16].copy_from_slice(&t);
+            i += 16;
+        }
+        return;
+    }
+    copy_match(buf, pos, dist1, n, ring);
+}
+
 /// Copy `n` bytes of a match `dist1` bytes back to `buf[pos..]`, where
 /// `dist1` is valid (see [`Out`]) and `pos + n` within the run's end.
-#[inline(always)]
+#[inline(never)]
 fn copy_match(buf: &mut [u8], pos: usize, dist1: usize, n: usize, ring: usize) {
     if n == 0 {
         return;
