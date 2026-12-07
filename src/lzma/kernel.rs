@@ -550,8 +550,9 @@ impl LzmaDec {
                 let mut i = 1usize;
                 let mut pr = t[1] as u32;
                 for _ in 1..$bits {
-                    let p0 = t[2 * i] as u32;
-                    let p1 = t[2 * i + 1] as u32;
+                    let c = 2 * i;
+                    let p0 = t[c] as u32;
+                    let p1 = t[c | 1] as u32;
                     let z = bitsel_p!(pr, t[i]);
                     i = 2 * i + 1 - z as usize;
                     pr = sel(z, p0, p1);
@@ -742,8 +743,9 @@ impl LzmaDec {
                             let mut a = 0u32;
                             let mut pr = da[1] as u32;
                             for k in 0..ALIGN_BITS - 1 {
-                                let p0 = da[2 * i] as u32;
-                                let p1 = da[2 * i + 1] as u32;
+                                let c = 2 * i;
+                                let p0 = da[c] as u32;
+                                let p1 = da[c | 1] as u32;
                                 let z = bitsel_p!(pr, da[i]);
                                 i = 2 * i + 1 - z as usize;
                                 pr = sel(z, p0, p1);
