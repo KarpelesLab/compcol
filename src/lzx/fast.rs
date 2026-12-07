@@ -276,7 +276,7 @@ pub(crate) fn decode_run(
 /// Copy a match of `len` bytes from `dist` back to `buf[f..]`, as a
 /// forward byte-by-byte copy would. Bytes before the run's start `f0` are
 /// also in the window, up to `window[wpos0]` exclusive.
-#[inline(never)]
+#[inline(always)]
 fn copy_match(
     buf: &mut [u8],
     f: usize,
@@ -288,8 +288,22 @@ fn copy_match(
 ) {
     if dist <= f {
         copy_within_out(buf, f, dist, len);
-        return;
+    } else {
+        copy_from_history(buf, f, dist, len, win, wpos0, f0);
     }
+}
+
+/// [`copy_match`] for a match that starts before `buf[..f]`.
+#[inline(never)]
+fn copy_from_history(
+    buf: &mut [u8],
+    f: usize,
+    dist: usize,
+    len: usize,
+    win: &[u8],
+    wpos0: usize,
+    f0: usize,
+) {
     // Starts before the frame: in the window, `back` bytes before the
     // run's first window byte (`back <= dist <= win.len()`).
     let win_size = win.len();

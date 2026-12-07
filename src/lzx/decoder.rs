@@ -1616,19 +1616,15 @@ fn apply_e8_to_frame(ctx: &mut RunCtx) {
 
     let filesize = ctx.intel_filesize as i64;
     let scan_end = frame_size - 10;
+    let buf: &mut [u8] = &mut ctx.frame_buf;
     let mut i = 0usize;
-    while i < scan_end {
-        if ctx.frame_buf[i] != 0xE8 {
-            i += 1;
-            continue;
+    loop {
+        i = find_e8(buf, i, scan_end);
+        if i >= scan_end {
+            break;
         }
         let curpos = frame_start + i as i64; // position of the 0xE8 byte
-        let abs = i32::from_le_bytes([
-            ctx.frame_buf[i + 1],
-            ctx.frame_buf[i + 2],
-            ctx.frame_buf[i + 3],
-            ctx.frame_buf[i + 4],
-        ]) as i64;
+        let abs = i32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]) as i64;
         // Decoding rule: if (-curpos <= abs < filesize), rewrite
         //   new = abs - curpos    if abs >= 0
         //   new = abs + filesize  if abs <  0
@@ -1639,13 +1635,69 @@ fn apply_e8_to_frame(ctx: &mut RunCtx) {
             } else {
                 abs + filesize
             };
-            let bytes = (new as i32).to_le_bytes();
-            ctx.frame_buf[i + 1] = bytes[0];
-            ctx.frame_buf[i + 2] = bytes[1];
-            ctx.frame_buf[i + 3] = bytes[2];
-            ctx.frame_buf[i + 4] = bytes[3];
+            buf[i + 1..i + 5].copy_from_slice(&(new as i32).to_le_bytes());
         }
         // Skip the 4 bytes we just inspected to avoid overlapping rewrites.
         i += 5;
+    }
+}
+
+/// Index of the first 0xE8 byte in `buf[from..end]`, or `end` (or more)
+/// if there is none. Looks at eight bytes at a time: a byte of `x ^ E8…`
+/// is zero exactly where `x` holds 0xE8, and the lowest flagged byte of
+/// the usual has-zero-byte test is always a true zero (false positives
+/// only occur above a true one). `end + 8 <= buf.len()` is not needed:
+/// the last partial word is scanned bytewise.
+#[inline]
+fn find_e8(buf: &[u8], from: usize, end: usize) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let mut i = from;
+    while i + 8 <= end {
+        let mut w = [0u8; 8];
+        w.copy_from_slice(&buf[i..i + 8]);
+        let x = u64::from_le_bytes(w) ^ (0xE8 * ONES);
+        let hit = x.wrapping_sub(ONES) & !x & HIGHS;
+        if hit != 0 {
+            return i + (hit.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    while i < end {
+        if buf[i] == 0xE8 {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+
+#[cfg(test)]
+mod tests {
+    use super::find_e8;
+
+    #[test]
+    fn find_e8_matches_a_bytewise_scan() {
+        let mut s = 0x1234_5678u32;
+        let mut buf = [0u8; 64];
+        for round in 0..2000 {
+            for b in buf.iter_mut() {
+                s = s.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+                // Mostly bytes near 0xE8 (0xE7, 0xE9, 0x68, …) to stress
+                // the borrow-propagation false positives.
+                *b = match (s >> 16) % 8 {
+                    0 => 0xE8,
+                    1 => 0xE7,
+                    2 => 0xE9,
+                    3 => 0x68,
+                    4 => 0x00,
+                    _ => (s >> 24) as u8,
+                };
+            }
+            let from = round % 13;
+            let end = 64 - round % 7;
+            let want = (from..end).find(|&i| buf[i] == 0xE8).unwrap_or(end);
+            assert_eq!(find_e8(&buf, from, end), want);
+        }
     }
 }
