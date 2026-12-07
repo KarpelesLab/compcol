@@ -123,6 +123,7 @@ impl DoubleFast {
         let mut ip = start;
         // The repeat offsets live in a local for the loop.
         let mut rp = *reps;
+        let mut sink = out.sink();
         // `cand` (taken from a table at position `at`) is usable when it is
         // behind `at` and within the window.
         let in_window = |cand: usize, at: usize| at.wrapping_sub(cand).wrapping_sub(1) < max_dist;
@@ -187,7 +188,7 @@ impl DoubleFast {
 
             let ll = mstart - anchor;
             let offset_value = assign_offset(dist as u32, ll as u32, &mut rp);
-            out.push(buf, anchor, ll, mlen, offset_value);
+            sink.push(buf, anchor, ll, mlen, offset_value);
             ip = mstart + mlen;
             anchor = ip;
 
@@ -210,13 +211,15 @@ impl DoubleFast {
                     let max = (n - ip).min(MAX_MATCH);
                     let l = (4 + extend(buf, ip - r1 + 4, ip + 4)).min(max);
                     let offset_value = assign_offset(r1 as u32, 0, &mut rp);
-                    out.push(buf, ip, 0, l, offset_value);
+                    sink.push(buf, ip, 0, l, offset_value);
                     self.insert(buf, ip);
                     ip += l;
                     anchor = ip;
                 }
             }
         }
+        let counts = sink.finish();
+        out.commit(counts);
         *reps = rp;
         anchor
     }

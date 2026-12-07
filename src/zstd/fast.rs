@@ -73,11 +73,6 @@ impl Fast {
         }
     }
 
-    #[inline(always)]
-    fn insert(&mut self, buf: &[u8], p: usize) {
-        self.table[hash6(read8(buf, p))] = p as u32;
-    }
-
     /// Parse `buf[start..]` (with `buf[..start]` as match history) into
     /// sequences and literals appended to `out`, updating the repeat offsets
     /// `reps` as the decoder will. No match reaches back more than
@@ -93,14 +88,37 @@ impl Fast {
         max_dist: usize,
         out: &mut SeqStore,
     ) -> usize {
+        if accel == 0 {
+            self.parse_with::<false>(buf, start, reps, 0, max_dist, out)
+        } else {
+            self.parse_with::<true>(buf, start, reps, accel, max_dist, out)
+        }
+    }
+
+    /// [`Self::parse`], specialised on whether there is an acceleration.
+    ///
+    /// After a miss the search moves on by a stride of `1 + run / 256`
+    /// bytes, times `1 + accel` at the negative levels, `run` being the
+    /// length of the current literal run: one byte at a time inside text at
+    /// level 1, and in growing strides across incompressible stretches.
+    /// Level 1 probes two positions a stride apart per step (so the two
+    /// table lookups overlap), the negative levels one.
+    #[inline(always)]
+    fn parse_with<const ACCEL: bool>(
+        &mut self,
+        buf: &[u8],
+        start: usize,
+        reps: &mut [u32; 3],
+        accel: usize,
+        max_dist: usize,
+        out: &mut SeqStore,
+    ) -> usize {
         let n = buf.len();
         if n < 16 || start > n - 16 {
             return start;
         }
-        // Stride after a miss is `(1 + run / 256) * step1`, `run` being the
-        // length of the current literal run.
         let step1 = 1 + accel;
-        // Every probe reads 8 bytes at `ip` (and 4 at `ip + 1`).
+        // A probe reads 8 bytes.
         let ilimit = n - 8;
         let mut anchor = start;
         let mut ip = start;
@@ -113,83 +131,153 @@ impl Fast {
             if r <= max_dist { r - 1 } else { usize::MAX }
         };
         let mut r0_from = rep_from(rp[0]);
+        // A table entry `c` read at position `p` is usable when it is behind
+        // `p` and within the window.
+        let usable = |c: usize, p: usize| p.wrapping_sub(c).wrapping_sub(1) < max_dist;
+        let table = &mut *self.table;
+        let mut sink = out.sink();
 
-        while ip < ilimit {
-            let v = read8(buf, ip);
-            let h = hash6(v);
-            let cand = self.table[h] as usize;
-            self.table[h] = ip as u32;
-
-            let r0 = rp[0] as usize;
-            let mstart;
-            if ip >= r0_from && read4(buf, ip + 1) == read4(buf, ip + 1 - r0) {
-                // The literal run is non-empty, so this codes as repeat 1
-                // and leaves the offsets as they are.
-                let m = ip + 1;
-                let len = (4 + extend(buf, m - r0 + 4, m + 4)).min(MAX_MATCH);
-                out.push(buf, anchor, m - anchor, len, 1);
-                mstart = m;
-                ip = m + len;
-            } else if ip.wrapping_sub(cand).wrapping_sub(1) < max_dist
-                && read4(buf, cand) == v as u32
-            {
-                let mut len = 4 + extend(buf, cand + 4, ip + 4);
-                let (mut s, mut c) = (ip, cand);
-                while accel == 0 && s > anchor && c > 0 && buf[s - 1] == buf[c - 1] {
-                    s -= 1;
-                    c -= 1;
-                    len += 1;
+        'search: loop {
+            // The match's position and its source: the repeat offset at
+            // `ip + 1` (which then codes as repeat 1, the literal run being
+            // non-empty), else the table's candidate(s).
+            let (mut p, mut c) = if ACCEL {
+                // One position per step.
+                let stride = (1 + ((ip - anchor) >> 8)) * step1;
+                if ip >= ilimit {
+                    break;
                 }
-                let len = len.min(MAX_MATCH);
-                let ll = s - anchor;
-                let offset_value = assign_offset((ip - cand) as u32, ll as u32, &mut rp);
-                out.push(buf, anchor, ll, len, offset_value);
-                mstart = s;
-                ip = s + len;
-                r0_from = rep_from(rp[0]);
+                let v0 = read8(buf, ip);
+                let h0 = hash6(v0);
+                let c0 = table[h0] as usize;
+                table[h0] = ip as u32;
+                if ip >= r0_from && read4(buf, ip + 1 - rp[0] as usize) == (v0 >> 8) as u32 {
+                    (ip + 1, ip + 1 - rp[0] as usize)
+                } else if usable(c0, ip) && read4(buf, c0) == v0 as u32 {
+                    (ip, c0)
+                } else {
+                    ip += stride;
+                    continue;
+                }
             } else {
-                ip += (1 + ((ip - anchor) >> 8)) * step1;
-                continue;
-            }
-            anchor = ip;
-            if ip >= ilimit {
-                break;
-            }
-            // Index a position near the start of the match and one just
-            // before its end, so the next repetition of this stretch is found.
-            self.insert(buf, mstart + 2);
-            self.insert(buf, ip - 2);
+                // Two positions, `ip` and `ip1`, per step: both table slots
+                // are read before either candidate is checked, so the two
+                // lookups overlap.
+                let stride = 1 + ((ip - anchor) >> 8);
+                let ip1 = ip + stride;
+                if ip1 >= ilimit {
+                    break;
+                }
+                let v0 = read8(buf, ip);
+                let v1 = read8(buf, ip1);
+                let h0 = hash6(v0);
+                let h1 = hash6(v1);
+                let c0 = table[h0] as usize;
+                table[h0] = ip as u32;
+                let c1 = table[h1] as usize;
+                table[h1] = ip1 as u32;
+                if ip >= r0_from && read4(buf, ip + 1 - rp[0] as usize) == (v0 >> 8) as u32 {
+                    (ip + 1, ip + 1 - rp[0] as usize)
+                } else if usable(c0, ip) && read4(buf, c0) == v0 as u32 {
+                    (ip, c0)
+                } else if usable(c1, ip1) && read4(buf, c1) == v1 as u32 {
+                    (ip1, c1)
+                } else {
+                    ip += 2 * stride;
+                    continue;
+                }
+            };
 
-            // Immediate repeat with the second offset (literal run 0, so it
-            // codes as repeat 1 and swaps the first two offsets).
             loop {
+                let mut len = 4 + extend(buf, c + 4, p + 4);
+                // Grow the match backwards over the pending literals (not at
+                // the negative levels, whose ratio is meant to fall steadily
+                // with the acceleration).
+                let back = if !ACCEL {
+                    extend_back(buf, p, c, (p - anchor).min(c))
+                } else {
+                    0
+                };
+                len = (len + back).min(MAX_MATCH);
+                let s = p - back;
+                let ll = s - anchor;
+                let offset_value = assign_offset((p - c) as u32, ll as u32, &mut rp);
+                sink.push(buf, anchor, ll, len, offset_value);
+                ip = s + len;
+                anchor = ip;
+                if ip >= ilimit {
+                    break 'search;
+                }
+                // Index a position near the start of the match and one just
+                // before its end, so the next repetition of this stretch is
+                // found.
+                table[hash6(read8(buf, s + 2))] = (s + 2) as u32;
+                table[hash6(read8(buf, ip - 2))] = (ip - 2) as u32;
+
+                // An immediate repeat with the second offset (literal run
+                // 0, so it codes as repeat 1 and swaps the first two
+                // offsets) is taken straight away.
                 let r1 = rp[1] as usize;
                 if r1 > ip || r1 > max_dist || read4(buf, ip) != read4(buf, ip - r1) {
                     break;
                 }
-                let len = (4 + extend(buf, ip - r1 + 4, ip + 4)).min(MAX_MATCH);
-                rp.swap(0, 1);
-                out.push(buf, ip, 0, len, 1);
-                self.insert(buf, ip);
-                ip += len;
-                anchor = ip;
-                r0_from = rep_from(rp[0]);
-                if ip >= ilimit {
-                    break;
-                }
+                p = ip;
+                c = ip - r1;
             }
+            r0_from = rep_from(rp[0]);
         }
+        let counts = sink.finish();
+        out.commit(counts);
         *reps = rp;
         anchor
     }
 }
 
+/// How many bytes before `b` agree with those before `a` (`a < b`), up to
+/// `max`.
+///
+/// The first eight bytes are compared as one word and the count taken from
+/// where they first differ, so the usual outcome (no or a few bytes) costs
+/// no branch on the data.
+#[inline(always)]
+fn extend_back(buf: &[u8], b: usize, a: usize, max: usize) -> usize {
+    if a >= 8 {
+        // The highest byte of each word is the one just before `a` / `b`.
+        let x = read8(buf, a - 8) ^ read8(buf, b - 8);
+        let k = (x.leading_zeros() / 8) as usize;
+        if k < 8 || max <= 8 {
+            return k.min(max);
+        }
+    }
+    let mut k = 0;
+    while k < max && buf[b - k - 1] == buf[a - k - 1] {
+        k += 1;
+    }
+    k
+}
+
 /// Length of the common run of `buf[a..]` and `buf[b..]` (`a < b`), up to
 /// the end of the buffer.
+///
+/// The first sixteen bytes are compared as two words whose results are
+/// combined without a branch, so matches shorter than that (most of them)
+/// cost one predictable branch.
 #[inline(always)]
 pub(crate) fn extend(buf: &[u8], mut a: usize, mut b: usize) -> usize {
     let n = buf.len();
     let from = b;
+    if b + 16 <= n {
+        let x0 = read8(buf, a) ^ read8(buf, b);
+        let x1 = read8(buf, a + 8) ^ read8(buf, b + 8);
+        let l0 = (x0.trailing_zeros() / 8) as usize;
+        let l1 = (x1.trailing_zeros() / 8) as usize;
+        let l = if l0 < 8 { l0 } else { 8 + l1 };
+        if l < 16 {
+            return l;
+        }
+        a += 16;
+        b += 16;
+    }
     while b + 8 <= n {
         let x = read8(buf, a) ^ read8(buf, b);
         if x != 0 {

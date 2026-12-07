@@ -196,6 +196,26 @@ impl FseEncoder {
         (self.state_table[idx % MAX_TABLE], bits, nb_bits_out)
     }
 
+    /// First state for `symbol` in the encoder's own form, offset by the
+    /// table size (`[table_size, 2 * table_size)`), for [`Self::step_hi`].
+    #[inline]
+    pub fn init_state_hi(&self, symbol: usize) -> u32 {
+        u32::from(self.init_state(symbol)) + (1 << self.accuracy_log)
+    }
+
+    /// [`Self::step`] on a state offset by the table size (as
+    /// [`Self::init_state_hi`] gives it): `(new_state, bits, bit_count)`,
+    /// the new state offset the same way. Only the low `bit_count` bits of
+    /// `bits` are to be written; the ones above are not cleared.
+    #[inline(always)]
+    pub fn step_hi(&self, state: u32, symbol: usize) -> (u32, u64, u32) {
+        let tt = self.symbol_tt[symbol % MAX_SYMBOLS];
+        let nb_bits_out = state.wrapping_add(tt.delta_nb_bits as u32) >> 16;
+        let idx = (state >> nb_bits_out).wrapping_add(tt.delta_find_state as u32) as usize;
+        let next = u32::from(self.state_table[idx % MAX_TABLE]) + (1 << self.accuracy_log);
+        (next, u64::from(state), nb_bits_out)
+    }
+
     /// Write out the final state as `accuracy_log` bits. The decoder will
     /// read these bits first via `FseState::init`.
     pub fn write_final_state(&self, state: u16, writer: &mut RevBitWriter) {

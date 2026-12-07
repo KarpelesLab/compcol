@@ -52,6 +52,60 @@ const LL_CODE: [u8; 64] = small_codes::<64>(&LL_BASE, 0);
 /// `36 + floor(log2(value - 3))`.
 const ML_CODE: [u8; 128] = small_codes::<128>(&ML_BASE, 3);
 
+/// Extra-bit counts by code, padded to 64 entries so a masked index needs no
+/// bounds check.
+const fn pad64(src: &[u8]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let mut i = 0;
+    while i < src.len() {
+        out[i] = src[i];
+        i += 1;
+    }
+    out
+}
+/// Literal-length extra-bit counts, indexed by code (`< 64`).
+pub(crate) const LL_BITS: [u8; 64] = pad64(&LL_EXTRA);
+/// Match-length extra-bit counts, indexed by code (`< 64`).
+pub(crate) const ML_BITS: [u8; 64] = pad64(&ML_EXTRA);
+
+/// `BIT_MASK[n]` keeps the low `n` bits (`n < 64`).
+pub(crate) const BIT_MASK: [u64; 64] = {
+    let mut m = [0u64; 64];
+    let mut i = 0;
+    while i < 64 {
+        m[i] = (1u64 << i) - 1;
+        i += 1;
+    }
+    m
+};
+
+/// Literal-length code of `value`, for the sequence encoder's hot loop.
+///
+/// Every code's baseline is a multiple of `1 << LL_BITS[code]`, so the
+/// extra bits of `value` are just its low `LL_BITS[code]` bits.
+#[inline(always)]
+pub(crate) fn ll_code_fast(value: u32) -> u32 {
+    let big = 19 + (value | 1).ilog2();
+    if value < 64 {
+        u32::from(LL_CODE[value as usize % 64])
+    } else {
+        big
+    }
+}
+
+/// Match-length code of `value - 3` (`value >= 3`), for the sequence
+/// encoder's hot loop. As for literal lengths, the extra bits of
+/// `value - 3` are its low `ML_BITS[code]` bits.
+#[inline(always)]
+pub(crate) fn ml_code_fast(value_minus_3: u32) -> u32 {
+    let big = 36 + (value_minus_3 | 1).ilog2();
+    if value_minus_3 < 128 {
+        u32::from(ML_CODE[value_minus_3 as usize % 128])
+    } else {
+        big
+    }
+}
+
 /// Convert a literal-length value to its FSE code, extra-bit count, and
 /// extra-bit payload (the low bits to send after the FSE state).
 #[inline]
@@ -63,20 +117,6 @@ pub fn ll_code(value: u32) -> (u8, u32, u32) {
     };
     let c = code as usize;
     (code, u32::from(LL_EXTRA[c]), value - LL_BASE[c])
-}
-
-/// Baseline and extra-bit count of literal-length code `code` (< 36).
-#[inline]
-pub fn ll_base_bits(code: u8) -> (u32, u32) {
-    let c = code as usize;
-    (LL_BASE[c], u32::from(LL_EXTRA[c]))
-}
-
-/// Baseline and extra-bit count of match-length code `code` (< 53).
-#[inline]
-pub fn ml_base_bits(code: u8) -> (u32, u32) {
-    let c = code as usize;
-    (ML_BASE[c], u32::from(ML_EXTRA[c]))
 }
 
 /// Convert a match-length value to its FSE code, extra-bit count, and
@@ -200,6 +240,31 @@ mod tests {
             let (code, eb, ev) = ml_code(v);
             assert_eq!(ml_decode(code, ev), v, "v={}", v);
             assert!(ev < 1 << eb || (eb == 0 && ev == 0), "v={}", v);
+        }
+    }
+
+    #[test]
+    fn fast_codes_match_and_extras_are_low_bits() {
+        for v in 0..=131_071u32 {
+            let (code, eb, ev) = ll_code(v);
+            assert_eq!(ll_code_fast(v), u32::from(code), "v={v}");
+            assert_eq!(u32::from(LL_BITS[code as usize]), eb, "v={v}");
+            assert_eq!(u64::from(v) & BIT_MASK[eb as usize], u64::from(ev), "v={v}");
+        }
+        for v in 3..=131_074u32 {
+            let (code, eb, ev) = ml_code(v);
+            assert_eq!(ml_code_fast(v - 3), u32::from(code), "v={v}");
+            assert_eq!(u32::from(ML_BITS[code as usize]), eb, "v={v}");
+            assert_eq!(
+                u64::from(v - 3) & BIT_MASK[eb as usize],
+                u64::from(ev),
+                "v={v}"
+            );
+        }
+        for ov in [1u32, 2, 3, 4, 7, 8, 100, 65536, (1 << 27) + 5] {
+            let (code, eb, ev) = of_code(ov);
+            assert_eq!(u64::from(ov) & BIT_MASK[eb as usize], u64::from(ev));
+            assert_eq!(u32::from(code), eb);
         }
     }
 

@@ -63,7 +63,8 @@ use crate::zstd::encoder_huffman::{
     encode_huff_tree_direct, encode_huff_tree_fse, histogram, lengths_to_weights, predicted_bits,
 };
 use crate::zstd::encoder_seq::{
-    encode_sequence_count, ll_base_bits, ll_code, ml_base_bits, ml_code, of_code,
+    BIT_MASK, LL_BITS, ML_BITS, encode_sequence_count, ll_code, ll_code_fast, ml_code,
+    ml_code_fast, of_code,
 };
 use crate::zstd::fast::Fast;
 use crate::zstd::matcher::{MAX_MATCH, MIN_MATCH, MatchFinder};
@@ -539,14 +540,14 @@ impl Encoder {
                     store,
                 )
             };
-            if store.seqs.is_empty() {
+            if store.seqs().is_empty() {
                 return None;
             }
             store.add_literals(buffer, tail, buf_len - tail);
             return finish_compressed_block(
                 buf_len - start,
                 store.literals(),
-                &store.seqs,
+                store.seqs(),
                 block_offsets,
                 self.prev_huff_lengths.as_ref(),
             )
@@ -771,38 +772,39 @@ fn build_sequences_section(sequences: &[Seq]) -> Vec<u8> {
 
     // Code histograms, and the codes themselves packed one sequence per
     // word (LL | ML << 8 | OF << 16) for the encoding pass.
-    let mut ll_hist = [0u32; 36];
-    let mut of_hist = [0u32; 32];
-    let mut ml_hist = [0u32; 53];
+    let mut ll_hist = [0u32; 64];
+    let mut of_hist = [0u32; 64];
+    let mut ml_hist = [0u32; 64];
     let mut codes: Vec<u32> = Vec::with_capacity(sequences.len());
     for s in sequences {
-        let lc = ll_code(s.literal_length).0;
-        let mc = ml_code(s.match_length).0;
-        let oc = of_code(s.offset_value).0;
-        ll_hist[lc as usize] += 1;
-        of_hist[oc as usize] += 1;
-        ml_hist[mc as usize] += 1;
-        codes.push(u32::from(lc) | u32::from(mc) << 8 | u32::from(oc) << 16);
+        let lc = ll_code_fast(s.literal_length);
+        let mc = ml_code_fast(s.match_length - 3);
+        let oc = s.offset_value.ilog2();
+        ll_hist[lc as usize % 64] += 1;
+        of_hist[oc as usize % 64] += 1;
+        ml_hist[mc as usize % 64] += 1;
+        codes.push(lc | mc << 8 | oc << 16);
     }
+    let (ll_hist, of_hist, ml_hist) = (&ll_hist[..36], &of_hist[..32], &ml_hist[..53]);
     let n_codes = sequences.len();
 
     // Pick per-table mode and build the encoders + any header bytes.
     let (ll_enc, ll_mode, ll_header) = pick_table(
-        &ll_hist,
+        ll_hist,
         n_codes,
         &DEFAULT_LL_COUNTS,
         DEFAULT_LL_ACCURACY_LOG,
         9,
     );
     let (of_enc, of_mode, of_header) = pick_table(
-        &of_hist,
+        of_hist,
         n_codes,
         &DEFAULT_OF_COUNTS,
         DEFAULT_OF_ACCURACY_LOG,
         8,
     );
     let (ml_enc, ml_mode, ml_header) = pick_table(
-        &ml_hist,
+        ml_hist,
         n_codes,
         &DEFAULT_ML_COUNTS,
         DEFAULT_ML_ACCURACY_LOG,
@@ -856,44 +858,62 @@ fn encode_sequences_bitstream(
         buf[*pos..*pos + 8].copy_from_slice(&acc.to_le_bytes());
         let whole = *n_bits >> 3;
         *pos += whole as usize;
+        // `n_bits` is at most 64, and when it is 64 the shift is 56.
         *acc = acc.checked_shr(whole * 8).unwrap_or(0);
         *n_bits &= 7;
     };
+    // The extra bits of a sequence: every code's baseline is a multiple of
+    // its extra-bit span, so they are the value's low bits. The lengths go
+    // in, then the accumulator is stored, then the offset.
+    let extras = |s: &Seq, c: u32, acc: &mut u64, n_bits: &mut u32| {
+        let l_bits = u32::from(LL_BITS[(c & 0x3F) as usize]);
+        let m_bits = u32::from(ML_BITS[(c >> 8 & 0x3F) as usize]);
+        let l = u64::from(s.literal_length) & BIT_MASK[l_bits as usize];
+        let m = u64::from(s.match_length - 3) & BIT_MASK[m_bits as usize];
+        *acc |= (l | m << l_bits) << *n_bits;
+        *n_bits += l_bits + m_bits;
+    };
+    let offset = |s: &Seq, c: u32, acc: &mut u64, n_bits: &mut u32| {
+        let o_bits = c >> 16 & 0x1F;
+        *acc |= (u64::from(s.offset_value) & BIT_MASK[o_bits as usize]) << *n_bits;
+        *n_bits += o_bits;
+    };
 
+    let (last_seq, rest) = sequences.split_last().unwrap_or_else(|| unreachable!());
     let last = codes[n_seq - 1];
-    let mut ll_state = ll_enc.init_state((last & 0xFF) as usize);
-    let mut ml_state = ml_enc.init_state((last >> 8 & 0xFF) as usize);
-    let mut of_state = of_enc.init_state((last >> 16) as usize);
+    let mut ll_state = ll_enc.init_state_hi((last & 0xFF) as usize);
+    let mut ml_state = ml_enc.init_state_hi((last >> 8 & 0xFF) as usize);
+    let mut of_state = of_enc.init_state_hi((last >> 16) as usize);
+    // The last sequence: its codes are the initial states, so only its
+    // extra bits are written here.
+    extras(last_seq, last, &mut acc, &mut n_bits);
+    flush(buf, &mut pos, &mut acc, &mut n_bits);
+    offset(last_seq, last, &mut acc, &mut n_bits);
+    flush(buf, &mut pos, &mut acc, &mut n_bits);
 
-    for (i, (s, &c)) in sequences.iter().zip(codes).enumerate().rev() {
-        let (lc, mc, oc) = (c & 0xFF, c >> 8 & 0xFF, c >> 16);
+    for (s, &c) in rest.iter().zip(codes).rev() {
         // At most 7 bits are pending here; the transitions add at most
         // 9 + 9 + 8 and the length extras at most 16 + 15: 64 in all.
-        if i != n_seq - 1 {
-            let (st, b, nb) = of_enc.step(of_state, oc as usize);
-            of_state = st;
-            acc |= b << n_bits;
-            n_bits += nb;
-            let (st, b, nb) = ml_enc.step(ml_state, mc as usize);
-            ml_state = st;
-            acc |= b << n_bits;
-            n_bits += nb;
-            let (st, b, nb) = ll_enc.step(ll_state, lc as usize);
-            ll_state = st;
-            acc |= b << n_bits;
-            n_bits += nb;
-        }
-        let (l_base, l_bits) = ll_base_bits(lc as u8);
-        let (m_base, m_bits) = ml_base_bits(mc as u8);
-        let extras =
-            u64::from(s.literal_length - l_base) | u64::from(s.match_length - m_base) << l_bits;
-        acc |= extras.wrapping_shl(n_bits);
-        n_bits += l_bits + m_bits;
+        let (st, b, nb) = of_enc.step_hi(of_state, (c >> 16 & 0x3F) as usize);
+        of_state = st;
+        acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
+        n_bits += nb;
+        let (st, b, nb) = ml_enc.step_hi(ml_state, (c >> 8 & 0x3F) as usize);
+        ml_state = st;
+        acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
+        n_bits += nb;
+        let (st, b, nb) = ll_enc.step_hi(ll_state, (c & 0x3F) as usize);
+        ll_state = st;
+        acc |= (b & BIT_MASK[nb as usize % 64]) << n_bits;
+        n_bits += nb;
+        extras(s, c, &mut acc, &mut n_bits);
         flush(buf, &mut pos, &mut acc, &mut n_bits);
-        acc |= u64::from(s.offset_value - (1 << oc)) << n_bits;
-        n_bits += oc;
+        offset(s, c, &mut acc, &mut n_bits);
         flush(buf, &mut pos, &mut acc, &mut n_bits);
     }
+    let ll_state = ll_state - (1 << ll_enc.accuracy_log);
+    let ml_state = ml_state - (1 << ml_enc.accuracy_log);
+    let of_state = of_state - (1 << of_enc.accuracy_log);
 
     // Initial states (the decoder reads LL, OF, ML), then the start marker.
     for (state, al) in [
@@ -1737,19 +1757,35 @@ pub(crate) struct Seq {
 /// Sequences and literal bytes of one block, as the fast parsers produce
 /// them: each sequence's literals are copied out as it is found, so the
 /// literal stream needs no second pass over the block.
+///
+/// Both buffers are sized up front for the worst case of the block (every
+/// sequence of the fast parsers covers at least [`MIN_SEQ_SPAN`] bytes), so
+/// a parser writes through a [`SeqSink`] with plain stores and no growth
+/// checks.
 pub(crate) struct SeqStore {
-    pub(crate) seqs: Vec<Seq>,
-    /// Literal bytes in `lits[..lit_len]`. The buffer is kept at least 16
-    /// bytes longer than the block so short runs can be copied 16 bytes at a
-    /// time.
+    /// Sequences in `seqs[..n_seqs]`.
+    seqs: Vec<Seq>,
+    n_seqs: usize,
+    /// Literal bytes in `lits[..lit_len]`. The buffer is kept
+    /// [`LIT_SLACK`] bytes longer than the block so short runs can be copied
+    /// in one fixed-size move.
     lits: Vec<u8>,
     lit_len: usize,
 }
+
+/// Fewest bytes of the block a sequence of the fast parsers accounts for
+/// (their matches are at least this long).
+const MIN_SEQ_SPAN: usize = 4;
+
+/// Bytes the literal buffer extends past the block, and the length of the
+/// fixed-size copy short literal runs take.
+const LIT_SLACK: usize = 16;
 
 impl SeqStore {
     pub(crate) fn new() -> Self {
         Self {
             seqs: Vec::new(),
+            n_seqs: 0,
             lits: Vec::new(),
             lit_len: 0,
         }
@@ -1757,11 +1793,27 @@ impl SeqStore {
 
     /// Empty the store for a block of `block_len` bytes.
     pub(crate) fn reset(&mut self, block_len: usize) {
-        self.seqs.clear();
+        self.n_seqs = 0;
         self.lit_len = 0;
-        if self.lits.len() < block_len + 16 {
-            self.lits.resize(block_len + 16, 0);
+        let max_seqs = block_len / MIN_SEQ_SPAN + 1;
+        if self.seqs.len() < max_seqs {
+            self.seqs.resize(
+                max_seqs,
+                Seq {
+                    literal_length: 0,
+                    match_length: 0,
+                    offset_value: 0,
+                },
+            );
         }
+        if self.lits.len() < block_len + LIT_SLACK {
+            self.lits.resize(block_len + LIT_SLACK, 0);
+        }
+    }
+
+    /// The sequences gathered so far.
+    pub(crate) fn seqs(&self) -> &[Seq] {
+        &self.seqs[..self.n_seqs]
     }
 
     /// The literal bytes gathered so far.
@@ -1769,20 +1821,41 @@ impl SeqStore {
         &self.lits[..self.lit_len]
     }
 
-    /// Append `buf[from..from + len]` to the literals.
-    #[inline(always)]
-    pub(crate) fn add_literals(&mut self, buf: &[u8], from: usize, len: usize) {
-        let lp = self.lit_len;
-        if len <= 16 && from + 16 <= buf.len() {
-            // `lp + len` stays within the block, and the buffer has 16 bytes
-            // of slack past it.
-            self.lits[lp..lp + 16].copy_from_slice(&buf[from..from + 16]);
-        } else {
-            self.lits[lp..lp + len].copy_from_slice(&buf[from..from + len]);
+    /// A writer appending to the store; hand its counts back to
+    /// [`Self::commit`].
+    pub(crate) fn sink(&mut self) -> SeqSink<'_> {
+        SeqSink {
+            seqs: &mut self.seqs,
+            lits: &mut self.lits,
+            ns: self.n_seqs,
+            nl: self.lit_len,
         }
-        self.lit_len = lp + len;
     }
 
+    /// Take the counts of a finished [`SeqSink`].
+    pub(crate) fn commit(&mut self, (ns, nl): (usize, usize)) {
+        self.n_seqs = ns;
+        self.lit_len = nl;
+    }
+
+    /// Append `buf[from..from + len]` to the literals.
+    pub(crate) fn add_literals(&mut self, buf: &[u8], from: usize, len: usize) {
+        let lp = self.lit_len;
+        self.lits[lp..lp + len].copy_from_slice(&buf[from..from + len]);
+        self.lit_len = lp + len;
+    }
+}
+
+/// Appends sequences and their literals to a [`SeqStore`]'s buffers, with
+/// the counts held locally so a parser's loop keeps them in registers.
+pub(crate) struct SeqSink<'a> {
+    seqs: &'a mut [Seq],
+    lits: &'a mut [u8],
+    ns: usize,
+    nl: usize,
+}
+
+impl SeqSink<'_> {
     /// Record a sequence whose literals are `buf[anchor..anchor + ll]`.
     #[inline(always)]
     pub(crate) fn push(
@@ -1793,12 +1866,26 @@ impl SeqStore {
         ml: usize,
         offset_value: u32,
     ) {
-        self.add_literals(buf, anchor, ll);
-        self.seqs.push(Seq {
+        let lp = self.nl;
+        if ll <= LIT_SLACK && anchor + LIT_SLACK <= buf.len() {
+            // `lp + ll` stays within the block, and the buffer has
+            // `LIT_SLACK` bytes past it.
+            self.lits[lp..lp + LIT_SLACK].copy_from_slice(&buf[anchor..anchor + LIT_SLACK]);
+        } else {
+            self.lits[lp..lp + ll].copy_from_slice(&buf[anchor..anchor + ll]);
+        }
+        self.nl = lp + ll;
+        self.seqs[self.ns] = Seq {
             literal_length: ll as u32,
             match_length: ml as u32,
             offset_value,
-        });
+        };
+        self.ns += 1;
+    }
+
+    /// The sequence and literal counts, for [`SeqStore::commit`].
+    pub(crate) fn finish(self) -> (usize, usize) {
+        (self.ns, self.nl)
     }
 }
 
