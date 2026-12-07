@@ -46,12 +46,10 @@ pub(crate) fn x86_e8_decode(start: u64, buf: &mut [u8], also_e9: bool, wrap_16m:
     }
     let last = buf.len() - 4;
     let mut i = 0;
-    while i < last {
-        let b = buf[i];
-        let matches = b == 0xE8 || (also_e9 && b == 0xE9);
-        if !matches {
-            i += 1;
-            continue;
+    loop {
+        i = find_x86_opcode(buf, i, last, also_e9);
+        if i >= last {
+            break;
         }
         // 4-byte little-endian relative target sitting at buf[i+1..i+5].
         let rel = u32::from_le_bytes([buf[i + 1], buf[i + 2], buf[i + 3], buf[i + 4]]);
@@ -93,6 +91,45 @@ pub(crate) fn x86_e8_decode(start: u64, buf: &mut [u8], also_e9: bool, wrap_16m:
     }
 }
 
+/// Index of the first x86 CALL opcode (`0xE8`, or also `0xE9` when
+/// `also_e9`) in `buf[from..end]`, or `end` when there is none (also when
+/// `from >= end`). `end` must not exceed `buf.len()`.
+///
+/// Looks at eight bytes at a time: a byte of `w ^ E8…` is zero exactly where
+/// `w` holds 0xE8, and 0x01 where it holds 0xE9, so clearing bit 0 of every
+/// byte folds the two opcodes together. The lowest byte flagged by the
+/// has-zero-byte test is always a true zero (false positives only appear
+/// above a true one), so the first hit is exact. The tail shorter than a
+/// word is scanned bytewise.
+#[inline]
+pub(crate) fn find_x86_opcode(buf: &[u8], from: usize, end: usize, also_e9: bool) -> usize {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGHS: u64 = 0x8080_8080_8080_8080;
+    let fold = if also_e9 { !ONES } else { !0 };
+    let low = if also_e9 { 0xFE } else { 0xFF };
+    let end = end.min(buf.len());
+    let mut i = from;
+    if i >= end {
+        return end;
+    }
+    let (words, tail) = buf[i..end].as_chunks::<8>();
+    for w in words {
+        let x = (u64::from_le_bytes(*w) ^ (0xE8 * ONES)) & fold;
+        let hit = x.wrapping_sub(ONES) & !x & HIGHS;
+        if hit != 0 {
+            return i + (hit.trailing_zeros() / 8) as usize;
+        }
+        i += 8;
+    }
+    for &b in tail {
+        if b & low == 0xE8 {
+            return i;
+        }
+        i += 1;
+    }
+    end
+}
+
 /// Delta filter, decode direction. The encoder de-interleaved the region
 /// into `channels` planes of successive byte differences; this pass
 /// re-interleaves and integrates them: each output byte is the previous
@@ -109,6 +146,31 @@ pub(crate) fn delta_decode(channels: usize, data: &mut [u8]) {
     // destination is written strided, so a scratch copy of the source is
     // needed.
     let src: Vec<u8> = data.to_vec();
+    delta_decode_into(channels, &src, data);
+}
+
+/// [`delta_decode`] reading the planar source from `src` and writing the
+/// interleaved result to `dst` (which must be the same length; on a
+/// mismatch only the common prefix is decoded, as if both were that long).
+/// Needs no scratch copy.
+pub(crate) fn delta_decode_into(channels: usize, src: &[u8], dst: &mut [u8]) {
+    debug_assert!(channels >= 1);
+    debug_assert_eq!(src.len(), dst.len());
+    let len = src.len().min(dst.len());
+    let (src, dst) = (&src[..len], &mut dst[..len]);
+    match channels {
+        0 => {}
+        1 => delta_rows::<1>(src, dst),
+        2 => delta_rows::<2>(src, dst),
+        3 => delta_rows::<3>(src, dst),
+        4 => delta_rows::<4>(src, dst),
+        _ => delta_wide(channels, src, dst),
+    }
+}
+
+/// Delta decode for any channel count: one channel at a time, reading its
+/// plane sequentially and writing every `channels`-th byte.
+fn delta_wide(channels: usize, src: &[u8], data: &mut [u8]) {
     let mut sp = 0usize;
     for ch in 0..channels {
         let mut prev = 0u8;
@@ -122,11 +184,129 @@ pub(crate) fn delta_decode(channels: usize, data: &mut [u8]) {
     }
 }
 
+/// Delta decode for a small fixed channel count `N`: walk the output row by
+/// row (one byte per channel), so the `N` running values are independent
+/// dependency chains and the writes stay sequential.
+#[inline]
+fn delta_rows<const N: usize>(src: &[u8], dst: &mut [u8]) {
+    let len = src.len().min(dst.len());
+    let rows = len / N;
+    let tail = len % N;
+    // Channel c's plane holds rows + (c < tail) bytes.
+    let mut planes: [&[u8]; N] = [&[]; N];
+    let mut rest = src;
+    for (c, p) in planes.iter_mut().enumerate() {
+        let n = rows + usize::from(c < tail);
+        let (plane, r) = rest.split_at(n.min(rest.len()));
+        *p = plane;
+        rest = r;
+    }
+    let mut prev = [0u8; N];
+    let (body, last) = dst.as_chunks_mut::<N>();
+    let full: [&[u8]; N] = planes.map(|p| &p[..rows.min(p.len())]);
+    for (r, row) in body.iter_mut().enumerate() {
+        for c in 0..N {
+            if let Some(&s) = full[c].get(r) {
+                prev[c] = prev[c].wrapping_sub(s);
+            }
+            row[c] = prev[c];
+        }
+    }
+    for (c, d) in last.iter_mut().enumerate() {
+        if let Some(&s) = planes[c].get(rows) {
+            *d = prev[c].wrapping_sub(s);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     extern crate std;
     use std::vec;
+
+    /// Straightforward strided reference for the delta transform.
+    fn delta_reference(channels: usize, data: &mut [u8]) {
+        let src = data.to_vec();
+        let mut sp = 0usize;
+        for ch in 0..channels {
+            let mut prev = 0u8;
+            let mut i = ch;
+            while i < data.len() {
+                prev = prev.wrapping_sub(src[sp]);
+                data[i] = prev;
+                sp += 1;
+                i += channels;
+            }
+        }
+    }
+
+    fn pseudo_random(n: usize, seed: u32) -> std::vec::Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (s >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn delta_matches_reference_for_all_widths() {
+        for channels in [1usize, 2, 3, 4, 5, 7, 12, 32, 1024] {
+            for len in [0usize, 1, 2, 3, 4, 5, 9, 31, 64, 100, 1000, 1027] {
+                let src = pseudo_random(len, (channels * 7919 + len) as u32);
+                let mut want = src.clone();
+                delta_reference(channels, &mut want);
+                let mut got = src.clone();
+                delta_decode(channels, &mut got);
+                assert_eq!(got, want, "channels={channels} len={len}");
+                let mut out = vec![0u8; len];
+                delta_decode_into(channels, &src, &mut out);
+                assert_eq!(out, want, "into: channels={channels} len={len}");
+            }
+        }
+    }
+
+    #[test]
+    fn find_x86_opcode_matches_a_bytewise_scan() {
+        let mut s = 0x1234_5678u32;
+        for round in 0..400 {
+            let n = 1 + round % 70;
+            let buf: std::vec::Vec<u8> = (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    // Mostly bytes near the opcodes (0xE7..0xEA, 0x68,
+                    // 0x69, 0xE0) to stress the folded comparison.
+                    match (s >> 24) % 9 {
+                        0 => 0xE8,
+                        1 => 0xE9,
+                        2 => 0xE7,
+                        3 => 0xEA,
+                        4 => 0x68,
+                        5 => 0x69,
+                        6 => 0xE0,
+                        7 => 0x01,
+                        _ => (s >> 16) as u8,
+                    }
+                })
+                .collect();
+            for also_e9 in [false, true] {
+                for from in 0..=n {
+                    for end in [from, (from + 3).min(n), n, n + 4] {
+                        let want = (from..end.min(n))
+                            .find(|&i| buf[i] == 0xE8 || (also_e9 && buf[i] == 0xE9))
+                            .unwrap_or(end.min(n));
+                        assert_eq!(
+                            find_x86_opcode(&buf, from, end, also_e9),
+                            want,
+                            "buf={buf:?} from={from} end={end} e9={also_e9}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn delta_two_channels_hand_computed() {

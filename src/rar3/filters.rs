@@ -31,7 +31,7 @@
 
 use crate::checksum::Crc32;
 use crate::error::Error;
-use crate::rar_filters::{delta_decode, x86_e8_decode};
+use crate::rar_filters::{delta_decode, find_x86_opcode, x86_e8_decode};
 
 /// A standard RarVM filter program we recognize and can run natively.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,14 +132,13 @@ pub fn apply_e8_filter(data: &mut [u8], data_start_offset: u64, translate_e9: bo
     if data_start_offset >= 0x4000_0000 {
         return;
     }
-    let scan_end = data.len() - 5;
+    // Call sites start at 0..=len-5; the scan stops at len-4.
+    let scan_end = data.len() - 4;
     let mut i = 0usize;
-    while i <= scan_end {
-        let b = data[i];
-        let is_call = b == 0xE8 || (translate_e9 && b == 0xE9);
-        if !is_call {
-            i += 1;
-            continue;
+    loop {
+        i = find_x86_opcode(data, i, scan_end, translate_e9);
+        if i >= scan_end {
+            break;
         }
         // Absolute address of the byte immediately following the opcode.
         let cur_pos = (data_start_offset + i as u64 + 1) as i32;
@@ -176,17 +175,21 @@ pub(super) fn apply_e8_filter_from(
     from: usize,
     translate_e9: bool,
 ) -> usize {
+    // Call sites start where five bytes remain; the scan stops before the
+    // last four (or at `from`, if that is already past them).
+    let Some(scan_end) = data.len().checked_sub(4) else {
+        return from;
+    };
     let mut i = from;
-    while i + 5 <= data.len() {
-        let b = data[i];
-        if b == 0xE8 || (translate_e9 && b == 0xE9) {
-            let cur_pos = (base + i as u64 + 1) as i32;
-            let rel = i32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
-            data[i + 1..i + 5].copy_from_slice(&rel.wrapping_sub(cur_pos).to_le_bytes());
-            i += 5;
-        } else {
-            i += 1;
+    while i < scan_end {
+        i = find_x86_opcode(data, i, scan_end, translate_e9);
+        if i >= scan_end {
+            break;
         }
+        let cur_pos = (base + i as u64 + 1) as i32;
+        let rel = i32::from_le_bytes([data[i + 1], data[i + 2], data[i + 3], data[i + 4]]);
+        data[i + 1..i + 5].copy_from_slice(&rel.wrapping_sub(cur_pos).to_le_bytes());
+        i += 5;
     }
     i
 }
