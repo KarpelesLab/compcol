@@ -48,7 +48,7 @@ const LONG_COPY_TAIL: usize = 16;
 /// from the float's bits and `log2` of the mantissa `m ∈ [1, 2)` from the
 /// `atanh` series `ln m = 2·(y + y³/3 + y⁵/5 + y⁷/7)`, `y = (m-1)/(m+1) ≤
 /// 1/3`, accurate to ~1e-5 bits — far below what the cost model resolves.
-fn log2f(x: f32) -> f32 {
+pub(crate) fn log2f(x: f32) -> f32 {
     debug_assert!(x > 0.0 && x.is_finite());
     let bits = x.to_bits();
     let exp = ((bits >> 23) & 0xFF) as i32 - 127;
@@ -115,6 +115,11 @@ struct CostModel {
     /// copy of every length below [`LONG_COPY`], then of each copy-length
     /// code (`LONG_COPY + code`).
     len: Vec<f32>,
+    /// The same for a copy at the last distance after fewer than 6
+    /// literals (insert code below 8), distance included: the copy codes
+    /// below 16 have insert-and-copy symbols that imply the last distance
+    /// (no distance symbol follows); longer copies code it as short code 0.
+    len_last: Vec<f32>,
 }
 
 impl CostModel {
@@ -166,7 +171,39 @@ impl CostModel {
             }));
             len.extend_from_slice(row);
         }
-        Self { lit, dist, ic, len }
+        let dist0 = dist.get(0);
+        let mut len_last = Vec::with_capacity(8 * LEN_ROW);
+        for (ins_code, row) in ic.iter().enumerate().take(8) {
+            let implied = |copy_code: usize| {
+                let sym = ic_command_sym(ins_code as u32, copy_code as u32, true);
+                cmd.get(sym as usize) + INS_EXTRA[ins_code] as f32 + COPY_EXTRA[copy_code] as f32
+            };
+            len_last.extend((0..LONG_COPY).map(|l| match l {
+                0..MIN_MATCH => f32::INFINITY,
+                _ => {
+                    let cc = copy_to_code(l as u32).0 as usize;
+                    if cc < 16 {
+                        implied(cc).min(row[cc] + dist0)
+                    } else {
+                        row[cc] + dist0
+                    }
+                }
+            }));
+            len_last.extend((0..24).map(|cc| {
+                if cc < 16 {
+                    implied(cc).min(row[cc] + dist0)
+                } else {
+                    row[cc] + dist0
+                }
+            }));
+        }
+        Self {
+            lit,
+            dist,
+            ic,
+            len,
+            len_last,
+        }
     }
 
     /// The length part of the cost of a copy after `ins_code`'s inserts,
@@ -174,6 +211,13 @@ impl CostModel {
     #[inline]
     fn len_cost(&self, ins_code: u32) -> &[f32] {
         &self.len[ins_code as usize * LEN_ROW..][..LEN_ROW]
+    }
+
+    /// [`Self::len_cost`] of a copy at the last distance, distance
+    /// included, for an insert code below 8.
+    #[inline]
+    fn len_cost_last(&self, ins_code: u32) -> &[f32] {
+        &self.len_last[ins_code as usize * LEN_ROW..][..LEN_ROW]
     }
 }
 
@@ -320,6 +364,7 @@ pub(crate) fn optimal_parse(
     ring_start: DistRing,
     iterations: u32,
     finder: FinderParams,
+    near_reps: bool,
     cmds: &mut Vec<Command>,
     insert_pool: &mut Vec<Vec<u8>>,
 ) {
@@ -355,7 +400,7 @@ pub(crate) fn optimal_parse(
         _ => (CostModel::estimate(payload), iterations.max(1)),
     };
     for iter in 0..passes {
-        forward_dp(data, start, max_dist, tables, ring_start, &model);
+        forward_dp(data, start, max_dist, tables, ring_start, &model, near_reps);
         if !tables.nodes[n].cost.is_finite() {
             cmds.clear();
             return;
@@ -503,6 +548,7 @@ fn forward_dp(
     tables: &mut ParseTables,
     ring_start: DistRing,
     model: &CostModel,
+    near_reps: bool,
 ) {
     let payload = &data[start..];
     let n = payload.len();
@@ -647,17 +693,50 @@ fn forward_dp(
                 }
                 let first = if long { maxl } else { covered + 1 };
                 covered = maxl;
-                let base = copy_start_cost + rep_dist_cost[k];
-                relax_lens(
-                    nodes,
-                    p,
-                    first,
-                    maxl,
-                    base,
-                    len_cost,
-                    insert_len,
-                    slots[k] as u32,
-                );
+                let (base, lc) = if k == 0 && ins_code < 8 {
+                    (copy_start_cost, model.len_cost_last(ins_code))
+                } else {
+                    (copy_start_cost + rep_dist_cost[k], len_cost)
+                };
+                relax_lens(nodes, p, first, maxl, base, lc, insert_len, slots[k] as u32);
+            }
+
+            // Distances next to the last two (short codes 4..=15), at the
+            // top quality: they find little.
+            if near_reps && !long {
+                const NEAR: [(i32, usize); 6] = [(-1, 0), (1, 1), (-2, 2), (2, 3), (-3, 4), (3, 5)];
+                for (slot, code0) in [(0usize, 4u32), (1, 10)] {
+                    for &(off, k) in &NEAR {
+                        let d = slots[slot] + off;
+                        if d <= 0 || d as usize > start + p || d as usize > max_dist {
+                            continue;
+                        }
+                        if slots.contains(&d) {
+                            continue;
+                        }
+                        let len = match_len_at(data, start + p, d as usize)
+                            .min(MAX_MATCH)
+                            .min(n - p);
+                        if !(MIN_MATCH..LONG_COPY).contains(&len) {
+                            continue;
+                        }
+                        let dc = model.dist.get((code0 + k as u32) as usize);
+                        let first = (rep_cover(dc) + 1).max(MIN_MATCH);
+                        if first > len {
+                            continue;
+                        }
+                        relax_lens(
+                            nodes,
+                            p,
+                            first,
+                            len,
+                            copy_start_cost + dc,
+                            len_cost,
+                            insert_len,
+                            d as u32,
+                        );
+                    }
+                }
             }
 
             // Explicit matches (precomputed). Candidates have strictly
@@ -874,6 +953,12 @@ fn histogram_path(
             node.copy_len()
         };
         let (copy_code, _, _) = copy_to_code(copy_field);
+        if !node.is_dict() && node.dist as i32 == ring.nth_last(1) && ins_code < 8 && copy_code < 16
+        {
+            // The last distance, implied by the command symbol.
+            cmd_hist[ic_command_sym(ins_code, copy_code, true) as usize] += 1;
+            continue;
+        }
         cmd_hist[ic_command_sym(ins_code, copy_code, false) as usize] += 1;
 
         if node.is_dict() {

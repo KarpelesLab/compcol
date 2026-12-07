@@ -77,6 +77,17 @@ fn histogram_bits(hist: &[u32; 256], total: u32) -> u64 {
     count_log2(total) - sum
 }
 
+/// [`histogram_bits`] of a histogram over any alphabet.
+pub(crate) fn bits_x256(hist: &[u32]) -> u64 {
+    let mut total = 0u32;
+    let mut sum = 0u64;
+    for &c in hist {
+        total += c;
+        sum += count_log2(c);
+    }
+    count_log2(total) - sum
+}
+
 /// `log2(x) * 256` for `x ≥ 1`, integer math. Combines an integer
 /// floor-log2 with a small fractional interpolation table.
 const fn log2_fixed(x: u64) -> u64 {
@@ -110,7 +121,7 @@ static COUNT_LOG2: [u64; COUNT_LOG2_TABLE] = {
 
 /// `c · log2_fixed(c)`, 0 for `c = 0`.
 #[inline]
-fn count_log2(c: u32) -> u64 {
+pub(crate) fn count_log2(c: u32) -> u64 {
     match COUNT_LOG2.get(c as usize) {
         Some(&v) => v,
         None => c as u64 * log2_fixed(c as u64),

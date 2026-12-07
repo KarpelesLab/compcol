@@ -74,6 +74,7 @@ mod encoder_dict;
 mod encoder_huffman;
 mod encoder_iac;
 mod encoder_lz77;
+mod encoder_mb;
 mod encoder_optimal;
 mod huffman;
 mod transforms;
@@ -137,6 +138,13 @@ struct LevelParams {
     /// that is not costs more time, and the larger blocks' fewer headers
     /// save less.
     block: usize,
+    /// How the top qualities code their meta-blocks, which gather several
+    /// parse blocks (`None`: one meta-block per parse block, coded more
+    /// simply).
+    mb: Option<encoder_mb::MbEffort>,
+    /// Whether the optimal parse also tries the distances next to the last
+    /// two (short codes 4 to 15) at every position.
+    near_reps: bool,
 }
 
 impl LevelParams {
@@ -201,6 +209,13 @@ impl LevelParams {
             opt_passes,
             lazy: q >= 5,
             block: if q < 4 { 1 << 16 } else { MAX_BLOCK },
+            mb: match q {
+                9 => Some(encoder_mb::MbEffort { split_iters: 2 }),
+                10 => Some(encoder_mb::MbEffort { split_iters: 3 }),
+                11 => Some(encoder_mb::MbEffort { split_iters: 6 }),
+                _ => None,
+            },
+            near_reps: q >= 11,
         }
     }
 }
@@ -324,6 +339,12 @@ impl BitWriter {
 /// cost of their prefix codes over more data; the parse and the
 /// statistics of one meta-block take memory in proportion.
 const MAX_BLOCK: usize = 1 << 18;
+
+/// Largest meta-block the top qualities gather (see `encoder_mb`), and
+/// the most literals it may hold (the block splitting's tables grow with
+/// them).
+const MB_MAX_LEN: usize = 4 << 20;
+const MB_MAX_LITERALS: usize = 1 << 20;
 
 /// Window size (`log2`) the encoder uses unless told otherwise
 /// ([`Encoder::with_window_bits`]); the reference encoder's default.
@@ -454,6 +475,8 @@ struct EncScratch {
     lit_freq: [u32; 256],
     ic_freq: [u32; 704],
     dist_freq: [u32; 64],
+    /// Commands gathered for the next meta-block (top qualities).
+    mb: encoder_mb::PendingMb,
 }
 
 impl core::fmt::Debug for EncScratch {
@@ -490,6 +513,7 @@ impl EncScratch {
             lit_freq: [0u32; 256],
             ic_freq: [0u32; 704],
             dist_freq: [0u32; 64],
+            mb: encoder_mb::PendingMb::default(),
         }
     }
 
@@ -535,6 +559,8 @@ impl EncScratch {
 
     /// The encoder dropped the first `n` bytes of its buffer.
     fn advance(&mut self, n: usize) {
+        debug_assert!(self.mb.is_empty() || self.mb.start >= n);
+        self.mb.start = self.mb.start.saturating_sub(n);
         if let Some(f) = &mut self.mf {
             f.advance(n);
         }
@@ -809,8 +835,41 @@ impl Encoder {
             && !scratch.window_repeats(data, start)
         {
             scratch.note_stored(data, start, &self.params);
+            self.flush_mb(false);
+            let block = &self.buf[start..start + mlen];
             write_stored_block(&mut self.bw, &mut self.out, block, is_last);
             self.finish_block(mlen);
+            return;
+        }
+        if let Some(effort) = self.params.mb {
+            let max_dist = encoder_lz77::max_distance(wbits);
+            parse_commands(
+                data,
+                start,
+                self.ring,
+                self.prev_total_out,
+                max_dist,
+                dict_index.as_deref(),
+                self.params,
+                scratch,
+            );
+            let EncScratch { cmds, mb, .. } = scratch;
+            mb.push_chunk(
+                cmds,
+                data,
+                start,
+                &mut self.ring,
+                self.prev_total_out,
+                max_dist,
+                prev_out1,
+                prev_out2,
+            );
+            let full = mb.len + MAX_BLOCK > MB_MAX_LEN || mb.literals >= MB_MAX_LITERALS;
+            self.finish_block(mlen);
+            if is_last || full {
+                let _ = effort;
+                self.flush_mb(is_last);
+            }
             return;
         }
         encode_meta_block(
@@ -844,6 +903,40 @@ impl Encoder {
         self.finish_block(mlen);
     }
 
+    /// Write the meta-block gathered so far (top qualities), if any: as a
+    /// compressed meta-block, or stored if that is smaller.
+    fn flush_mb(&mut self, is_last: bool) {
+        let Some(effort) = self.params.mb else {
+            return;
+        };
+        let Some(scratch) = self.scratch.as_mut() else {
+            return;
+        };
+        let mb = &mut scratch.mb;
+        if mb.is_empty() {
+            return;
+        }
+        let (start, len) = (mb.start, mb.len);
+        let ring = mb.ring.expect("set with the first chunk");
+        let start_bytes = self.out.len();
+        let start_bw = self.bw.clone();
+        encoder_mb::write_meta_block(&mut self.bw, &mut self.out, &self.buf, mb, is_last, effort);
+        let start_bit = start_bytes as u64 * 8 + start_bw.pending_bits() as u64;
+        let compressed_end = self.out.len() as u64 * 8 + self.bw.pending_bits() as u64;
+        if stored_block_end(start_bit, len, is_last) < compressed_end {
+            // A stored meta-block leaves the distance ring alone.
+            self.out.truncate(start_bytes);
+            self.bw = start_bw;
+            self.ring = ring;
+            write_stored_block(
+                &mut self.bw,
+                &mut self.out,
+                &self.buf[start..start + len],
+                is_last,
+            );
+        }
+    }
+
     /// Bookkeeping after the next `mlen` pending bytes went out as one
     /// meta-block of either kind.
     fn finish_block(&mut self, mlen: usize) {
@@ -869,7 +962,16 @@ impl Encoder {
         let keep = encoder_lz77::max_distance(self.wbits as u32);
         let slack = (keep / 4).max(MAX_BLOCK);
         if self.hist > keep + slack {
-            self.drop_history(self.hist - keep);
+            let mut n = self.hist - keep;
+            // The bytes of a meta-block being gathered stay.
+            if let Some(s) = &self.scratch
+                && !s.mb.is_empty()
+            {
+                n = n.min(s.mb.start);
+            }
+            if n > 0 {
+                self.drop_history(n);
+            }
         }
     }
 
@@ -921,6 +1023,7 @@ impl Encoder {
             let mlen = self.pending_len().min(self.params.block);
             self.emit_compressed_block(mlen, false);
         }
+        self.flush_mb(false);
         // ISLAST = 0
         self.bw.write(0, 1, &mut self.out);
         // MNIBBLES = 3: metadata meta-block, MLEN = 0
@@ -943,6 +1046,7 @@ impl Encoder {
         self.ensure_header(Some(self.buf.len()));
         let n = self.pending_len();
         if !self.seen_any_input || n == 0 {
+            self.flush_mb(false);
             self.bw.write(1, 1, &mut self.out);
             self.bw.write(1, 1, &mut self.out);
             self.bw.align(&mut self.out);
@@ -1083,6 +1187,7 @@ impl RawEncoder for Encoder {
         self.wbits = self.window_bits;
         if let Some(s) = &mut self.scratch {
             s.reset_finders(s.wbits);
+            s.mb.clear();
         }
         // Keep `dict_index`, `params`, and `scratch` —
         // they're immutable tables / configuration / capacity we'd
@@ -1856,7 +1961,7 @@ fn stored_block_end(start_bit: u64, mlen: usize, is_last: bool) -> u64 {
 /// the bytes). A stored meta-block cannot carry ISLAST, so when `is_last`
 /// an empty last meta-block (ISLAST = 1, ISLASTEMPTY = 1) follows it.
 fn write_stored_block(bw: &mut BitWriter, out: &mut Vec<u8>, payload: &[u8], is_last: bool) {
-    debug_assert!((1..=MAX_BLOCK).contains(&payload.len()));
+    debug_assert!((1..=1 << 24).contains(&payload.len()));
     // ISLAST = 0
     bw.write(0, 1, out);
     write_mlen(bw, out, payload.len() as u32);
@@ -2068,58 +2173,17 @@ fn encode_meta_block(
     debug_assert!(mlen >= 1 && mlen <= MAX_BLOCK as u32);
     let max_dist = encoder_lz77::max_distance(wbits);
 
-    // 1. Run LZ77 + command construction. On the top quality tiers we use
-    //    the iterative optimal (zopfli-style) forward DP; otherwise the
-    //    single-pass greedy parser. Both produce the same `Command`
-    //    stream that `plan_commands` consumes. The match finder is given a
-    //    copy of the block-start distance ring so its repeat-distance
-    //    preference matches what `plan_commands`/the decoder will see;
-    //    `plan_commands` then advances the real ring.
-    let mut used_optimal = false;
-    if level.opt_passes > 0 {
-        scratch.ensure_finder(&level);
-        let EncScratch {
-            tree,
-            parse,
-            cmds,
-            insert_pool,
-            ..
-        } = scratch;
-        cmds.clear();
-        let dp_finder = encoder_lz77::FinderParams {
-            max_chain: level.finder.max_chain,
-            nice_match: level.tree_nice(),
-            cost_match: false,
-            bucket_ways: 0,
-        };
-        encoder_optimal::optimal_parse(
-            data,
-            start,
-            tree.as_mut().expect("built above"),
-            parse,
-            dict_index.filter(|_| mostly_text(&data[start..])),
-            prev_total_out,
-            max_dist,
-            *ring,
-            level.opt_passes,
-            dp_finder,
-            cmds,
-            insert_pool,
-        );
-        used_optimal = !cmds.is_empty();
-    }
-    if !used_optimal {
-        lz77_to_commands(
-            data,
-            start,
-            dict_index,
-            prev_total_out,
-            max_dist,
-            &level,
-            *ring,
-            scratch,
-        );
-    }
+    // 1. Parse.
+    parse_commands(
+        data,
+        start,
+        *ring,
+        prev_total_out,
+        max_dist,
+        dict_index,
+        level,
+        scratch,
+    );
     // 2. Plan + tally frequencies in a single pass.
     plan_commands(mlen, ring, prev_total_out, max_dist, scratch);
 
@@ -2197,6 +2261,70 @@ fn encode_meta_block(
     //    need to — bits flow into the next meta-block's header.
     if is_last {
         bw.align(out);
+    }
+}
+
+/// Parse the block `data[start..]` into `scratch.cmds`: by the iterative
+/// optimal parse on the top tiers, otherwise (or should it fail) by the
+/// single-pass greedy parser. The finders get a copy of the block-start
+/// distance ring so their repeat-distance preference matches what the
+/// decoder will see.
+#[allow(clippy::too_many_arguments)]
+fn parse_commands(
+    data: &[u8],
+    start: usize,
+    ring: DistRing,
+    prev_total_out: u64,
+    max_dist: usize,
+    dict_index: Option<&DictIndex>,
+    level: LevelParams,
+    scratch: &mut EncScratch,
+) {
+    let mut used_optimal = false;
+    if level.opt_passes > 0 {
+        scratch.ensure_finder(&level);
+        let EncScratch {
+            tree,
+            parse,
+            cmds,
+            insert_pool,
+            ..
+        } = scratch;
+        cmds.clear();
+        let dp_finder = encoder_lz77::FinderParams {
+            max_chain: level.finder.max_chain,
+            nice_match: level.tree_nice(),
+            cost_match: false,
+            bucket_ways: 0,
+        };
+        encoder_optimal::optimal_parse(
+            data,
+            start,
+            tree.as_mut().expect("built above"),
+            parse,
+            dict_index.filter(|_| mostly_text(&data[start..])),
+            prev_total_out,
+            max_dist,
+            ring,
+            level.opt_passes,
+            dp_finder,
+            level.near_reps,
+            cmds,
+            insert_pool,
+        );
+        used_optimal = !cmds.is_empty();
+    }
+    if !used_optimal {
+        lz77_to_commands(
+            data,
+            start,
+            dict_index,
+            prev_total_out,
+            max_dist,
+            &level,
+            ring,
+            scratch,
+        );
     }
 }
 
