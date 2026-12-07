@@ -280,10 +280,19 @@ impl RawDecoder for Decoder {
                     }
                     let total = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]) as u64;
                     let main_size = main_tree_size(window_bits);
+                    // No match may reach before the start of the stream, so
+                    // a stream shorter than the window only ever needs
+                    // `total` bytes of it: the window wraps only once
+                    // decoding has run past the declared total, into bytes
+                    // that are dropped. Small streams in large windows
+                    // then neither allocate nor zero the whole window.
+                    let window_len = (1usize << window_bits)
+                        .min(usize::try_from(total).unwrap_or(usize::MAX))
+                        .max(1);
                     let ctx = RunCtx {
                         bit_reader: BitReader::new(),
                         window_bits,
-                        window: vec![0u8; 1usize << window_bits],
+                        window: vec![0u8; window_len],
                         window_pos: 0,
                         output_so_far: 0,
                         output_total: total,
@@ -301,7 +310,7 @@ impl RawDecoder for Decoder {
                         main_tree: None,
                         length_tree: None,
                         aligned_tree: None,
-                        frame_buf: fast::OutBuf::new(FRAME_SIZE),
+                        frame_buf: fast::OutBuf::new(FRAME_SIZE.min(window_len)),
                         frame_emitted: 0,
                         frame_ready: false,
                         eof_padded: false,
