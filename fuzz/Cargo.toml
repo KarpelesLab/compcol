@@ -410,6 +410,13 @@ doc              = false
 bench            = false
 
 [[bin]]
+name             = "hpack_state"
+path             = "fuzz_targets/hpack_state.rs"
+test             = false
+doc              = false
+bench            = false
+
+[[bin]]
 name             = "limited_dispatch"
 path             = "fuzz_targets/limited_dispatch.rs"
 test             = false

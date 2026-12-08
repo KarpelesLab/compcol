@@ -90,6 +90,7 @@ jobs:
           - decoder_range
           - decoder_bwt
           - hpack_qpack
+          - hpack_state
           - limited_dispatch
           - chunked_vs_oneshot
           - contiguous_vs_windowed

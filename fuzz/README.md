@@ -35,6 +35,7 @@ Targets currently shipped (one binary each):
 | `limited_dispatch`   | `LimitedDecoder` over every factory decoder: cap holds, no stall |
 | `chunked_vs_oneshot` | Differential: chunked decode must match one-shot decode |
 | `hpack_qpack`        | HPACK / QPACK table logic and header-list size caps     |
+| `hpack_state`        | HPACK `import_state` on corrupt blobs; round-trip exact |
 
 (The table is not exhaustive: `fuzz/Cargo.toml` is the list of targets,
 and the CI matrix mirrors it.)

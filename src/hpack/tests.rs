@@ -287,3 +287,251 @@ fn decode_rejects_integer_overflow_in_string_length() {
     let mut dec = HpackDecoder::with_limits(4096, 65536);
     assert!(matches!(dec.decode(&block), Err(Error::Corrupt)));
 }
+
+// ─── state export / import ───────────────────────────────────────────────
+
+/// Header blocks that fill a small table, re-reference existing entries,
+/// and force evictions.
+fn handover_blocks() -> Vec<Vec<HeaderField>> {
+    let mut blocks = Vec::new();
+    for i in 0..12u32 {
+        let v = alloc::format!("value-{i:04}-{}", "x".repeat(i as usize * 7));
+        blocks.push(vec![
+            f(b":method", b"GET"),
+            f(b":authority", b"www.example.com"),
+            f(b"custom-key", v.as_bytes()),
+            f(b"x-request-id", alloc::format!("{}", i * 31).as_bytes()),
+            HeaderField::sensitive(b"cookie", b"secret"),
+        ]);
+    }
+    blocks
+}
+
+#[test]
+fn decoder_state_round_trip_mid_session() {
+    let mut enc = HpackEncoder::with_max_table_size(256);
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    let blocks = handover_blocks();
+    let (before, after) = blocks.split_at(4);
+    for b in before {
+        assert_eq!(&dec.decode(&enc.encode(b)).unwrap(), b);
+    }
+    assert!(dec.table.size() > 0);
+
+    let blob = dec.export_state();
+    let mut moved = HpackDecoder::import_state(&blob, DEFAULT_MAX_HEADER_LIST_SIZE).unwrap();
+    assert_eq!(moved.export_state(), blob);
+
+    for b in after {
+        // The repeat hits existing entries; the next block's inserts evict.
+        for block in [enc.encode(b), enc.encode(b)] {
+            assert_eq!(&moved.decode(&block).unwrap(), b);
+            assert_eq!(&dec.decode(&block).unwrap(), b);
+        }
+    }
+    assert_eq!(moved.export_state(), dec.export_state());
+}
+
+#[test]
+fn encoder_state_round_trip_mid_session() {
+    let mut enc = HpackEncoder::with_max_table_size(300);
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    let blocks = handover_blocks();
+    let (before, after) = blocks.split_at(5);
+    for b in before {
+        dec.decode(&enc.encode(b)).unwrap();
+    }
+
+    let blob = enc.export_state();
+    let mut moved = HpackEncoder::import_state(&blob).unwrap();
+    assert_eq!(moved.export_state(), blob);
+
+    for b in after {
+        let out = moved.encode(b);
+        assert_eq!(out, enc.encode(b));
+        // The peer's decoder never saw the handover.
+        assert_eq!(&dec.decode(&out).unwrap(), b);
+    }
+}
+
+#[test]
+fn encoder_state_keeps_pending_size_update_and_huffman() {
+    let mut enc = HpackEncoder::with_max_table_size(128);
+    enc.set_huffman(false);
+    let mut moved = HpackEncoder::import_state(&enc.export_state()).unwrap();
+    let fields = [f(b"custom-key", b"custom-value")];
+    let out = moved.encode(&fields);
+    assert_eq!(out, enc.encode(&fields));
+    // 001 size-update prefix, then a raw (non-Huffman) literal.
+    assert_eq!(out[0] & 0xe0, 0x20);
+    assert!(out.windows(12).any(|w| w == b"custom-value"));
+
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    dec.decode(&out).unwrap();
+    assert_eq!(dec.table_max_size(), 128);
+
+    // Once emitted, the update isn't repeated.
+    let mut moved = HpackEncoder::import_state(&enc.export_state()).unwrap();
+    assert_eq!(moved.encode(&fields), [0xbe]);
+}
+
+#[test]
+fn decoder_state_after_table_size_change() {
+    let mut enc = HpackEncoder::new();
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    for b in &handover_blocks()[..3] {
+        dec.decode(&enc.encode(b)).unwrap();
+    }
+    // Peer shrinks the table to 100 bytes (§6.3), evicting all but the newest.
+    dec.decode(&[0x3f, 0x45]).unwrap();
+    assert_eq!(dec.table_max_size(), 100);
+
+    let mut moved =
+        HpackDecoder::import_state(&dec.export_state(), DEFAULT_MAX_HEADER_LIST_SIZE).unwrap();
+    assert_eq!(moved.table_max_size(), 100);
+    assert_eq!(moved.table.size(), dec.table.size());
+    // The ceiling is still the advertised 4096: growing back is legal, past it isn't.
+    let mut grow = Vec::new();
+    integer::encode_int(&mut grow, DEFAULT_TABLE_SIZE, 5, 0x20);
+    assert!(moved.decode(&grow).is_ok());
+    let mut too_big = Vec::new();
+    integer::encode_int(&mut too_big, DEFAULT_TABLE_SIZE + 1, 5, 0x20);
+    assert_eq!(moved.decode(&too_big), Err(Error::Corrupt));
+}
+
+#[test]
+fn imported_decoder_uses_the_given_list_cap() {
+    let mut enc = HpackEncoder::new();
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    let fields = [f(b"custom-key", b"custom-value")];
+    dec.decode(&enc.encode(&fields)).unwrap();
+    let mut moved = HpackDecoder::import_state(&dec.export_state(), 10).unwrap();
+    assert_eq!(
+        moved.decode(&enc.encode(&fields)),
+        Err(Error::OutputLimitExceeded)
+    );
+}
+
+/// A decoder blob with some entries, for corrupting.
+fn sample_decoder_blob() -> Vec<u8> {
+    let mut enc = HpackEncoder::new();
+    let mut dec = HpackDecoder::with_limits(DEFAULT_TABLE_SIZE, DEFAULT_MAX_HEADER_LIST_SIZE);
+    dec.decode(&enc.encode(&handover_blocks()[1])).unwrap();
+    dec.export_state()
+}
+
+fn import_dec(blob: &[u8]) -> Result<HpackDecoder, Error> {
+    HpackDecoder::import_state(blob, DEFAULT_MAX_HEADER_LIST_SIZE)
+}
+
+#[test]
+fn import_rejects_unknown_version() {
+    let mut blob = sample_decoder_blob();
+    blob[4] = 2;
+    assert_eq!(import_dec(&blob).err(), Some(Error::Unsupported));
+    let mut blob = HpackEncoder::new().export_state();
+    blob[4] = 0;
+    assert_eq!(
+        HpackEncoder::import_state(&blob).err(),
+        Some(Error::Unsupported)
+    );
+}
+
+#[test]
+fn import_rejects_wrong_magic_or_kind() {
+    let mut blob = sample_decoder_blob();
+    blob[0] ^= 1;
+    assert_eq!(import_dec(&blob).err(), Some(Error::Corrupt));
+    // An encoder blob isn't a decoder blob, and vice versa.
+    let enc_blob = HpackEncoder::new().export_state();
+    assert_eq!(import_dec(&enc_blob).err(), Some(Error::Corrupt));
+    assert_eq!(
+        HpackEncoder::import_state(&sample_decoder_blob()).err(),
+        Some(Error::Corrupt)
+    );
+    assert_eq!(import_dec(&[]).err(), Some(Error::Corrupt));
+}
+
+#[test]
+fn import_rejects_every_truncation_and_trailing_bytes() {
+    let blob = sample_decoder_blob();
+    for n in 0..blob.len() {
+        assert!(import_dec(&blob[..n]).is_err(), "truncated to {n}");
+    }
+    let mut long = blob.clone();
+    long.push(0);
+    assert_eq!(import_dec(&long).err(), Some(Error::Corrupt));
+
+    let blob = HpackEncoder::import_state(&HpackEncoder::new().export_state())
+        .unwrap()
+        .export_state();
+    for n in 0..blob.len() {
+        assert!(
+            HpackEncoder::import_state(&blob[..n]).is_err(),
+            "truncated to {n}"
+        );
+    }
+}
+
+// Decoder blob layout: magic(4) version(1) kind(1) limit(8) max(8) size(8) count(4).
+const DEC_LIMIT: usize = 6;
+const DEC_MAX: usize = 14;
+const DEC_SIZE: usize = 22;
+const DEC_COUNT: usize = 30;
+
+fn put(blob: &mut [u8], at: usize, v: u64) {
+    blob[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn import_rejects_inconsistent_sizes() {
+    let blob = sample_decoder_blob();
+    let size = u64::from_le_bytes(blob[DEC_SIZE..DEC_SIZE + 8].try_into().unwrap());
+
+    // Recorded size doesn't match the entries.
+    let mut b = blob.clone();
+    put(&mut b, DEC_SIZE, size + 1);
+    assert_eq!(import_dec(&b).err(), Some(Error::Corrupt));
+
+    // Entries exceed the table max.
+    let mut b = blob.clone();
+    put(&mut b, DEC_MAX, size - 1);
+    assert_eq!(import_dec(&b).err(), Some(Error::Corrupt));
+
+    // Table max exceeds the size-update ceiling.
+    let mut b = blob.clone();
+    put(&mut b, DEC_LIMIT, size);
+    put(&mut b, DEC_MAX, size + 1);
+    assert_eq!(import_dec(&b).err(), Some(Error::Corrupt));
+
+    // Exactly full and at the ceiling is fine.
+    let mut b = blob.clone();
+    put(&mut b, DEC_LIMIT, size);
+    put(&mut b, DEC_MAX, size);
+    assert!(import_dec(&b).is_ok());
+}
+
+#[test]
+fn import_rejects_huge_counts_and_lengths_without_allocating() {
+    let blob = sample_decoder_blob();
+    let mut b = blob.clone();
+    b[DEC_COUNT..DEC_COUNT + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(import_dec(&b).err(), Some(Error::Corrupt));
+    // First entry's name length.
+    let mut b = blob.clone();
+    b[DEC_COUNT + 4..DEC_COUNT + 8].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(import_dec(&b).err(), Some(Error::Corrupt));
+}
+
+#[test]
+fn encoder_import_rejects_bad_flags() {
+    let blob = HpackEncoder::new().export_state();
+    // flags at 6, pending at 7..15.
+    let mut b = blob.clone();
+    b[6] |= 0x80;
+    assert_eq!(HpackEncoder::import_state(&b).err(), Some(Error::Corrupt));
+    // Pending value without the pending flag.
+    let mut b = blob.clone();
+    b[7] = 1;
+    assert_eq!(HpackEncoder::import_state(&b).err(), Some(Error::Corrupt));
+}

@@ -26,6 +26,11 @@
 //! assert_eq!(out[1].value, b"value");
 //! ```
 //!
+//! Both codecs can be serialized between header blocks with `export_state`
+//! and rebuilt with `import_state` (e.g. [`HpackDecoder::import_state`]), so
+//! a live HTTP/2 connection can move to another process without losing its
+//! compression context.
+//!
 //! Clean-room from RFC 7541 (the static/Huffman tables are transcribed from
 //! its appendices).
 //!
@@ -40,6 +45,7 @@ use crate::error::Error;
 
 pub mod huffman;
 mod integer;
+mod state;
 mod table;
 
 pub use huffman::Http2Huffman;
@@ -168,6 +174,56 @@ impl HpackEncoder {
             self.encode_field(&mut out, f);
         }
         out
+    }
+
+    /// Serialize this encoder's full state (dynamic table, pending size
+    /// update, Huffman setting) as an opaque, versioned byte blob for
+    /// [`import_state`](Self::import_state), e.g. to hand a live HTTP/2
+    /// connection to another process. Call it between header blocks.
+    pub fn export_state(&self) -> Vec<u8> {
+        let mut out = state::header(state::KIND_ENCODER);
+        let mut flags = 0;
+        if self.use_huffman {
+            flags |= state::FLAG_HUFFMAN;
+        }
+        if self.pending_size_update.is_some() {
+            flags |= state::FLAG_PENDING;
+        }
+        out.push(flags);
+        state::put_u64(&mut out, self.pending_size_update.unwrap_or(0));
+        state::put_table(&mut out, &self.table);
+        out
+    }
+
+    /// Rebuild an encoder from an [`export_state`](Self::export_state) blob.
+    /// The result encodes exactly as the exporting encoder would have, so the
+    /// peer's decoder stays in sync.
+    ///
+    /// Returns [`Error::Unsupported`] for a blob from an incompatible format
+    /// version, and [`Error::Corrupt`] for anything malformed or
+    /// inconsistent (including a decoder blob). Either way the compression
+    /// context can't be resumed and the connection should be closed.
+    pub fn import_state(state: &[u8]) -> Result<Self, Error> {
+        let mut r = state::Reader::open(state, state::KIND_ENCODER)?;
+        let flags = r.u8()?;
+        if flags & !(state::FLAG_HUFFMAN | state::FLAG_PENDING) != 0 {
+            return Err(Error::Corrupt);
+        }
+        let pending = r.u64()?;
+        let pending_size_update = if flags & state::FLAG_PENDING != 0 {
+            Some(pending)
+        } else if pending == 0 {
+            None
+        } else {
+            return Err(Error::Corrupt);
+        };
+        let table = r.table()?;
+        r.finish()?;
+        Ok(HpackEncoder {
+            table,
+            use_huffman: flags & state::FLAG_HUFFMAN != 0,
+            pending_size_update,
+        })
     }
 
     fn encode_field(&mut self, out: &mut Vec<u8>, f: &HeaderField) {
@@ -360,6 +416,43 @@ impl HpackDecoder {
             }
         }
         Ok(fields)
+    }
+
+    /// Serialize this decoder's compression state (dynamic table and the
+    /// size-update ceiling) as an opaque, versioned byte blob for
+    /// [`import_state`](Self::import_state), e.g. to hand a live HTTP/2
+    /// connection to another process. Call it between header blocks. The
+    /// header list size cap is local policy and isn't included.
+    pub fn export_state(&self) -> Vec<u8> {
+        let mut out = state::header(state::KIND_DECODER);
+        state::put_u64(&mut out, self.size_limit);
+        state::put_table(&mut out, &self.table);
+        out
+    }
+
+    /// Rebuild a decoder from an [`export_state`](Self::export_state) blob,
+    /// with `max_header_list_size` as in [`with_limits`](Self::with_limits).
+    /// The result decodes the peer's next header blocks exactly as the
+    /// exporting decoder would have, including references to existing
+    /// dynamic-table entries.
+    ///
+    /// Returns [`Error::Unsupported`] for a blob from an incompatible format
+    /// version, and [`Error::Corrupt`] for anything malformed or
+    /// inconsistent (including an encoder blob). Either way the compression
+    /// context can't be resumed and the connection should be closed.
+    pub fn import_state(state: &[u8], max_header_list_size: usize) -> Result<Self, Error> {
+        let mut r = state::Reader::open(state, state::KIND_DECODER)?;
+        let size_limit = r.u64()?;
+        let table = r.table()?;
+        r.finish()?;
+        if table.max_size() > size_limit {
+            return Err(Error::Corrupt);
+        }
+        Ok(HpackDecoder {
+            table,
+            size_limit,
+            max_header_list_size,
+        })
     }
 
     /// Read a literal field's name (indexed or string) and value (string)

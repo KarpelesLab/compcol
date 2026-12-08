@@ -109,9 +109,38 @@ impl DynamicTable {
         }
     }
 
-    #[cfg(test)]
     pub fn max_size(&self) -> usize {
         self.max_size
+    }
+
+    /// Current occupied size, in §4.1 units.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// Entries, newest first.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = (&[u8], &[u8])> {
+        self.entries
+            .iter()
+            .map(|(n, v)| (n.as_slice(), v.as_slice()))
+    }
+
+    /// Rebuild a table from its entries (newest first) and max size. Returns
+    /// `None` unless the entries fit in `max_size` (no eviction happens: a
+    /// table whose contents exceed its bound can't come from a live codec).
+    pub fn from_parts(entries: VecDeque<(Vec<u8>, Vec<u8>)>, max_size: usize) -> Option<Self> {
+        let mut size = 0usize;
+        for (n, v) in &entries {
+            size = size.checked_add(n.len().checked_add(v.len())?.checked_add(ENTRY_OVERHEAD)?)?;
+        }
+        if size > max_size {
+            return None;
+        }
+        Some(DynamicTable {
+            entries,
+            size,
+            max_size,
+        })
     }
 
     /// Apply a dynamic-table size update (§6.3), evicting as needed.
