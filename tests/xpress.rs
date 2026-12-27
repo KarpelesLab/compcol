@@ -514,6 +514,20 @@ fn decode_tier4_length_fixture() {
     assert_eq!(decoded, vec![b'a'; 65536]);
 }
 
+/// MS-XCA §2.4.4 stops only at a `1` flag with no input left, so one more
+/// flag DWORD of all 1s has to follow a last group with 32 symbols. The
+/// encoder used to leave it out, so such a decoder ran past the input.
+#[test]
+fn full_last_group_is_followed_by_end_flags() {
+    let input = b"0123456789abcdefghijklmnopqrstuv";
+    let mut expected = 32u64.to_le_bytes().to_vec();
+    expected.extend_from_slice(&[0x00; 4]); // flag DWORD: 32 literals
+    expected.extend_from_slice(input);
+    expected.extend_from_slice(&[0xff; 4]); // flag DWORD: end of the data
+    assert_eq!(encode_all(input), expected);
+    round_trip(input);
+}
+
 // ─── cross-validate with Python's dissect.util (if available) ──────────
 
 #[cfg(feature = "std")]
