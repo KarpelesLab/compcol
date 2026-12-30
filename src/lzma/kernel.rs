@@ -70,51 +70,6 @@ const MAX_MATCH_LEN: usize = 273;
 /// Literal state after a literal, indexed by the state before it.
 const NEXT_LIT: [u8; 16] = [0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 4, 5, 0, 0, 0, 0];
 
-// ─── test instrumentation ────────────────────────────────────────────────
-//
-// Allocation counters for the regression tests guarding against a crafted
-// stream making a decoder rebuild or re-zero its dictionary over and over.
-// Per thread, so concurrently running tests do not disturb each other.
-
-#[cfg(test)]
-pub(crate) mod test_stats {
-    extern crate std;
-
-    use core::cell::Cell;
-
-    std::thread_local! {
-        /// LZMA2 cores constructed on this thread.
-        static CORES_BUILT: Cell<u64> = const { Cell::new(0) };
-        /// Window bytes allocated (and zero-filled) on this thread.
-        static DICT_BYTES: Cell<u64> = const { Cell::new(0) };
-    }
-
-    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
-    pub(crate) fn reset() {
-        CORES_BUILT.with(|c| c.set(0));
-        DICT_BYTES.with(|c| c.set(0));
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn cores_built() -> u64 {
-        CORES_BUILT.with(|c| c.get())
-    }
-
-    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
-    pub(crate) fn dict_bytes() -> u64 {
-        DICT_BYTES.with(|c| c.get())
-    }
-
-    #[allow(dead_code)]
-    pub(crate) fn add_core() {
-        CORES_BUILT.with(|c| c.set(c.get() + 1));
-    }
-
-    pub(super) fn add_dict_bytes(n: usize) {
-        DICT_BYTES.with(|c| c.set(c.get() + n as u64));
-    }
-}
-
 // ─── properties ──────────────────────────────────────────────────────────
 
 /// The three LZMA parameters: literal context bits, literal position bits
@@ -1209,4 +1164,49 @@ pub(crate) fn run_contiguous(
     let r = dec.run(input, &mut o, lim);
     *pos = o.pos;
     r
+}
+
+// ─── test instrumentation ────────────────────────────────────────────────
+//
+// Allocation counters for the regression tests guarding against a crafted
+// stream making a decoder rebuild or re-zero its dictionary over and over.
+// Per thread, so concurrently running tests do not disturb each other.
+
+#[cfg(test)]
+pub(crate) mod test_stats {
+    extern crate std;
+
+    use core::cell::Cell;
+
+    std::thread_local! {
+        /// LZMA2 cores constructed on this thread.
+        static CORES_BUILT: Cell<u64> = const { Cell::new(0) };
+        /// Window bytes allocated (and zero-filled) on this thread.
+        static DICT_BYTES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
+    pub(crate) fn reset() {
+        CORES_BUILT.with(|c| c.set(0));
+        DICT_BYTES.with(|c| c.set(0));
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cores_built() -> u64 {
+        CORES_BUILT.with(|c| c.get())
+    }
+
+    #[cfg_attr(not(any(feature = "xz", feature = "lzma2")), allow(dead_code))]
+    pub(crate) fn dict_bytes() -> u64 {
+        DICT_BYTES.with(|c| c.get())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn add_core() {
+        CORES_BUILT.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn add_dict_bytes(n: usize) {
+        DICT_BYTES.with(|c| c.set(c.get() + n as u64));
+    }
 }
