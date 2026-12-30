@@ -9,8 +9,14 @@ use super::checksum::Crc32;
 
 /// A container: raw deflate, zlib or gzip.
 pub(crate) trait Format: Sized {
-    /// What the encoder writes before the first block.
+    /// The default header, also used for one-shot compression.
     const HEADER: &'static [u8];
+    /// Optional header fields kept across resets by the streaming encoder.
+    type Metadata;
+    const EMPTY: Self::Metadata;
+    fn header_byte(_: &Self::Metadata, index: usize) -> Option<u8> {
+        Self::HEADER.get(index).copied()
+    }
     /// How many 32-bit words follow the last block: none, the zlib
     /// Adler-32, or the gzip CRC-32 and length.
     const TRAILER: usize;
@@ -30,6 +36,8 @@ pub(crate) trait Format: Sized {
 pub(crate) struct Raw;
 
 impl Format for Raw {
+    type Metadata = ();
+    const EMPTY: () = ();
     const HEADER: &'static [u8] = &[];
     const TRAILER: usize = 0;
     const GZIP: bool = false;
@@ -49,6 +57,8 @@ pub(crate) struct Zlib(Adler32);
 
 #[cfg(feature = "zlib")]
 impl Format for Zlib {
+    type Metadata = ();
+    const EMPTY: () = ();
     // Deflate with a 32 KiB window, fastest algorithm, no dictionary.
     const HEADER: &'static [u8] = &[0x78, 0x01];
     const TRAILER: usize = 1;
@@ -71,11 +81,16 @@ pub(crate) struct Gzip(Crc32);
 
 #[cfg(feature = "gzip")]
 impl Format for Gzip {
-    // Deflate, no flags, no modification time, no extra flags, unknown OS.
-    const HEADER: &'static [u8] = &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    const HEADER: &'static [u8] = &crate::gzip::HEADER;
+    type Metadata = Option<&'static [u8]>;
+    const EMPTY: Self::Metadata = None;
     const TRAILER: usize = 2;
     const GZIP: bool = true;
     const INIT: Self = Gzip(Crc32::new());
+
+    fn header_byte(name: &Self::Metadata, index: usize) -> Option<u8> {
+        crate::gzip::header_byte(Self::HEADER, name.unwrap_or_default(), index)
+    }
 
     fn update(&mut self, data: &[u8]) {
         self.0.update(data);

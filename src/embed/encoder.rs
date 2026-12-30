@@ -164,7 +164,7 @@ impl Out<'_> {
 
 /// A deflate-family encoder in format `F`, compressing blocks of `B` bytes
 /// with a table of `T` entries.
-pub(crate) struct Encoder<F, const B: usize, const T: usize> {
+pub(crate) struct Encoder<F: Format, const B: usize, const T: usize> {
     block: [u8; B],
     /// How much of the block is filled, and how much of that is compressed.
     len: usize,
@@ -178,7 +178,17 @@ pub(crate) struct Encoder<F, const B: usize, const T: usize> {
     bit_cnt: u32,
     /// How much of the header has been written.
     header: usize,
+    metadata: F::Metadata,
     phase: Phase,
+}
+
+#[cfg(feature = "gzip")]
+impl<const B: usize, const T: usize> Encoder<super::format::Gzip, B, T> {
+    pub(crate) fn set_filename(&mut self, name: &'static [u8]) -> Result<(), Error> {
+        crate::gzip::check_filename(name, self.header)?;
+        self.metadata = Some(name);
+        Ok(())
+    }
 }
 
 impl<F: Format, const B: usize, const T: usize> Encoder<F, B, T> {
@@ -200,6 +210,7 @@ impl<F: Format, const B: usize, const T: usize> Encoder<F, B, T> {
             bit_buf: 0,
             bit_cnt: 0,
             header: 0,
+            metadata: F::EMPTY,
             phase: Phase::Gather,
         }
     }
@@ -226,7 +237,7 @@ impl<F: Format, const B: usize, const T: usize> Encoder<F, B, T> {
     /// Writes the container header, if it is not yet. Returns false if the
     /// output filled before that was done; the next call picks it up.
     fn header(&mut self, out: &mut Out) -> bool {
-        while let Some(&byte) = F::HEADER.get(self.header) {
+        while let Some(byte) = F::header_byte(&self.metadata, self.header) {
             if !out.ready(8) {
                 return false;
             }
