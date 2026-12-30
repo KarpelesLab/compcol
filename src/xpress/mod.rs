@@ -38,11 +38,9 @@
 //!    - If `b < 255`: actual length is `b + 15 + 7 + 3 = b + 25`.
 //!      Range: 25..=279.
 //! 4. If `b == 255`: read a 16-bit little-endian word `w`.
-//!    - If `w != 0`: actual length is `w - (15 + 7) = w - 22`.
-//!      (The `+3` is **not** added in this branch — the spec's encoder
-//!      writes the final length, biased only by `15+7`, here.)
-//!    - If `w == 0`: read a 32-bit little-endian word `dw`. Actual
-//!      length is `dw - 22`.
+//!    - If `w != 0`, the actual length is `w + 3`.
+//!    - If `w == 0`, read a 32-bit little-endian word `dw`. The actual
+//!      length is `dw + 3`.
 //!
 //! `w` (or `dw`) is rejected as corrupt if it is less than `22` because
 //! that would represent a length below the threshold of the previous
@@ -50,12 +48,11 @@
 //!
 //! ### End of stream
 //!
-//! MS-XCA's plain format has no in-band end marker — the producer knows
-//! the decompressed size. Conventionally, when the last flag DWORD's
-//! "current" bit position is reached mid-DWORD, the remaining bits are
-//! all `1`s (so the truncated DWORD is `1xxx…1`). Our framing carries
-//! an explicit 8-byte decompressed-size header so the decoder knows
-//! exactly when to stop emitting bytes.
+//! MS-XCA §2.4.4 ends the raw stream at a set flag with no input left.
+//! The encoder sets all unused bits in the last flag DWORD. If a nonempty
+//! stream ends on a group of exactly 32 symbols, the encoder appends a
+//! DWORD of all ones. Our decoder stops after producing the size from
+//! the framing header, so it also accepts older streams without this DWORD.
 //!
 //! ## Framing (this crate)
 //!

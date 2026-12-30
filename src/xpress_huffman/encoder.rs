@@ -1,6 +1,7 @@
 //! XPress Huffman streaming encoder.
 //!
-//! Strategy: buffer up to 65,536 bytes of input then close out one block.
+//! Encode 65,536-byte blocks, keeping the final block until finish so it
+//! can carry the EOF marker.
 //! Each block is encoded by:
 //!
 //!   1. Picking literal/match tokens via a simple greedy LZ77 search
@@ -202,25 +203,9 @@ impl Encoder {
             // EOF marker (symbol 256).
             bw.write_bits(codes[256] as u32, lengths[256] as u32, &mut self.out_buf);
         }
-        // Pad any reserved-but-unfilled word slots by re-emitting the
-        // EOF code until they're saturated. The decoder will read the
-        // first EOF and check `output_emitted == total_output`; if so it
-        // transitions to DrainTail and ignores further codes. Without
-        // this padding, reserved slots stay zero and the decoder
-        // interprets them as the lowest-code symbol (which is whatever
-        // came first in the canonical order).
-        bw.pad_with(codes[256] as u32, lengths[256] as u32, &mut self.out_buf);
-        if is_last {
-            // The MS-XCA decoder pseudocode refills the 32-bit register
-            // eagerly after every symbol consumption, even when no
-            // further bits will be read. Pad with one zero word at end
-            // of the LAST block so the EOF-symbol's trailing refill
-            // always succeeds. Non-last blocks don't need this — the
-            // decoder transitions on `output_emitted >= block_end` and
-            // never speculatively refills.
-            self.out_buf.push(0);
-            self.out_buf.push(0);
-        }
+        // MS-XCA §2.2.4 recognizes symbol 256 as EOF only if all input
+        // has been read. finalize already supplies the reader's lookahead.
+        bw.finalize(&mut self.out_buf);
         Ok(())
     }
 }
@@ -270,7 +255,7 @@ impl RawEncoder for Encoder {
             consumed = input.len();
         }
 
-        // Encode any full blocks present. Their bytes accumulate in
+        // Encode the non-final blocks. Their bytes accumulate in
         // `self.out_buf`; nothing is sent to the caller until `finish`.
         self.flush_full_blocks()?;
 
@@ -616,30 +601,6 @@ impl BlockWriter {
         out.push(b);
     }
 
-    /// Re-emit `(value, len)` bits until all reserved-but-unfilled slots
-    /// have been patched. Called once at end-of-block to ensure those
-    /// slots don't contain garbage zero bits (which would decode as
-    /// whichever symbol claims code `000…`).
-    fn pad_with(&mut self, value: u32, len: u32, out: &mut Vec<u8>) {
-        if !self.primed {
-            self.prime(out);
-        }
-        if len == 0 {
-            // Can't pad — fall back to the regular finalize semantics.
-            self.finalize(out);
-            return;
-        }
-        while !self.slots.is_empty() || self.pending_bits >= 16 {
-            self.write_bits(value, len, out);
-            // Safety: each iteration consumes either a slot (via flush)
-            // or accumulates pending_bits. The loop terminates because
-            // each slot fill drops one slot, and pending_bits doesn't
-            // grow unbounded (we only enter the loop when there are
-            // slots left or 16+ pending bits to flush).
-        }
-        self.finalize(out);
-    }
-
     fn finalize(&mut self, out: &mut Vec<u8>) {
         if !self.primed {
             self.prime(out);
@@ -669,10 +630,7 @@ impl BlockWriter {
         while self.words_reserved < required {
             let _ = self.reserve_and_return(out);
         }
-        // Any reserved-but-unfilled slots stay as zero placeholders. The
-        // decoder will read them as bits and treat them as garbage trailing
-        // codes — which is fine because the decoder stops on
-        // `output_emitted == total_output` (our framing header).
+        // A reserved lookahead word is already zero-filled.
         self.slots.clear();
     }
 }
