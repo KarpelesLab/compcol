@@ -111,10 +111,12 @@ impl Encoder {
         n
     }
 
-    /// Encode every fully-collected 64 KiB block from `in_buf`, leaving
-    /// any tail (less than 64 KiB) buffered. Called during `raw_encode`.
+    /// Encode every 64 KiB block from `in_buf` that more input follows,
+    /// leaving a tail of at most 64 KiB buffered: the last block carries
+    /// the EOF marker, even when it is a full one. Called during
+    /// `raw_encode`.
     fn flush_full_blocks(&mut self) -> Result<(), Error> {
-        while self.in_buf.len() >= BLOCK_BYTES {
+        while self.in_buf.len() > BLOCK_BYTES {
             let block: Vec<u8> = self.in_buf.drain(..BLOCK_BYTES).collect();
             self.encode_block(&block, false)?;
         }
@@ -285,20 +287,11 @@ impl RawEncoder for Encoder {
         // place. This only runs once (idempotent on phase transitions);
         // subsequent calls just drain whatever's left in `out_buf`.
         if !matches!(self.phase, Phase::Done) {
-            if self.in_buf.len() >= BLOCK_BYTES {
-                self.flush_full_blocks()?;
-            }
+            // Empty input: header alone (total_output = 0) tells the
+            // decoder to terminate.
             if !self.in_buf.is_empty() {
                 let tail: Vec<u8> = core::mem::take(&mut self.in_buf);
                 self.encode_block(&tail, true)?;
-            } else if self.total_input == 0 {
-                // Empty input: header alone (total_output = 0) tells the
-                // decoder to terminate.
-            } else {
-                // total_input was a multiple of BLOCK_BYTES; emit one
-                // trailing empty block carrying just the EOF marker.
-                let empty: Vec<u8> = Vec::new();
-                self.encode_block(&empty, true)?;
             }
             if !self.header_emitted {
                 let hdr = (self.total_input as u32).to_le_bytes();

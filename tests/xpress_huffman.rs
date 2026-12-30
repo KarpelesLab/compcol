@@ -599,6 +599,19 @@ fn encoder_streams_decode_at_block_edge_sizes() {
     }
 }
 
+/// MS-XCA §2.2.4 reads another block whenever 256 bytes are left, and
+/// rejects a table whose codes do not fill the decoding table. The encoder
+/// used to end whole 64 KiB blocks of data with a block for the EOF marker
+/// alone, whose single code fills half of it. The marker belongs in the last
+/// block that has data.
+#[test]
+fn whole_block_carries_the_eof_marker_itself() {
+    let encoded = encode_all(&[b'a'; 65536]);
+    let payload = &encoded[4..];
+    assert!(payload.len() < 2 * 256, "room for a second table");
+    assert_ne!(payload[256 / 2] & 0x0f, 0, "no code for symbol 256");
+}
+
 // ─── resumable decoding ────────────────────────────────────────────────
 
 /// Deterministic test inputs covering literals-only, match-heavy and mixed

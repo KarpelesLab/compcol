@@ -220,9 +220,11 @@ fn encode_payload(input: &[u8], out: &mut Vec<u8>) {
     // byte appended.
     let mut half_byte_owner: Option<usize> = None;
 
-    while i < input.len() {
+    loop {
         // Start a new 32-flag group. Reserve 4 bytes in `out` for the
-        // flag word, fill them once the group closes.
+        // flag word, fill them once the group closes. When the input ends
+        // with a full group, one more group with no symbols follows it:
+        // the decoder only stops at a `1` flag with no input left.
         let flag_pos = out.len();
         out.extend_from_slice(&[0u8; 4]);
         let mut flag_word: u32 = 0;
@@ -298,6 +300,9 @@ fn encode_payload(input: &[u8], out: &mut Vec<u8>) {
         }
 
         out[flag_pos..flag_pos + 4].copy_from_slice(&flag_word.to_le_bytes());
+        if emitted < 32 {
+            break;
+        }
     }
 }
 
