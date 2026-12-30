@@ -542,17 +542,26 @@ fn truncation_never_fabricates_output() {
     }
 }
 
-/// MS-XCA lets a decoder look one 16-bit word past the last symbol, so a
-/// stream whose final lookahead word is absent is still complete. An encoder
-/// stream with its trailing zero word removed must therefore still decode.
+/// Once the two-word prefill is present the decoder tolerates one
+/// missing lookahead word at EOF. Use literal codes so the last word
+/// is pure lookahead, with no interleaved match length bytes after it.
 #[test]
 fn missing_trailing_lookahead_word_is_accepted() {
-    for len in [1usize, 2, 3, 26, 300, 4097] {
-        let plain: Vec<u8> = (0..len).map(|i| b"lookahead "[i % 10]).collect();
-        let enc = encode_all(&plain);
-        assert_eq!(&enc[enc.len() - 2..], &[0, 0]);
-        let got = decode_then_finish(&enc[..enc.len() - 2]).unwrap();
-        assert_eq!(got, plain, "len {len}");
+    let mut table = [0u8; 256];
+    table[97 / 2] = 1 << 4; // 'a' = 0
+    table[98 / 2] = 1; // 'b' = 1
+    for len in [17usize, 31, 32, 33, 300, 4097] {
+        let mut wire = (len as u32).to_le_bytes().to_vec();
+        wire.extend_from_slice(&table);
+        let bits: Vec<bool> = (0..len).map(|i| i % 3 == 0).collect();
+        let plain: Vec<u8> = bits.iter().map(|&b| if b { b'b' } else { b'a' }).collect();
+        wire.extend(pack_words(&bits, len.div_ceil(16)));
+        assert_eq!(decode_then_finish(&wire).unwrap(), plain, "len {len}");
+        // Dropping a second word loses real data.
+        assert_eq!(
+            decode_then_finish(&wire[..wire.len() - 2]),
+            Err(Error::UnexpectedEnd)
+        );
     }
 }
 
@@ -610,6 +619,25 @@ fn whole_block_carries_the_eof_marker_itself() {
     let payload = &encoded[4..];
     assert!(payload.len() < 2 * 256, "room for a second table");
     assert_ne!(payload[256 / 2] & 0x0f, 0, "no code for symbol 256");
+}
+
+/// MS-XCA §2.2.4 recognizes symbol 256 as EOF only when the decoder
+/// has read the entire input. The bit reader takes two words initially
+/// and refills with one more word after consuming more than 16 bits.
+#[test]
+fn eof_consumes_the_last_word() {
+    // Literal 'a' has code 0 and EOF has code 1. The two bits are
+    // followed by zero padding and exactly one lookahead word.
+    let one = encode_all(b"a");
+    assert_eq!(&one[4 + 256..], &[0x00, 0x40, 0, 0]);
+
+    // These literal runs take 16 and 18 bits including EOF. The marker
+    // lands right on the first word boundary or just past it.
+    for (plain, words) in [(b"abcacba".as_slice(), 2), (b"abcacbab".as_slice(), 3)] {
+        let wire = encode_all(plain);
+        assert_eq!(wire.len(), 4 + 256 + words * 2);
+        assert_eq!(decode_chunked(&wire, 1, 1).unwrap(), plain);
+    }
 }
 
 // ─── resumable decoding ────────────────────────────────────────────────
@@ -815,12 +843,11 @@ fn trickled_input_commits_output_incrementally() {
 // ─── ms-xca spec fixtures ──────────────────────────────────────────────
 
 /// The MS-XCA §2.1.5 worked example: `abcdefghijklmnopqrstuvwxyz`
-/// compressed to 264 bytes. We strip off the 4-byte length-prefix
-/// because the spec example is raw MS-XCA without any framing — to
-/// run it through our decoder we prepend our framing header.
+/// compressed to 276 bytes. Prepend our 4-byte length prefix to the
+/// raw stream from the specification.
 #[test]
-fn decode_ms_xca_alphabet_example() {
-    // 256-byte length table followed by 8 bytes of bit-stream from the spec.
+fn ms_xca_alphabet_example() {
+    // 256-byte length table followed by 20 bytes of bit-stream from the spec.
     let spec_blob: &[u8] = &[
         // 256-byte packed length table (most zeros)
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -840,7 +867,7 @@ fn decode_ms_xca_alphabet_example() {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, // 8-byte payload encoding the alphabet + EOF.
+        0x00, // 20-byte payload encoding the alphabet + EOF.
         0xd8, 0x52, 0x3e, 0xd7, 0x94, 0x11, 0x5b, 0xe9, 0x19, 0x5f, 0xf9, 0xd6, 0x7c, 0xdf, 0x8d,
         0x04, 0x00, 0x00, 0x00, 0x00,
     ];
@@ -850,10 +877,11 @@ fn decode_ms_xca_alphabet_example() {
     framed.extend_from_slice(spec_blob);
     let decoded = decode_chunked(&framed, 4096, 4096).unwrap();
     assert_eq!(decoded, b"abcdefghijklmnopqrstuvwxyz");
+    assert_eq!(encode_all(&decoded), framed);
 }
 
 #[test]
-fn decode_ms_xca_long_match_example() {
+fn ms_xca_long_match_example() {
     // Spec §2.1.6 worked example: `abc` repeated 100 times = 300 bytes.
     let spec_blob: &[u8] = &[
         // 256-byte packed length table
@@ -886,6 +914,7 @@ fn decode_ms_xca_long_match_example() {
         expected.extend_from_slice(b"abc");
     }
     assert_eq!(decoded, expected);
+    assert_eq!(encode_all(&expected), framed);
 }
 
 // ─── factory wiring ────────────────────────────────────────────────────
