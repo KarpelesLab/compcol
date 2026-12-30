@@ -8,7 +8,7 @@
 //! All four functions are generic over an [`Algorithm`]. The
 //! no-config forms ([`compress_to_vec`], [`decompress_to_vec`]) use
 //! the algorithm's default config; the `_with` forms accept an
-//! explicit config (e.g. `gzip::EncoderConfig { level: 9 }`).
+//! explicit config (e.g. `gzip::EncoderConfig::new(9)`).
 //!
 //! ```ignore
 //! // Default-config compress:
@@ -16,7 +16,7 @@
 //! let plain      = compcol::vec::decompress_to_vec::<compcol::gzip::Gzip>(&compressed)?;
 //!
 //! // Explicit config:
-//! let config = compcol::gzip::EncoderConfig { level: 9 };
+//! let config = compcol::gzip::EncoderConfig::new(9);
 //! let small  = compcol::vec::compress_to_vec_with::<compcol::gzip::Gzip>(&data, config)?;
 //! ```
 

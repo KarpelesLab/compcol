@@ -60,10 +60,7 @@ pub mod tokio_io;
 mod bits;
 #[cfg(all(
     not(feature = "checksum"),
-    any(
-        all(any(feature = "zlib", feature = "gzip"), not(feature = "embed")),
-        feature = "rar3"
-    )
+    any(all(feature = "zlib", not(feature = "embed")), feature = "rar3")
 ))]
 mod checksum;
 #[cfg(any(

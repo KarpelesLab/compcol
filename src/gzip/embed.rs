@@ -7,24 +7,9 @@
 //! `FHCRC`) are skipped; concatenated members decode as one stream, as in
 //! the standard build.
 
+use super::EncoderConfig;
 use crate::embed::codec;
 use crate::embed::format::Gzip;
-
-/// Tunables for the gzip encoder — accepted for compatibility with the
-/// standard build, **without effect** in `embed` mode: the encoder has one
-/// speed, its ratio is set by the sizes of a [`BlockEncoder`], and
-/// the header always carries `XFL = 0`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncoderConfig {
-    /// Compression level in `1..=9`. Ignored.
-    pub level: u8,
-}
-
-impl Default for EncoderConfig {
-    fn default() -> Self {
-        Self { level: 6 }
-    }
-}
 
 /// The gzip decoder takes no configuration; this mirrors the standard
 /// build's `()`.

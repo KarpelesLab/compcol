@@ -42,17 +42,53 @@
 #[cfg(not(feature = "embed"))]
 mod full;
 #[cfg(not(feature = "embed"))]
-pub use full::{Decoder, Encoder, EncoderConfig};
+pub use full::{Decoder, Encoder};
 
 #[cfg(feature = "embed")]
 mod embed;
 #[cfg(feature = "embed")]
 pub use embed::{
-    BlockEncoder, Decoder, Encoder, EncoderConfig, WindowedDecoder, compress, decompress,
-    decompressed_len,
+    BlockEncoder, Decoder, Encoder, WindowedDecoder, compress, decompress, decompressed_len,
 };
 
+pub use crate::checksum::Crc32;
 use crate::traits::Algorithm;
+
+/// Tunables for the gzip encoder.
+///
+/// `level` is forwarded to the inner deflate encoder, and also surfaces in
+/// the emitted gzip header's XFL (extra-flags) byte: per RFC 1952 §2.3.1,
+/// XFL=2 advertises "maximum compression / slowest algorithm" (level 9),
+/// XFL=4 advertises "fastest algorithm" (levels 0 and 1), and any other
+/// level uses XFL=0.
+///
+/// The default of `6` matches gzip(1) and zlib's default. Level `0` stores
+/// the data uncompressed; values above `9` act as `9`. For strategy, window
+/// bits and memory level use `Encoder::with_deflate_config` in the standard
+/// build.
+///
+/// The allocation-free `embed` encoder accepts the level for compatibility
+/// but always uses fixed Huffman codes and XFL=0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EncoderConfig {
+    /// Compression level in `0..=9` (`0` = stored blocks only). Higher =
+    /// smaller output, slower encode.
+    pub level: u8,
+}
+
+impl EncoderConfig {
+    /// Select a compression level. The standard encoder treats levels above
+    /// 9 as 9 and uses stored blocks for level 0.
+    pub const fn new(level: u8) -> Self {
+        Self { level }
+    }
+}
+
+impl Default for EncoderConfig {
+    fn default() -> Self {
+        Self::new(6)
+    }
+}
 
 /// Zero-sized marker type implementing [`Algorithm`] for gzip.
 #[derive(Debug, Clone, Copy, Default)]

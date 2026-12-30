@@ -241,7 +241,7 @@ assert_eq!(decoded, plain);
 
 // With explicit config:
 let small = compress_to_vec_with::<Gzip>(
-    plain, compcol::gzip::EncoderConfig { level: 9 },
+    plain, compcol::gzip::EncoderConfig::new(9),
 )?;
 # Ok::<(), compcol::Error>(())
 ```
@@ -781,9 +781,9 @@ The `compcol` binary is gated on `features = ["factory"]` so a
 
 ### Checksums
 
-With the `checksum` feature, the CRC-32 (IEEE, as used by gzip/zip) and
-Adler-32 (RFC 1950) implementations the deflate family uses internally
-are public:
+The `gzip` feature exposes `compcol::gzip::Crc32` and enables `checksum`.
+You can also enable `checksum` on its own for `compcol::checksum::{Crc32, Adler32}`
+without any codecs or heap allocation.
 
 ```rust
 use compcol::checksum::Crc32;

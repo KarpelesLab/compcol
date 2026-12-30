@@ -10,8 +10,8 @@
 //! That is what this module is for — no need to pull in a second crate, or to
 //! enable `gzip` just to reach a CRC-32.
 //!
-//! Each impl is additionally gated to the feature that consumes it, so a
-//! `zlib`-only or `gzip`-only build doesn't carry the other's table.
+//! The `gzip` feature enables `checksum` and also makes `Crc32` available
+//! as `compcol::gzip::Crc32`.
 //!
 //! ```
 //! # #[cfg(feature = "checksum")] {
@@ -225,23 +225,13 @@ fn adler32_swar(mut a: u32, mut b: u32, data: &[u8]) -> (u32, u32) {
 
 /// IEEE / gzip CRC-32. Polynomial `0xEDB88320` (reflected), initial value
 /// `0xFFFFFFFF`, final XOR `0xFFFFFFFF`.
-#[cfg(any(
-    all(feature = "gzip", not(feature = "embed")),
-    feature = "rar3",
-    feature = "checksum",
-    test
-))]
+#[cfg(any(feature = "rar3", feature = "checksum", test))]
 #[derive(Debug, Clone, Copy)]
 pub struct Crc32 {
     state: u32,
 }
 
-#[cfg(any(
-    all(feature = "gzip", not(feature = "embed")),
-    feature = "rar3",
-    feature = "checksum",
-    test
-))]
+#[cfg(any(feature = "rar3", feature = "checksum", test))]
 impl Crc32 {
     /// A fresh checksum over the empty input.
     pub const fn new() -> Self {
@@ -264,24 +254,13 @@ impl Crc32 {
     /// this mid-stream (rar3's filter recognition uses one-shot instances),
     /// but it is part of the public surface so a caller can reuse one
     /// instance across many members.
-    #[cfg(any(
-        all(feature = "gzip", not(feature = "embed")),
-        feature = "checksum",
-        test
-    ))]
-    // Only the standard deflate-family codecs reset a checksum in place.
-    #[cfg_attr(not(feature = "checksum"), allow(dead_code))]
+    #[cfg(feature = "checksum")]
     pub fn reset(&mut self) {
         *self = Self::new();
     }
 }
 
-#[cfg(any(
-    all(feature = "gzip", not(feature = "embed")),
-    feature = "rar3",
-    feature = "checksum",
-    test
-))]
+#[cfg(any(feature = "rar3", feature = "checksum", test))]
 impl Default for Crc32 {
     fn default() -> Self {
         Self::new()
@@ -301,12 +280,7 @@ impl Default for Crc32 {
 /// whole round each lane's register is just the remainder owed by the data
 /// before its pending word: the final round runs those words through the
 /// ordinary slice-by-8 step in order, each XORed with its lane's register.
-#[cfg(any(
-    all(feature = "gzip", not(feature = "embed")),
-    feature = "rar3",
-    feature = "checksum",
-    test
-))]
+#[cfg(any(feature = "rar3", feature = "checksum", test))]
 mod crc32_tables {
     /// The reflected CRC-32 polynomial.
     const POLY: u32 = 0xEDB8_8320;

@@ -5,7 +5,7 @@
 
 #![cfg(feature = "gzip")]
 
-use compcol::gzip::{Decoder, Encoder, EncoderConfig, Gzip};
+use compcol::gzip::{Crc32, Decoder, Encoder, EncoderConfig, Gzip};
 use compcol::{Algorithm, Decoder as _, Encoder as _, Error, Status};
 
 /// Parse a hex string into a byte vector — used by the decoder fixtures
@@ -136,7 +136,22 @@ fn name_is_gzip() {
 
 #[test]
 fn default_config_is_level_6() {
-    assert_eq!(EncoderConfig::default().level, 6);
+    assert_eq!(EncoderConfig::default(), EncoderConfig::new(6));
+}
+
+#[test]
+fn public_crc32_matches_trailer() {
+    let mut crc: compcol::checksum::Crc32 = Crc32::new();
+    crc.update(b"1234");
+    crc.update(b"56789");
+    assert_eq!(crc.finalize(), 0xcbf4_3926);
+    let wire = encode_all(b"123456789");
+    assert_eq!(
+        &wire[wire.len() - 8..wire.len() - 4],
+        &crc.finalize().to_le_bytes()
+    );
+    crc.reset();
+    assert_eq!(crc.finalize(), 0);
 }
 
 // ─── encoder round-trip tests at the default level ──────────────────────
@@ -218,7 +233,7 @@ fn round_trip_mixed_corpus_default_level() {
 // ─── level-specific tests ───────────────────────────────────────────────
 
 fn encode_at_level(input: &[u8], level: u8) -> Vec<u8> {
-    let mut enc = Encoder::with_config(EncoderConfig { level });
+    let mut enc = Encoder::with_config(EncoderConfig::new(level));
     encode_chunked(&mut enc, input, 4096, 4096)
 }
 
@@ -300,6 +315,8 @@ fn xfl_byte_reflects_level() {
     assert_eq!(lvl1[8], 4, "level 1 should set XFL=4");
     assert_eq!(lvl6[8], 0, "level 6 should set XFL=0");
     assert_eq!(lvl9[8], 2, "level 9 should set XFL=2");
+    assert_eq!(encode_at_level(b"abc", 0)[8], 4);
+    assert_eq!(encode_at_level(b"abc", u8::MAX), lvl9);
 }
 
 // ─── reset / reuse ──────────────────────────────────────────────────────

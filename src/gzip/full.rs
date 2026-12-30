@@ -1,7 +1,7 @@
 //! The standard (heap-backed) build of the gzip container. Public items are
 //! re-exported from `crate::gzip`.
 
-use crate::checksum::Crc32;
+use super::{Crc32, EncoderConfig};
 use crate::deflate;
 use crate::deflate::Strategy;
 use crate::deflate::encoder::{FlushKind, flush_result};
@@ -20,30 +20,6 @@ const FCOMMENT: u8 = 1 << 4;
 /// Mask of reserved FLG bits that, if set, mean the file uses an extension
 /// we don't understand.
 const FLG_RESERVED: u8 = !(FTEXT | FHCRC | FEXTRA | FNAME | FCOMMENT);
-
-/// Tunables for the gzip encoder.
-///
-/// `level` is forwarded to the inner deflate encoder, and also surfaces in
-/// the emitted gzip header's XFL (extra-flags) byte: per RFC 1952 §2.3.1,
-/// XFL=2 advertises "maximum compression / slowest algorithm" (level 9),
-/// XFL=4 advertises "fastest algorithm" (levels 0 and 1), and any other
-/// level uses XFL=0.
-///
-/// The default of `6` matches gzip(1) and zlib's default. Level `0` stores
-/// the data uncompressed; values above `9` act as `9`. For strategy, window
-/// bits and memory level use [`Encoder::with_deflate_config`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EncoderConfig {
-    /// Compression level in `0..=9` (`0` = stored blocks only). Higher =
-    /// smaller output, slower encode.
-    pub level: u8,
-}
-
-impl Default for EncoderConfig {
-    fn default() -> Self {
-        Self { level: 6 }
-    }
-}
 
 // ─── decoder ─────────────────────────────────────────────────────────────
 
