@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.4](https://github.com/KarpelesLab/compcol/compare/v0.8.3...v0.8.4) - 2026-12-30
+
+### Added
+
+- *(gzip)* support header filenames, expose Crc32 and add EncoderConfig::new(level) ([#187](https://github.com/KarpelesLab/compcol/pull/187))
+
+### Fixed
+
+- *(xpress_huffman)* end the payload at the EOF lookahead word ([#189](https://github.com/KarpelesLab/compcol/pull/189))
+- *(xpress,xpress_huffman)* end streams the way MS-XCA requires ([#186](https://github.com/KarpelesLab/compcol/pull/186))
+
 ## [0.8.3](https://github.com/KarpelesLab/compcol/compare/v0.8.2...v0.8.3) - 2026-12-08
 
 ### Added
