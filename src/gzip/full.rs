@@ -1,21 +1,18 @@
 //! The standard (heap-backed) build of the gzip container. Public items are
 //! re-exported from `crate::gzip`.
 
-use super::{Crc32, EncoderConfig};
+use alloc::vec::Vec;
+
+use super::{CM_DEFLATE, Crc32, EncoderConfig, FNAME, HEADER, MAGIC_ID1, MAGIC_ID2};
 use crate::deflate;
 use crate::deflate::Strategy;
 use crate::deflate::encoder::{FlushKind, flush_result};
 use crate::error::Error;
 use crate::traits::{Flush, Progress, RawDecoder, RawEncoder, RawProgress, Status};
 
-const MAGIC_ID1: u8 = 0x1F;
-const MAGIC_ID2: u8 = 0x8B;
-const CM_DEFLATE: u8 = 0x08;
-
 const FTEXT: u8 = 1 << 0;
 const FHCRC: u8 = 1 << 1;
 const FEXTRA: u8 = 1 << 2;
-const FNAME: u8 = 1 << 3;
 const FCOMMENT: u8 = 1 << 4;
 /// Mask of reserved FLG bits that, if set, mean the file uses an extension
 /// we don't understand.
@@ -592,27 +589,13 @@ fn xfl_for(level: u8, strategy: Strategy) -> u8 {
     }
 }
 
-/// Build the minimal 10-byte gzip header for a given XFL.
-///
-/// Bytes:
-///   0,1: ID1, ID2 magic           (0x1F, 0x8B)
-///   2:   CM = deflate             (0x08)
-///   3:   FLG = 0 (no optional fields)
-///   4..8: MTIME = 0 (no timestamp)
-///   8:   XFL = derived from level
-///   9:   OS = 0xFF (unknown)
-fn build_header(xfl: u8) -> [u8; 10] {
-    [
-        MAGIC_ID1, MAGIC_ID2, CM_DEFLATE, 0x00, 0x00, 0x00, 0x00, 0x00, xfl, 0xFF,
-    ]
-}
-
 pub struct Encoder {
     inner: deflate::Encoder,
     crc: Crc32,
     isize_count: u32,
     header: [u8; 10],
-    header_idx: u8,
+    filename: Vec<u8>,
+    header_idx: usize,
     trailer: [u8; 8],
     trailer_idx: u8,
     phase: EncPhase,
@@ -636,13 +619,12 @@ impl Encoder {
     /// [`deflate::EncoderConfig::with_window_bits`]). gzip has no field for
     /// the window size and no preset dictionary.
     pub fn with_deflate_config(config: deflate::EncoderConfig) -> Self {
-        let inner = deflate::Encoder::with_config(config);
-        let (level, strategy) = inner.level_and_strategy();
         Self {
-            inner,
+            inner: deflate::Encoder::with_config(config),
             crc: Crc32::new(),
             isize_count: 0,
-            header: build_header(xfl_for(level, strategy)),
+            header: HEADER,
+            filename: Vec::new(),
             header_idx: 0,
             trailer: [0u8; 8],
             trailer_idx: 0,
@@ -650,15 +632,34 @@ impl Encoder {
         }
     }
 
+    /// Set the original filename (FNAME) in the gzip header.
+    ///
+    /// Supply a basename in Latin-1 bytes (RFC 1952 §2.3.1). The encoder
+    /// copies the bytes verbatim and adds the terminating NUL. An empty
+    /// name omits the field. [`reset`](crate::Encoder::reset) keeps the name.
+    ///
+    /// Returns [`Error::BadHeader`] for a name containing NUL or
+    /// [`Error::Unsupported`] once header output has started. Either error
+    /// leaves the encoder unchanged.
+    pub fn set_filename(&mut self, name: impl AsRef<[u8]>) -> Result<(), Error> {
+        let name = name.as_ref();
+        super::check_filename(name, self.header_idx)?;
+        self.filename.clear();
+        self.filename.extend_from_slice(name);
+        Ok(())
+    }
+
+    /// Builder form of [`set_filename`](Self::set_filename).
+    pub fn with_filename(mut self, name: impl AsRef<[u8]>) -> Result<Self, Error> {
+        self.set_filename(name)?;
+        Ok(self)
+    }
+
     /// Change level and strategy mid-stream; see
     /// [`deflate::Encoder::set_params`]. XFL follows the change only if the
     /// header has not been written yet.
     pub fn set_params(&mut self, level: u8, strategy: Strategy) {
         self.inner.set_params(level, strategy);
-        if self.header_idx == 0 {
-            let (level, strategy) = self.inner.level_and_strategy();
-            self.header = build_header(xfl_for(level, strategy));
-        }
     }
 
     /// zlib's `Z_PARTIAL_FLUSH`; see [`deflate::Encoder::flush_partial`].
@@ -673,12 +674,20 @@ impl Encoder {
     }
 
     fn drain_header(&mut self, output: &mut [u8], written: &mut usize) -> bool {
-        while (self.header_idx as usize) < self.header.len() && *written < output.len() {
-            output[*written] = self.header[self.header_idx as usize];
+        // Sample the current parameters once per member, even after a reset.
+        if self.header_idx == 0 {
+            let (level, strategy) = self.inner.level_and_strategy();
+            self.header[8] = xfl_for(level, strategy);
+        }
+        while let Some(byte) = super::header_byte(&self.header, &self.filename, self.header_idx) {
+            let Some(slot) = output.get_mut(*written) else {
+                return false;
+            };
+            *slot = byte;
             *written += 1;
             self.header_idx += 1;
         }
-        self.header_idx as usize == self.header.len()
+        true
     }
 
     fn drain_trailer(&mut self, output: &mut [u8], written: &mut usize) -> bool {
@@ -805,7 +814,6 @@ impl RawEncoder for Encoder {
         self.inner.raw_reset();
         self.crc.reset();
         self.isize_count = 0;
-        // The header (XFL) is configuration and is kept as is.
         self.header_idx = 0;
         self.trailer = [0u8; 8];
         self.trailer_idx = 0;
@@ -825,7 +833,7 @@ impl Encoder {
     fn flush_kind(&mut self, output: &mut [u8], kind: FlushKind) -> Result<RawProgress, Error> {
         let mut written = 0usize;
 
-        // Drain the 10-byte gzip header first if it hasn't been written
+        // Drain the gzip header first if it hasn't been written
         // yet, so a "flush before any encode" still produces a valid
         // gzip prefix in front of the deflate sync marker.
         if matches!(self.phase, EncPhase::Header) {

@@ -269,7 +269,8 @@ use compcol::io::{EncoderWriter, DecoderReader};
 
 // Write plaintext, get a compressed file.
 let file = std::fs::File::create("hello.txt.gz")?;
-let mut w = EncoderWriter::new(file, Gzip::encoder());
+let encoder = Gzip::encoder().with_filename("hello.txt")?;
+let mut w = EncoderWriter::new(file, encoder);
 w.write_all(b"hello, gzip\n")?;
 let _file = w.finish()?;                  // returns the inner File
 
@@ -280,6 +281,12 @@ let mut decoded = String::new();
 r.read_to_string(&mut decoded)?;
 # Ok::<(), std::io::Error>(())
 ```
+
+The gzip encoder omits the original filename by default. Call
+`with_filename` or `set_filename` before writing to include a Latin-1
+basename in the header. The encoder rejects embedded NUL bytes and
+keeps the name across resets. An empty name clears it. The standard
+encoder copies the bytes and the `embed` encoder takes a static reference.
 
 `EncoderReader` (compressed source out of a plain reader) and
 `DecoderWriter` (plain output out of a compressed writer) round out

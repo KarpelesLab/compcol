@@ -154,6 +154,85 @@ fn public_crc32_matches_trailer() {
     assert_eq!(crc.finalize(), 0);
 }
 
+#[test]
+fn filename_streams_one_byte_at_a_time() {
+    use std::io::Read;
+
+    // Cross the old u8 header cursor's limit and include non-UTF-8 bytes.
+    static NAME: &[u8] = &[0xe9; 300];
+    let input = b"payload";
+    let mut enc = Encoder::new().with_filename(NAME).unwrap();
+    let wire = encode_chunked(&mut enc, input, 1, 1);
+    assert_eq!(wire[3], 0x08);
+    assert_eq!(&wire[10..310], NAME);
+    assert_eq!(wire[310], 0);
+    // The deflate stream and trailer cover only the payload.
+    assert_eq!(&wire[311..], &encode_all(input)[10..]);
+    assert_eq!(decode_chunked(&wire, 1, 1).unwrap(), input);
+
+    let mut reader = flate2::read::GzDecoder::new(wire.as_slice());
+    assert_eq!(reader.header().unwrap().filename(), Some(NAME));
+    let mut plain = Vec::new();
+    reader.read_to_end(&mut plain).unwrap();
+    assert_eq!(plain, input);
+}
+
+#[test]
+fn filename_validation_reset_and_empty_member() {
+    let mut enc = Encoder::new();
+    enc.set_filename("old").unwrap();
+    enc.set_filename("a.txt").unwrap();
+    assert_eq!(enc.set_filename(b"bad\0name"), Err(Error::BadHeader));
+
+    // Finish without any encode calls, interrupting the fixed header.
+    let mut first = [0; 1];
+    let (p, status) = enc.finish(&mut first).unwrap();
+    assert_eq!((p.written, status), (1, Status::OutputFull));
+    assert_eq!(enc.set_filename("late"), Err(Error::Unsupported));
+    let mut wire = first.to_vec();
+    wire.extend(encode_chunked(&mut enc, b"", 1, 1));
+    assert_eq!(&wire[10..16], b"a.txt\0");
+    assert!(decode_chunked(&wire, 1, 1).unwrap().is_empty());
+
+    enc.reset();
+    assert_eq!(encode_chunked(&mut enc, b"", 1, 1024), wire);
+    enc.reset();
+    enc.set_filename("").unwrap();
+    let unnamed = encode_chunked(&mut enc, b"", 1, 1);
+    assert_eq!(&unnamed[..10], &[0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]);
+    assert_eq!(unnamed, encode_all(b""));
+}
+
+#[cfg(not(feature = "embed"))]
+#[test]
+fn filename_survives_flush_and_level_changes() {
+    use compcol::{Flush, deflate::Strategy};
+
+    let mut enc = Encoder::new();
+    enc.set_filename(String::from("report.csv")).unwrap();
+    enc.set_params(9, Strategy::Default);
+    let mut wire = Vec::new();
+    let mut buf = [0; 1];
+    loop {
+        let (p, status) = enc.flush(&mut buf, Flush::Sync).unwrap();
+        wire.extend_from_slice(&buf[..p.written]);
+        if status == Status::InputEmpty {
+            break;
+        }
+        assert_eq!(p.written, 1);
+    }
+    enc.set_params(1, Strategy::Default);
+    wire.extend(encode_chunked(&mut enc, b"data", 4, 1));
+    assert_eq!(wire[8], 2);
+    assert_eq!(&wire[10..21], b"report.csv\0");
+    assert_eq!(decode_chunked(&wire, 1, 1).unwrap(), b"data");
+
+    enc.reset();
+    let next = encode_chunked(&mut enc, b"data", 4, 1);
+    assert_eq!(next[8], 4);
+    assert_eq!(&next[10..21], b"report.csv\0");
+}
+
 // ─── encoder round-trip tests at the default level ──────────────────────
 
 #[test]
