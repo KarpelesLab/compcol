@@ -234,7 +234,7 @@ pub fn encoder_by_name_with_level(name: &str, level: u8) -> Option<Box<dyn Encod
         ))),
         #[cfg(feature = "gzip")]
         crate::gzip::Gzip::NAME => Some(Box::new(<crate::gzip::Gzip as Algorithm>::encoder_with(
-            crate::gzip::EncoderConfig { level },
+            crate::gzip::EncoderConfig::new(level),
         ))),
         #[cfg(feature = "lzma")]
         crate::lzma::Lzma::NAME => Some(Box::new(<crate::lzma::Lzma as Algorithm>::encoder_with(

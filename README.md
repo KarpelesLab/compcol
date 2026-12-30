@@ -241,7 +241,7 @@ assert_eq!(decoded, plain);
 
 // With explicit config:
 let small = compress_to_vec_with::<Gzip>(
-    plain, compcol::gzip::EncoderConfig { level: 9 },
+    plain, compcol::gzip::EncoderConfig::new(9),
 )?;
 # Ok::<(), compcol::Error>(())
 ```
@@ -269,7 +269,8 @@ use compcol::io::{EncoderWriter, DecoderReader};
 
 // Write plaintext, get a compressed file.
 let file = std::fs::File::create("hello.txt.gz")?;
-let mut w = EncoderWriter::new(file, Gzip::encoder());
+let encoder = Gzip::encoder().with_filename("hello.txt")?;
+let mut w = EncoderWriter::new(file, encoder);
 w.write_all(b"hello, gzip\n")?;
 let _file = w.finish()?;                  // returns the inner File
 
@@ -280,6 +281,12 @@ let mut decoded = String::new();
 r.read_to_string(&mut decoded)?;
 # Ok::<(), std::io::Error>(())
 ```
+
+The gzip encoder omits the original filename by default. Call
+`with_filename` or `set_filename` before writing to include a Latin-1
+basename in the header. The encoder rejects embedded NUL bytes and
+keeps the name across resets. An empty name clears it. The standard
+encoder copies the bytes and the `embed` encoder takes a static reference.
 
 `EncoderReader` (compressed source out of a plain reader) and
 `DecoderWriter` (plain output out of a compressed writer) round out
@@ -781,9 +788,9 @@ The `compcol` binary is gated on `features = ["factory"]` so a
 
 ### Checksums
 
-With the `checksum` feature, the CRC-32 (IEEE, as used by gzip/zip) and
-Adler-32 (RFC 1950) implementations the deflate family uses internally
-are public:
+The `gzip` feature exposes `compcol::gzip::Crc32` and enables `checksum`.
+You can also enable `checksum` on its own for `compcol::checksum::{Crc32, Adler32}`
+without any codecs or heap allocation.
 
 ```rust
 use compcol::checksum::Crc32;

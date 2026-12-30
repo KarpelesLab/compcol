@@ -93,7 +93,7 @@ deflate64 = ["alloc"]
 # RFC 1950 zlib (deflate + Adler-32 + 2-byte header / 4-byte trailer).
 zlib    = ["deflate"]
 # RFC 1952 gzip (deflate + CRC-32 + 10-byte header / 8-byte trailer).
-gzip    = ["deflate"]
+gzip    = ["deflate", "checksum"]
 # LZMA (Lempel–Ziv–Markov chain). Range-coded, depends on alloc for the
 # probability tables and the LZ window.
 lzma    = ["alloc"]
